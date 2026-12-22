@@ -244,12 +244,15 @@ impl App {
             let on = self.account == Some(a.id) || self.accounts.len() == 1;
             let mark = container(dot(art::account_color(a.color), 11.0)).center(18.0);
             let mut names = column::with_capacity(2).push(line(a.email.as_str()).size(13.5)).width(Length::Fill);
-            if let Some((words, bad)) = state_words(state) {
+            let closed =
+                self.no_smtp.contains(&a.id).then(|| (tr("Logga in igen för att skicka", "Log in again to send").to_string(), true));
+            if let Some((words, bad)) = closed.or_else(|| state_words(state)) {
                 names = names.push(small(words).class(color(if bad { look.warn } else { look.dim })));
             }
             let mine: Vec<_> = self.folders.iter().filter(|f| f.account == a.id && f.role == Role::Other).collect();
             let folded = self.folded.contains(&a.id);
             let pressed = match state {
+                _ if self.no_smtp.contains(&a.id) => Message::Login(crate::login::LoginMessage::Again(a.id)),
                 Some(State::Login(_)) => Message::Login(crate::login::LoginMessage::Again(a.id)),
                 _ => Message::Account(Some(a.id)),
             };

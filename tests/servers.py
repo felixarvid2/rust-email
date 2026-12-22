@@ -13,6 +13,8 @@ It prints a line KUVERT_TEST_SERVER=http,imap,smtp; start Kuvert (built with
 import argparse
 import asyncio
 import base64
+import email
+import email.utils
 import hashlib
 import grp
 import json
@@ -47,13 +49,18 @@ class Login:
 
     def __init__(self, life):
         self.life, self.codes, self.refresh, self.access = life, {}, {}, {}
+        # Accounts that may not send with SMTP, and the tokens for the other way
+        self.closed, self.sending, self.sent = set(), {}, None
 
-    def new(self, email):
+    def new(self, email, scope="mail"):
         a = "access-" + secrets.token_hex(8)
-        self.access[a] = (email, time.time() + self.life)
+        if scope == "send":
+            self.sending[a] = email
+        else:
+            self.access[a] = (email, time.time() + self.life)
         return a
 
-    def answer(self, method, url, body):
+    def answer(self, method, url, body, auth=""):
         u = urllib.parse.urlsplit(url)
         q = dict(urllib.parse.parse_qsl(u.query))
         f = dict(urllib.parse.parse_qsl(body))
@@ -71,15 +78,28 @@ class Login:
                 if challenge != q["code_challenge"] or f["redirect_uri"] != q["redirect_uri"] or f["client_id"] != q["client_id"]:
                     return 400, {}, json.dumps({"error": "invalid_grant"})
                 r = "refresh-" + secrets.token_hex(8)
-                self.refresh[r] = email
+                self.refresh[r] = (email, q["scope"].split())
                 claims = {"aud": f["client_id"], "nonce": q["nonce"], "email": email, "name": name}
                 token = "e30." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".x"
                 return 200, {}, json.dumps({"access_token": self.new(email), "refresh_token": r, "expires_in": 3600, "id_token": token})
             case ("POST", "/token"):
-                email = self.refresh.get(f.get("refresh_token"))
+                email, leave = self.refresh.get(f.get("refresh_token"), (None, []))
+                scope = f.get("scope", "mail")
+                if email and scope not in leave:
+                    return 400, {}, json.dumps({"error": "invalid_grant", "error_description": "AADSTS65001", "suberror": "consent_required"})
                 if not email:
                     return 400, {}, json.dumps({"error": "invalid_grant", "error_description": "Token has been revoked."})
-                return 200, {}, json.dumps({"access_token": self.new(email), "expires_in": 3600})
+                return 200, {}, json.dumps({"access_token": self.new(email, scope), "expires_in": 3600})
+            # As Microsoft Graph takes a message
+            case ("POST", "/sendMail"):
+                email = self.sending.get(auth.removeprefix("Bearer "))
+                if not email:
+                    return 401, {}, json.dumps({"error": {"code": "InvalidAuthenticationToken", "message": "no"}})
+                self.sent(email, base64.b64decode(body, validate=True))
+                return 202, {}, ""
+            case ("POST", "/close"):
+                self.closed.add(body)
+                return 200, {}, "{}"
             case ("POST", "/revoke"):
                 self.refresh.pop(f.get("token"), None)
                 return 200, {}, "{}"
@@ -99,13 +119,15 @@ class Login:
     async def serve(self, r, w):
         try:
             method, url, _ = (await r.readline()).decode().split(" ")
-            size = 0
+            size, auth = 0, ""
             while (line := (await r.readline()).decode().strip()):
                 k, v = line.split(":", 1)
                 if k.lower() == "content-length":
                     size = int(v)
+                elif k.lower() == "authorization":
+                    auth = v.strip()
             body = (await r.readexactly(size)).decode()
-            code, head, text = self.answer(method, url, body)
+            code, head, text = self.answer(method, url, body, auth)
             head = {"Content-Type": "application/json", "Content-Length": str(len(text.encode())), "Connection": "close", **head}
             w.write((f"HTTP/1.1 {code} X\r\n" + "".join(f"{k}: {v}\r\n" for k, v in head.items()) + "\r\n" + text).encode())
             await w.drain()
@@ -151,6 +173,21 @@ class Smtp:
     def __init__(self, login, mail, log):
         self.login, self.mail, self.log = login, mail, log
 
+        login.sent = self.by_headers
+
+    def by_headers(self, sender, raw):
+        head = email.message_from_bytes(raw)
+        to = [a for _, a in email.utils.getaddresses(head.get_all("To", []) + head.get_all("Cc", []))]
+        print("other way", file=self.log, flush=True)
+        self.sent(sender, to, raw)
+
+    def sent(self, sender, to, raw):
+        print("sent:", json.dumps({"from": sender, "to": to, "raw": raw.decode(errors="replace")}), file=self.log, flush=True)
+        self.mail.put(sender, "Sent", raw, seen=True)
+        for a in to:
+            if a in [e for e, _ in ACCOUNTS.values()]:
+                self.mail.put(a, "INBOX", b"Received: from test by test; " + secrets.token_hex(6).encode() + b"\r\n" + raw)
+
     async def serve(self, r, w):
         async def say(s):
             w.write((s + "\r\n").encode())
@@ -166,7 +203,10 @@ class Smtp:
             elif up.startswith("AUTH XOAUTH2"):
                 user, token = base64.b64decode(line.split(" ")[2]).decode().split("\x01")[:2]
                 who = self.login.who(token.removeprefix("auth=Bearer "))
-                if who and user == f"user={who}":
+                if who in self.login.closed:
+                    who = None
+                    await say("535 5.7.139 Authentication unsuccessful, SmtpClientAuthentication is disabled for the Mailbox. Visit https://aka.ms/smtp_auth_disabled for more information.")
+                elif who and user == f"user={who}":
                     await say("235 ok")
                 else:
                     await say("334 eyJzdGF0dXMiOiI0MDAifQ==")
@@ -187,11 +227,7 @@ class Smtp:
                 raw = b""
                 while (part := await r.readline()) != b".\r\n":
                     raw += part[1:] if part.startswith(b"..") else part
-                print("sent:", json.dumps({"from": sender, "to": to, "raw": raw.decode(errors="replace")}), file=self.log, flush=True)
-                self.mail.put(sender, "Sent", raw, seen=True)
-                for a in to:
-                    if a in [e for e, _ in ACCOUNTS.values()]:
-                        self.mail.put(a, "INBOX", b"Received: from test by test; " + secrets.token_hex(6).encode() + b"\r\n" + raw)
+                self.sent(sender, to, raw)
                 await say("250 ok")
             elif up == "QUIT":
                 await say("221 bye")

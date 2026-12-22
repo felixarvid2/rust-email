@@ -21,7 +21,7 @@ use crate::provider::{Provider, Security};
 use crate::query::Query;
 use crate::secrets::{Secret, Secrets, login_name};
 use crate::store::{Account, Op, Outgoing, Role, Store, Waiting};
-use crate::{compose, tr, when};
+use crate::{compose, graph, tr, when};
 
 const FOLDERS: usize = 40;
 /// To connect and log in, and for each of the last words of a connection.
@@ -56,6 +56,9 @@ pub enum Event {
     NoBody(i64, String),
     Sent(i64),
     NotSent(i64, String),
+    /// The account may not send as usual: the user has to log in again and
+    /// give leave for the other way.
+    NoSmtp(i64),
     /// The server has looked; how many it found that were not here.
     Searched(i64, Result<usize, String>),
     /// Something that the server would not do.
@@ -107,6 +110,25 @@ impl Login {
         let access = new.access.clone();
         *t = Some(new);
         Ok(access)
+    }
+}
+
+impl Login {
+    /// A token for the other way to send, or none if the user has not given
+    /// leave for it.
+    async fn other(&self, scope: &str) -> Result<Option<Secret>, Fail> {
+        // Not at the same time as the ordinary, as both may change the kept one
+        let _alone = self.tokens.lock().await;
+        let Some(refresh) = self.secrets.get(&login_name(&self.email)).await.map_err(Fail::Here)? else { return Ok(None) };
+        let new = match oauth::refresh_for(self.provider, &self.client, &refresh, scope).await {
+            Ok(t) => t,
+            Err(Refused::Over(_)) => return Ok(None),
+            Err(Refused::Now(s)) => return Err(Fail::Net(s)),
+        };
+        if let Some(r) = new.refresh.as_ref().filter(|r| **r != refresh) {
+            keep(&self.secrets, &self.email, r).await.map_err(Fail::Here)?;
+        }
+        Ok(Some(new.access))
     }
 }
 
@@ -846,6 +868,8 @@ enum NotSent {
     Later(String),
     /// The user has to do something, or to look.
     Stop(String),
+    /// The account has no SMTP.
+    NoSmtp,
 }
 
 impl Sender {
@@ -893,6 +917,16 @@ impl Sender {
                 let _ = self.events.send(Event::NotSent(o.id, s));
                 r
             }
+            Err(NotSent::NoSmtp) => {
+                let words = tr(
+                    "Microsoft har stängt av den vanliga vägen att skicka för kontot. Logga in på kontot igen, så skickar Kuvert på ett annat sätt.",
+                    "Microsoft has turned off the usual way to send for this account. Log in to the account again, and Kuvert sends in another way.",
+                );
+                let r = self.store.not_sent(o.id, Some(words)).map(|_| ());
+                let _ = self.events.send(Event::NoSmtp(self.account));
+                let _ = self.events.send(Event::NotSent(o.id, words.into()));
+                r
+            }
         };
         if let Err(e) = r {
             let _ = self.events.send(Event::Refused(e));
@@ -905,10 +939,14 @@ impl Sender {
         let envelope = compose::envelope(&self.login.email, &o.built.recipients).map_err(NotSent::Stop)?;
         let token = self.token(None).await?;
         // Up to here nothing has been sent, and it can safely be tried again
-        let mut smtp = match self.smtp(&token).await {
-            Err(NotSent::Stop(_)) => self.smtp(&self.token(Some(&token)).await?).await?,
-            r => r?,
+        let smtp = match self.smtp(&token).await {
+            Err(NotSent::Stop(_)) => self.smtp(&self.token(Some(&token)).await?).await,
+            r => r,
         };
+        if matches!(smtp, Err(NotSent::NoSmtp)) {
+            return self.other_way(o).await.map(|()| None);
+        }
+        let mut smtp = smtp?;
         // Nothing in there gives up by itself. From 20 kB a second.
         let long = Duration::from_secs(180 + o.built.raw.len() as u64 / 20_000);
         let Ok(r) = tokio::time::timeout(long, smtp.send(&envelope, &o.built.raw)).await else {
@@ -923,6 +961,22 @@ impl Sender {
             // Lost on the way: it may have come all the same
             Err(_) => Err(NotSent::Stop(look_in_sent())),
         }
+    }
+
+    async fn other_way(&self, o: &Outgoing) -> Result<(), NotSent> {
+        let other = self.login.provider.endpoints().other.ok_or(NotSent::NoSmtp)?;
+        if let Some(why) = graph::refusal(&o.built) {
+            return Err(NotSent::Stop(why));
+        }
+        let token = self.login.other(other.scope).await.map_err(|f| NotSent::Later(f.words().into()))?.ok_or(NotSent::NoSmtp)?;
+        graph::send(&other.url, &token, &o.built).await.map_err(|f| match f {
+            graph::Failed::Later(s) => NotSent::Later(s),
+            graph::Failed::Login => NotSent::NoSmtp,
+            graph::Failed::Stop(s) => {
+                NotSent::Stop(format!("{} ({s})", tr("Servern tog inte emot mejlet", "The server did not accept the message")))
+            }
+            graph::Failed::Lost => NotSent::Stop(look_in_sent()),
+        })
     }
 
     async fn token(&self, not: Option<&Secret>) -> Result<Secret, NotSent> {
@@ -957,7 +1011,10 @@ impl Sender {
             return Err(NotSent::Stop("TLS".into()));
         }
         let me = Credentials::new(self.login.email.clone(), token.to_string());
-        c.auth(&[Mechanism::Xoauth2], &me).await.map_err(why)?;
+        c.auth(&[Mechanism::Xoauth2], &me).await.map_err(|e| {
+            let closed = self.login.provider == Provider::Microsoft && graph::is_needed(&e.to_string());
+            if closed { NotSent::NoSmtp } else { why(e) }
+        })?;
         Ok(c)
     }
 }

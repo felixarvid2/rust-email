@@ -76,6 +76,8 @@ pub struct Config {
     pub background_told: bool,
     /// Senders whose pictures are fetched from the network without asking.
     pub pictures_from: Vec<String>,
+    /// Accounts that Microsoft does not let send with SMTP.
+    pub no_smtp: Vec<String>,
     /// The one that the user has let read mail that is asked about:
     /// "" for this computer, otherwise the provider's name.
     pub agent_reader: Option<String>,
@@ -94,6 +96,7 @@ impl Default for Config {
             background: true,
             background_told: false,
             pictures_from: vec![],
+            no_smtp: vec![],
             agent_reader: None,
             agent_only_here: false,
             oauth: Clients::default(),

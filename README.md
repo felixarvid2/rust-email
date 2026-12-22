@@ -28,6 +28,14 @@ Microsoft. Det är gratis och tar några minuter, se
 | Avanmälan med ett tryck | Gmail, Apple Mail | |
 | Sök med `från:anna har:bilaga efter:2026-01-01` | Gmail | Ctrl+F |
 | Sammanfatta, föreslå svar, skriv åt mig | Gmail, Superhuman, Spark | Ctrl+J |
+| Svara på kallelser direkt i mejlet | Gmail, Outlook, Apple Mail | |
+| Tysta ett samtal, blockera en avsändare | Gmail, Outlook | `m` |
+| Påminnelse om ingen svarar | Gmail, Superhuman, Spark | |
+| Mallar för det du ofta skriver | Gmail, Outlook, Spark | |
+| Fortsätt på ett utkast från telefonen | Gmail, Apple Mail | |
+| Arkivera eller markera som läst direkt i notisen | Gmail på Android | |
+| Dra in filer i mejlet, eller spara ett mejl som fil | Thunderbird, Apple Mail | |
+| Mejl hämtas och skickas när fönstret är stängt | Thunderbird, Outlook | |
 
 | Skriva | Ctrl+K |
 |---|---|
@@ -46,8 +54,10 @@ Finns agenten från LFS-bygget (`/etc/ai/agent.toml`) på datorn kan den:
 - **översätta** ett mejl
 - bedöma om ett mejl **är äkta**
 - berätta om **dagens post** i korthet
+- **hitta datum och tider** i ett mejl och göra dem till händelser, som du
+  lägger i Google Kalender eller Outlook med ett tryck, eller sparar som fil
 - **städa inkorgen**: förslag för varje mejl, som du bockar av
-- **svara på frågor** om samtalet eller listan
+- **svara på frågor** om samtalet eller listan, och på följdfrågor
 - **hitta** mejl utifrån vad du minns: skriv det i Ctrl+K eller i sökfältet
 
 ![Förslag för hela inkorgen, att bocka av](docs/stada.png)
@@ -66,6 +76,24 @@ Ett mejl kan vara skrivet för att lura en AI. Därför gäller det här:
 - Engångskoder, lösenord och det som står efter `?` i länkar tas bort innan
   något skickas, liksom det som `[privacy]` i `agent.toml` nämner.
 - Länkar i agentens svar går inte att trycka på.
+- Goose sparar själv sina tio senaste frågor till modellen i
+  `~/.local/state/goose/logs`, som bara du kan läsa. Där kan alltså text ur
+  mejl ligga kvar en tid.
+
+## I bakgrunden
+
+Stänger du fönstret fortsätter Kuvert att hämta och skicka mejl, och säger till
+när det kommer något. **Ctrl+Q** avslutar helt. I inställningarna går det att
+stänga av, och att låta Kuvert börja när du loggar in på datorn. Från en
+terminal:
+
+```bash
+kuvert --background
+```
+
+```bash
+kuvert --quit
+```
 
 ## Säkerheten
 
@@ -122,9 +150,12 @@ tools/kontroll.sh
 
 ## Begränsningar
 
-- Snooze, utkast och *skicka senare* finns bara på den här datorn. Ett mejl som
-  ska skickas senare går iväg när Kuvert är igång.
-- Bara Google och Microsoft. Kalender och kontakter ingår inte.
+- Snooze, påminnelser, mallar, blockeringar och *skicka senare* finns bara på
+  den här datorn. Ett mejl som ska skickas senare går iväg när Kuvert är igång,
+  med eller utan fönster.
+- Utkast som du börjat på i telefonen syns här, men de du börjar på här syns
+  inte där.
+- Bara Google och Microsoft. Någon egen kalender eller adressbok finns inte.
 - Provat mot testservrarna, ännu inte mot riktiga konton hos Google och
   Microsoft.
 

@@ -246,6 +246,8 @@ pub struct App {
     pub menu: Option<Menu>,
     pub toast: Option<Toast>,
     pub login: Option<LoginPage>,
+    /// Accounts that have to log in again before they can send.
+    pub no_smtp: HashSet<i64>,
     next_id: u64,
     pub width: f32,
     pub sidebar: bool,
@@ -351,6 +353,7 @@ impl Application for App {
             menu: None,
             toast: None,
             login: None,
+            no_smtp: HashSet::new(),
             next_id: 1,
             width: 1280.0,
             sidebar: true,
@@ -1108,6 +1111,14 @@ impl App {
                 }
                 let t = self.refresh();
                 Task::batch([t, self.say(tr("Skickat", "Sent"))])
+            }
+            Event::NoSmtp(a) => {
+                self.no_smtp.insert(a);
+                let Some(email) = self.account_of(a).map(|a| a.email.clone()).filter(|e| !self.config.no_smtp.contains(e)) else {
+                    return Task::none();
+                };
+                self.config.no_smtp.push(email);
+                self.save_config()
             }
             Event::NotSent(_, e) => {
                 self.quitting = None;

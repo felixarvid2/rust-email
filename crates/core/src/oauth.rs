@@ -41,6 +41,7 @@ pub struct Login {
     state: String,
     nonce: String,
     verifier: Secret,
+    other: bool,
 }
 
 #[derive(Clone)]
@@ -63,7 +64,9 @@ pub fn http() -> Result<reqwest::Client, String> {
 }
 
 impl Login {
-    pub async fn start(provider: Provider, client: Client, hint: Option<&str>) -> Result<Self, String> {
+    /// `other`: ask for the other way to send too, which an account that has
+    /// SMTP is not to be bothered with.
+    pub async fn start(provider: Provider, client: Client, hint: Option<&str>, other: bool) -> Result<Self, String> {
         let ends = provider.endpoints();
         let mut listeners = vec![];
         for _ in 0..10 {
@@ -87,6 +90,7 @@ impl Login {
         }
         let port = listeners.first().ok_or("localhost")?.local_addr().map_err(|e| e.to_string())?.port();
         let redirect = format!("http://{}:{port}", ends.redirect_host);
+        let also = ends.other.as_ref().filter(|_| other).map(|o| o.scope);
         let verifier = Zeroizing::new(B64.encode(random::<48>()?));
         let (state, nonce) = (B64.encode(random::<24>()?), B64.encode(random::<24>()?));
         let mut url = Url::parse(&ends.authorize).map_err(|e| e.to_string())?;
@@ -95,7 +99,7 @@ impl Login {
             q.append_pair("client_id", client.client_id.trim())
                 .append_pair("redirect_uri", &redirect)
                 .append_pair("response_type", "code")
-                .append_pair("scope", ends.scope)
+                .append_pair("scope", &also.map_or_else(|| ends.scope.to_string(), |a| format!("{} {a}", ends.scope)))
                 .append_pair("state", &state)
                 .append_pair("nonce", &nonce)
                 .append_pair("code_challenge", &challenge(&verifier))
@@ -108,7 +112,7 @@ impl Login {
                 Provider::Microsoft => q.append_pair("prompt", "select_account"),
             };
         }
-        Ok(Self { url: url.into(), provider, client, listeners, redirect, state, nonce, verifier })
+        Ok(Self { url: url.into(), other: also.is_some(), provider, client, listeners, redirect, state, nonce, verifier })
     }
 
     /// Waits until the browser comes back, and gets the first tokens.
@@ -127,7 +131,12 @@ impl Login {
         if !client.client_secret.is_empty() {
             form.push(("client_secret", client.client_secret.trim()));
         }
-        let answer = ask(&self.provider.endpoints().token, &form).await.map_err(|e| e.words())?;
+        let ends = self.provider.endpoints();
+        if self.other {
+            // One token is for one of the servers: this is the one for the mail
+            form.push(("scope", ends.scope));
+        }
+        let answer = ask(&ends.token, &form).await.map_err(|e| e.words())?;
         let who = answer.id_token.as_deref().and_then(|t| identity(t, client.client_id.trim(), &self.nonce));
         let who = who.ok_or_else(|| {
             tr("Svaret från inloggningen gick inte att lita på.", "The answer from the login could not be trusted.").to_string()
@@ -302,13 +311,18 @@ async fn ask(url: &str, form: &[(&str, &str)]) -> Result<Answer, Refused> {
 
 /// A new access token.
 pub async fn refresh(provider: Provider, client: &Client, refresh: &str) -> Result<Tokens, Refused> {
+    refresh_for(provider, client, refresh, provider.endpoints().scope).await
+}
+
+/// One for something else that the login was given leave to.
+pub async fn refresh_for(provider: Provider, client: &Client, refresh: &str, scope: &str) -> Result<Tokens, Refused> {
     let ends = provider.endpoints();
     let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", client.client_id.trim())];
     if !client.client_secret.is_empty() {
         form.push(("client_secret", client.client_secret.trim()));
     }
     if provider == Provider::Microsoft {
-        form.push(("scope", ends.scope));
+        form.push(("scope", scope));
     }
     Ok(ask(&ends.token, &form).await?.tokens())
 }
@@ -344,7 +358,7 @@ mod tests {
     }
 
     async fn login(p: Provider) -> Login {
-        Login::start(p, Client { client_id: "me".into(), client_secret: String::new() }, Some("a@b.se")).await.unwrap()
+        Login::start(p, Client { client_id: "me".into(), client_secret: String::new() }, Some("a@b.se"), false).await.unwrap()
     }
 
     #[tokio::test]
