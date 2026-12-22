@@ -128,13 +128,15 @@ pub enum Message {
     Block(String, Vec<i64>),
     /// Whether it was, and what was moved.
     Blocked(String, Result<(bool, Vec<(i64, Op)>), String>),
-    Discarded(i64, Result<(Option<Box<compose::Draft>>, Vec<(i64, Op)>), String>),
+    Discarded(i64, Result<Discarded, String>),
     Muted(Vec<i64>, Result<Vec<(i64, Op)>, String>),
     HideToast(u64),
     UndoToast,
     Tick,
     New(Vec<store::Message>),
     Show(Option<String>),
+    /// Read, and maybe archived, from what the desktop showed.
+    Handled(i64, i64, bool),
     Pressed(i64, Option<String>),
     Focused(bool),
     Reader(ReaderMessage),
@@ -177,6 +179,9 @@ pub struct Toast {
     pub text: String,
     pub undo: Option<Undo>,
 }
+
+/// The draft, if it was only here, and what was moved on the server.
+pub type Discarded = (Option<Box<compose::Draft>>, Vec<(i64, Op)>);
 
 #[derive(Debug, Clone)]
 pub enum Undo {
@@ -1031,6 +1036,17 @@ impl App {
             Message::New(all) => self.tell_of(&all),
             Message::Show(token) => self.show(token),
             Message::Pressed(thread, token) => Task::batch([self.show(token), self.open_thread(thread)]),
+            Message::Handled(account, id, archive) => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                self.write_down(move || {
+                    post.store.mark(&[id], false, true)?;
+                    if archive {
+                        post.store.move_to(&[id], Role::Archive, 0)?;
+                    }
+                    post.work([account]);
+                    Ok(())
+                })
+            }
             Message::Focused(on) => {
                 self.focused = on;
                 Task::none()
@@ -1124,7 +1140,7 @@ impl App {
         if all.len() > 3 {
             let from: Vec<&str> = all.iter().take(4).map(|m| m.head.from.short()).collect();
             let title = if sv() { format!("{} nya mejl", all.len()) } else { format!("{} new messages", all.len()) };
-            return notify_of(all[0].thread, title, from.join(", "));
+            return notify_of(all[0].thread, None, title, from.join(", "));
         }
         Task::batch(all.into_iter().map(|m| {
             // One of the user's own, that nobody has answered
@@ -1133,7 +1149,7 @@ impl App {
                 Some(a) if m.role == Role::Sent => format!("No answer from {}", a.short()),
                 _ => m.head.from.short().to_string(),
             };
-            notify_of(m.thread, who, m.head.title().to_string())
+            notify_of(m.thread, (m.role == Role::Inbox).then_some((m.account, m.id)), who, m.head.title().to_string())
         }))
     }
 
@@ -1312,9 +1328,11 @@ impl App {
                 "Mail is fetched and sent though the window is closed. Ctrl+Q ends it all, and it can be turned off in the settings.",
             );
             all.push(future(async move {
-                match notify::show(tr("Kuvert fortsätter i bakgrunden", "Kuvert goes on in the background").into(), words.into()).await {
-                    Some(token) => Message::Show(token),
-                    None => Message::Nothing,
+                match notify::show(tr("Kuvert fortsätter i bakgrunden", "Kuvert goes on in the background").into(), words.into(), vec![])
+                    .await
+                {
+                    Some(notify::Pressed::Open(token)) => Message::Show(token),
+                    _ => Message::Nothing,
                 }
             }));
         }
@@ -1655,6 +1673,17 @@ impl App {
     }
 }
 
-fn notify_of(thread: i64, title: String, body: String) -> Task {
-    future(async move { notify::show(title, body).await.map_or(Message::Nothing, |token| Message::Pressed(thread, token)) })
+/// With what can be done with one message without the window.
+fn notify_of(thread: i64, one: Option<(i64, i64)>, title: String, body: String) -> Task {
+    let others = match one {
+        Some(_) => vec![("archive", Cmd::Archive.title()), ("read", Cmd::Read.title())],
+        None => vec![],
+    };
+    future(async move {
+        match (notify::show(title, body, others).await, one) {
+            (Some(notify::Pressed::Open(token)), _) => Message::Pressed(thread, token),
+            (Some(notify::Pressed::Other(what)), Some((account, id))) => Message::Handled(account, id, what == "archive"),
+            _ => Message::Nothing,
+        }
+    })
 }

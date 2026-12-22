@@ -4,6 +4,7 @@
 //! from the network unless the user asks for the pictures.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -831,10 +832,32 @@ pub fn original(html: &str, title: &str, pictures: bool) -> String {
         .link_rel(Some("noopener noreferrer nofollow"))
         .clean(html)
         .to_string();
-    let esc = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    page(title, &clean, pictures)
+}
+
+/// The message for paper: who wrote it to whom and when, and then what it
+/// says. The browser is the one that prints, or makes a PDF of it.
+pub fn printed(title: &str, head: &[(&str, String)], words: &Page) -> String {
+    let mut body = format!(
+        "<style>body{{font:11pt/1.5 sans-serif;max-width:46em;margin:2em auto;padding:0 1em;overflow-wrap:anywhere}}h1{{font-size:16pt;margin:0 0 .6em}}table{{border-bottom:1px solid #999;padding-bottom:.8em;margin-bottom:1.2em;width:100%}}td:first-child{{color:#666;padding-right:1.2em;vertical-align:top;white-space:nowrap}}td:last-child{{width:100%}}pre{{font:inherit;white-space:pre-wrap;margin:0}}</style><h1>{}</h1><table>",
+        escaped(title)
+    );
+    for (what, value) in head.iter().filter(|(_, v)| !v.is_empty()) {
+        let _ = write!(body, "<tr><td>{}</td><td>{}</td></tr>", escaped(what), escaped(value));
+    }
+    let _ = write!(body, "</table><pre>{}</pre>", escaped(&words.words(true, true)));
+    page(title, &body, false)
+}
+
+fn escaped(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn page(title: &str, body: &str, pictures: bool) -> String {
+    let title = escaped(title);
     let images = if pictures { "data: https:" } else { "data:" };
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src {images}; form-action 'none'; base-uri 'none'\"><meta name=\"referrer\" content=\"no-referrer\"><title>{esc}</title></head><body>{clean}</body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src {images}; form-action 'none'; base-uri 'none'\"><meta name=\"referrer\" content=\"no-referrer\"><title>{title}</title></head><body>{body}</body></html>"
     )
 }
 
@@ -972,5 +995,13 @@ mod tests {
             assert!(!s.contains(bad), "{bad}");
         }
         assert!(original("", "", true).contains("img-src data: https:"));
+    }
+
+    #[test]
+    fn for_paper() {
+        let p = from_html("<p>Hej <a href='https://a.example/x'>här</a></p><script>x</script><p>1 &lt; 2</p>");
+        let s = printed("<b>Ämne</b>", &[("Från", "Eva <eva@a.example>".into()), ("Kopia", String::new())], &p);
+        assert!(s.contains("&lt;b&gt;Ämne&lt;/b&gt;") && s.contains("Eva &lt;eva@a.example&gt;") && s.contains("1 &lt; 2"));
+        assert!(!s.contains("Kopia") && !s.contains("<script") && s.contains("default-src 'none'"));
     }
 }

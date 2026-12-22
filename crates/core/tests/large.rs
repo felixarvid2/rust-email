@@ -11,7 +11,7 @@ const ALL: u32 = 30_000;
 
 fn letter(n: u32) -> (Arrived, Vec<u8>) {
     let who = n % 700;
-    let refs = if n % 3 == 0 { String::new() } else { format!("In-Reply-To: <m{}@x.example>\r\n", n - n % 3) };
+    let refs = if n.is_multiple_of(3) { String::new() } else { format!("In-Reply-To: <m{}@x.example>\r\n", n - n % 3) };
     let (month, day, hour) = (1 + n / 3400, 1 + (n / 121) % 28, (n / 5) % 24);
     let header = format!(
         "From: Person {who} <p{who}@firma{}.example>\r\nTo: jag@exempel.se\r\nSubject: Ärende {} om fakturan och lanseringen\r\nMessage-ID: <m{n}@x.example>\r\n{refs}Date: {day} {} 2025 {hour:02}:{:02}:00 +0100\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
@@ -33,7 +33,7 @@ fn letter(n: u32) -> (Arrived, Vec<u8>) {
             .bytes(),
         );
     }
-    let flags = Flags { seen: n % 9 != 0, starred: n % 50 == 0, answered: false };
+    let flags = Flags { seen: !n.is_multiple_of(9), starred: n.is_multiple_of(50), answered: false };
     (Arrived { uid: n + 1, flags, size: raw.len() as u64, header: header.into_bytes(), received: 1_750_000_000 }, raw)
 }
 

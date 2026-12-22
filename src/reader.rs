@@ -129,6 +129,9 @@ pub enum ReaderMessage {
     SaveAll(i64),
     Saved(Result<String, String>),
     Original(i64),
+    Print(i64),
+    /// The whole message, as a file that every mail program can read.
+    Keep(i64),
     Select(i64),
     Selecting(i64, text_editor::Action),
     Copy(String),
@@ -156,7 +159,7 @@ fn read_one(store: &Store, m: &store::Message, room: &mut usize) -> Option<Read>
     // One picture can stand in many places, and is only made ready once
     let mut named: HashMap<&str, Option<Picture>> = HashMap::new();
     let mut decode = |d: &[u8]| {
-        let p = Some(d).filter(|_| *room > 0).and_then(remote::decode)?;
+        let p = if *room > 0 { remote::decode(d) } else { None }?;
         *room = room.checked_sub(p.rgba.len())?;
         Some(Picture::from(p))
     };
@@ -367,6 +370,37 @@ impl App {
                             .ok_or_else(|| tr("Mejlet är bara text.", "The message is only text.").to_string())?;
                         let page = kuvert_core::html::original(&html, m.head.title(), pictures);
                         launch(files::temporary("mejl.html", page.as_bytes())?).map(|()| String::new())
+                    },
+                    |r| say(ReaderMessage::Saved(r)),
+                )
+            }
+            ReaderMessage::Print(id) => {
+                let Some((m, Some(r))) = find(self, id) else { return Task::none() };
+                let all = |v: &[Address]| v.iter().map(Address::full).collect::<Vec<_>>().join(", ");
+                let names = r.body.attachments.iter().filter(|a| !a.inline).map(|a| a.name.clone()).collect::<Vec<_>>();
+                let head = [
+                    (tr("Från", "From"), m.head.from.full()),
+                    (tr("Till", "To"), all(&m.head.to)),
+                    (tr("Kopia", "Cc"), all(&m.head.cc)),
+                    (tr("Datum", "Date"), when::full(m.head.date)),
+                    (tr("Bilagor", "Attachments"), names.join(", ")),
+                ];
+                let page = kuvert_core::html::printed(m.head.title(), &head, &r.body.page);
+                blocking(
+                    move || {
+                        launch(files::temporary("mejl.html", page.as_bytes())?)?;
+                        Ok(tr("Skriv ut från webbläsaren med Ctrl+P.", "Print it from the browser with Ctrl+P.").into())
+                    },
+                    |r| say(ReaderMessage::Saved(r)),
+                )
+            }
+            ReaderMessage::Keep(id) => {
+                let Some((m, _)) = find(self, id) else { return Task::none() };
+                blocking(
+                    move || {
+                        let raw = post.store.body(id)?.ok_or("…")?;
+                        let p = files::save(&format!("{}.eml", m.head.title()), &raw)?;
+                        Ok(format!("{} {}", tr("Mejlet sparades som", "The message was saved as"), p.display()))
                     },
                     |r| say(ReaderMessage::Saved(r)),
                 )
@@ -945,6 +979,8 @@ fn letter_menu(look: Look, l: &Letter) -> Element<'_, Message> {
                 say(ReaderMessage::Original(id)),
             ));
         }
+        v.push(("document-print-symbolic", tr("Skriv ut …", "Print …").into(), say(ReaderMessage::Print(id))));
+        v.push(("folder-download-symbolic", tr("Spara mejlet som fil", "Save the message as a file").into(), say(ReaderMessage::Keep(id))));
     }
     menu(look, v)
 }

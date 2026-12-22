@@ -36,9 +36,16 @@ trait Notifications {
     fn activation_token(&self, id: u32, token: String) -> zbus::Result<()>;
 }
 
-/// Shows it, and waits for a press on it. Gives a token with which the window
-/// may come forward, if there is one.
-pub async fn show(title: String, body: String) -> Option<Option<String>> {
+/// What was pressed. With a token the window may come forward.
+#[derive(Debug, Clone)]
+pub enum Pressed {
+    Open(Option<String>),
+    /// One of the others, by its name.
+    Other(&'static str),
+}
+
+/// Shows it, and waits for a press on it.
+pub async fn show(title: String, body: String, others: Vec<(&'static str, &'static str)>) -> Option<Pressed> {
     // The body may be read as markup, and a stranger wrote it
     let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let conn = zbus::Connection::session().await.ok()?;
@@ -47,7 +54,8 @@ pub async fn show(title: String, body: String) -> Option<Option<String>> {
     let mut closed = n.receive_notification_closed().await.ok()?;
     let mut tokens = n.receive_activation_token().await.ok()?;
     let hints = HashMap::from([("desktop-entry", Value::from("se.kuvert.Kuvert")), ("category", Value::from("email.arrived"))]);
-    let actions = ["default", tr("Öppna", "Open")];
+    let mut actions = vec!["default", tr("Öppna", "Open")];
+    actions.extend(others.iter().flat_map(|(name, words)| [*name, *words]));
     let id = n.notify("Kuvert", 0, "se.kuvert.Kuvert", &title, &body, &actions, hints, -1).await.ok()?;
     let mut token = None;
     let wait = async {
@@ -59,8 +67,9 @@ pub async fn show(title: String, body: String) -> Option<Option<String>> {
                     }
                 }
                 Some(s) = pressed.next() => {
-                    if s.args().is_ok_and(|a| a.id == id) {
-                        return Some(token);
+                    if let Ok(a) = s.args() && a.id == id {
+                        let other = others.iter().find(|(name, _)| *name == a.action);
+                        return Some(other.map_or(Pressed::Open(token), |(name, _)| Pressed::Other(name)));
                     }
                 }
                 Some(s) = closed.next() => {
