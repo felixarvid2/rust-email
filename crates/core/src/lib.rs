@@ -1,7 +1,10 @@
 //! The engine of Kuvert: logging in, fetching, storing, reading and sending
 //! mail, and asking the AI agent about it. Nothing here draws anything.
 
+pub mod acp;
 pub mod address;
+pub mod agent;
+pub mod ask;
 pub mod compose;
 pub mod config;
 pub mod engine;
