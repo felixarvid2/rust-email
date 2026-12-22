@@ -45,7 +45,8 @@ pub enum WriteMessage {
     Next(Option<Field>),
     Body(text_editor::Action),
     MoreFields,
-    From(i64),
+    /// The account, and which of its other addresses, if any.
+    From(i64, String),
     Bold,
     Italic,
     List,
@@ -308,6 +309,8 @@ impl App {
         let (head, account, own) = (l.m.head.clone(), l.m.account, self.own());
         let mut d = Draft::answer(kind, &head, &r.body.page.words(false, true), &own);
         d.body = self.signature(account);
+        // From the address that it was sent to
+        d.from = self.account_of(account).map(|a| a.reached(&head)).unwrap_or_default();
         // Also those that stood in the text, as that is written anew
         let all = r.body.attachments.clone();
         let Some(post) = self.post.clone().filter(|_| kind == Kind::Forward && !all.is_empty()) else {
@@ -504,12 +507,13 @@ impl App {
                 w.more = !w.more;
                 Task::none()
             }
-            WriteMessage::From(a) => {
+            WriteMessage::From(a, other) => {
                 let old = self.signature(self.writing.as_ref().map_or(0, |w| w.account));
                 let new = self.signature(a);
                 self.menu = None;
                 let Some(w) = &mut self.writing else { return Task::none() };
                 w.account = a;
+                w.draft.from = other;
                 let words = w.body.text();
                 if let Some(s) = words.trim_end().strip_suffix(old.trim_end()).filter(|_| !old.is_empty()) {
                     w.set_text(&format!("{s}{new}"));
@@ -711,7 +715,7 @@ impl App {
     }
 
     fn send(&mut self, at: Option<i64>) -> Task {
-        let from = self.writing.as_ref().and_then(|w| self.account_of(w.account)).map(kuvert_core::store::Account::address);
+        let from = self.writing.as_ref().and_then(|w| self.account_of(w.account).map(|a| a.address_of(&w.draft.from)));
         let (Some(w), Some(post), Some(from)) = (&mut self.writing, self.post.clone(), from) else { return Task::none() };
         if w.sending {
             return Task::none();
@@ -766,7 +770,7 @@ impl App {
             .spacing(8)
             .align_y(Vertical::Center);
         let mut c = column::with_capacity(14).spacing(8);
-        if self.accounts.len() > 1 {
+        if self.own().len() > 1 {
             c = c.push(labelled(look, tr("Från", "From"), self.sender_field(look, w)));
         }
         let mut to = row::with_capacity(2).push(who_field(look, w, Field::To)).spacing(6).align_y(Vertical::Center);
@@ -853,7 +857,7 @@ impl App {
         let Some(a) = self.account_of(w.account) else { return gap(1.0, 1.0) };
         let r = row::with_capacity(3)
             .push(dot(art::account_color(a.color), 10.0))
-            .push(line(a.email.as_str()).width(Length::Shrink))
+            .push(line(a.address_of(&w.draft.from).email).width(Length::Shrink))
             .push(tinted("pan-down-symbolic", 12, look.dim))
             .spacing(9)
             .align_y(Vertical::Center);
@@ -863,8 +867,12 @@ impl App {
             .on_press(Message::Menu(Some(Menu::From)));
         let mut p = popover(b).on_close(Message::Menu(None)).position(popover::Position::Bottom);
         if self.menu == Some(Menu::From) {
-            p = p
-                .popup(menu(look, self.accounts.iter().map(|a| ("kuvert:mail", a.email.clone(), say(WriteMessage::From(a.id)))).collect()));
+            let mut all = vec![];
+            for a in &self.accounts {
+                all.push(("kuvert:mail", a.email.clone(), say(WriteMessage::From(a.id, String::new()))));
+                all.extend(a.others().into_iter().map(|o| ("kuvert:mail", o.clone(), say(WriteMessage::From(a.id, o)))));
+            }
+            p = p.popup(menu(look, all));
         }
         p.into()
     }

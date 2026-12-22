@@ -445,11 +445,12 @@ impl App {
                 };
                 blocking(
                     move || {
-                        let me = account.address();
+                        let me = account.address_of(&account.reached(&m.head));
                         let d = Draft {
                             to: i.organizer.full(),
                             subject: format!("{}: {}", a.title(), i.title),
                             body: format!("{}: {}\n{}", a.title(), i.title, i.when()),
+                            from: account.reached(&m.head),
                             calendar: i.reply(&me, a),
                             answers: m.head.message_id.clone(),
                             refs: m.head.refs.clone(),

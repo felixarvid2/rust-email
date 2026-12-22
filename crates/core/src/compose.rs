@@ -32,6 +32,8 @@ pub enum Kind {
 #[serde(default)]
 pub struct Draft {
     pub kind: Kind,
+    /// One of the account's other addresses, or nothing for its own.
+    pub from: String,
     pub to: String,
     pub cc: String,
     pub bcc: String,

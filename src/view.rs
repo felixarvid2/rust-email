@@ -245,10 +245,9 @@ impl App {
             let on = self.account == Some(a.id) || self.accounts.len() == 1;
             let mark = container(dot(art::account_color(a.color), 11.0)).center(18.0);
             let mut names = column::with_capacity(2).push(line(a.email.as_str()).size(13.5)).width(Length::Fill);
-            let closed =
-                self.no_smtp.contains(&a.id).then(|| (tr("Logga in igen för att skicka", "Log in again to send").to_string(), true));
-            if let Some((words, bad)) = closed.or_else(|| state_words(state)) {
-                names = names.push(small(words).class(color(if bad { look.warn } else { look.dim })));
+            let closed = self.no_smtp.contains(&a.id).then(|| tr("Logga in igen för att skicka", "Log in again to send").to_string());
+            if let Some(words) = closed.or_else(|| state.and_then(trouble)) {
+                names = names.push(small(words).class(color(look.warn)));
             }
             let mine: Vec<_> = self.folders.iter().filter(|f| f.account == a.id && f.role == Role::Other).collect();
             let folded = self.folded.contains(&a.id);
@@ -299,7 +298,20 @@ impl App {
         ));
         let sync = icon_button(look, "view-refresh-symbolic", Cmd::Sync.tip(false), false, Some(Message::Do(Cmd::Sync)));
         let keys = icon_button(look, "input-keyboard-symbolic", Cmd::Keys.tip(false), false, Some(Message::Do(Cmd::Keys)));
-        let foot = row::with_capacity(4).push(sync).push(fill()).push(keys).align_y(Vertical::Center);
+        // Down here, as nothing is to move for something that goes by itself
+        let is = |s: State| self.states.values().any(|o| *o == s);
+        let now = if is(State::Busy) {
+            tr("Hämtar mejl …", "Getting mail …")
+        } else if is(State::Connecting) {
+            tr("Ansluter …", "Connecting …")
+        } else {
+            ""
+        };
+        let foot = row::with_capacity(4)
+            .push(sync)
+            .push(container(small(now).class(color(look.dim))).width(Length::Fill))
+            .push(keys)
+            .align_y(Vertical::Center);
         let all = column::with_capacity(2).push(scroll(container(c).padding([0, 4, 0, 0])).height(Length::Fill)).push(foot).spacing(6);
         container(all).padding([4, 0, 0, 8]).width(SIDEBAR).height(Length::Fill).into()
     }
@@ -623,14 +635,13 @@ fn side_row<'a>(
     button::custom(r).padding([8, 12]).width(Length::Fill).class(look.flat(on, look.m)).on_press(m).into()
 }
 
-/// Only what the user has to know; and whether something is wrong.
-fn state_words(s: Option<&State>) -> Option<(String, bool)> {
-    match s? {
-        State::Online => None,
-        State::Connecting => Some((tr("Ansluter …", "Connecting …").into(), false)),
-        State::Busy => Some((tr("Hämtar mejl …", "Getting mail …").into(), false)),
-        State::Offline(e) => Some((if e.is_empty() { tr("Ingen kontakt", "Offline").into() } else { e.clone() }, true)),
-        State::Login(_) => Some((tr("Logga in igen", "Log in again").into(), true)),
+/// Only what the user has to know.
+fn trouble(s: &State) -> Option<String> {
+    match s {
+        State::Online | State::Connecting | State::Busy => None,
+        State::Offline(e) if e.is_empty() => Some(tr("Ingen kontakt", "Offline").into()),
+        State::Offline(e) => Some(e.clone()),
+        State::Login(_) => Some(tr("Logga in igen", "Log in again").into()),
     }
 }
 

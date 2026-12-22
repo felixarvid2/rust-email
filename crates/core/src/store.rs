@@ -60,9 +60,40 @@ pub struct Account {
     /// Which of the colours it has.
     pub color: usize,
     pub signature: String,
+    /// More addresses that the account can send from, as the user wrote them.
+    pub aliases: String,
 }
 
 impl Account {
+    /// The other addresses.
+    pub fn others(&self) -> Vec<String> {
+        let mut v: Vec<String> = vec![];
+        for a in crate::address::parse_list(&self.aliases) {
+            if crate::address::valid(&a.email) && ![&self.email].into_iter().chain(&v).any(|o| a.is(o)) {
+                v.push(a.email);
+            }
+        }
+        v
+    }
+
+    /// Who writes from one of them, or from its own when there is no such.
+    pub fn address_of(&self, email: &str) -> Address {
+        let other = self.others().into_iter().find(|o| o.eq_ignore_ascii_case(email));
+        Address::new(&self.name, &other.unwrap_or_else(|| self.email.clone()))
+    }
+
+    /// Which of the others a message came to, or was sent from, or nothing.
+    pub fn reached(&self, h: &Head) -> String {
+        if let Some(o) = self.others().into_iter().find(|o| h.from.is(o)) {
+            return o;
+        }
+        let all = || h.to.iter().chain(&h.cc);
+        if all().any(|a| a.is(&self.email)) {
+            return String::new();
+        }
+        self.others().into_iter().find(|o| all().any(|a| a.is(o))).unwrap_or_default()
+    }
+
     pub fn address(&self) -> Address {
         Address::new(&self.name, &self.email)
     }
@@ -306,6 +337,7 @@ const SECOND: &str = "
 ALTER TABLE messages ADD COLUMN worded INTEGER NOT NULL DEFAULT 0;
 UPDATE messages SET worded = 1 WHERE hash IN (SELECT hash FROM bodies);
 ALTER TABLE messages ADD COLUMN back INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE accounts ADD COLUMN aliases TEXT NOT NULL DEFAULT '';
 ALTER TABLE senders ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE muted(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, thread INTEGER NOT NULL, PRIMARY KEY(account, thread)) WITHOUT ROWID;
 CREATE TABLE awaits(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, message_id TEXT NOT NULL, at INTEGER NOT NULL, subject TEXT, PRIMARY KEY(account, message_id)) WITHOUT ROWID;
@@ -471,7 +503,7 @@ impl Store {
 
     pub fn accounts(&self) -> R<Vec<Account>> {
         let c = self.r();
-        let mut q = c.prepare("SELECT id, provider, email, name, color, signature FROM accounts ORDER BY id").map_err(e)?;
+        let mut q = c.prepare("SELECT id, provider, email, name, color, signature, aliases FROM accounts ORDER BY id").map_err(e)?;
         let v = q.query_map([], |r| {
             Ok(Account {
                 id: r.get(0)?,
@@ -480,6 +512,7 @@ impl Store {
                 name: r.get(3)?,
                 color: usize::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
                 signature: r.get(5)?,
+                aliases: r.get(6)?,
             })
         });
         v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
@@ -502,8 +535,8 @@ impl Store {
     pub fn change_account(&self, a: &Account) -> R<()> {
         self.c()
             .execute(
-                "UPDATE accounts SET name = ?2, color = ?3, signature = ?4 WHERE id = ?1",
-                params![a.id, a.name, a.color as i64, a.signature],
+                "UPDATE accounts SET name = ?2, color = ?3, signature = ?4, aliases = ?5 WHERE id = ?1",
+                params![a.id, a.name, a.color as i64, a.signature, a.others().join(", ")],
             )
             .map_err(e)?;
         Ok(())
@@ -1807,6 +1840,21 @@ mod tests {
 
     fn inbox(s: &Store) -> Vec<Row> {
         s.list(&Filter::new(View::Role(Role::Inbox))).unwrap()
+    }
+
+    #[test]
+    fn more_addresses_of_an_account() {
+        let (s, a, _) = store();
+        let mut me = s.accounts().unwrap().remove(0);
+        let own = me.email.clone();
+        me.aliases = format!("info@firma.se; Felix <Felix@firma.se>, skräp, info@firma.se, {own}");
+        s.change_account(&me).unwrap();
+        let me = s.accounts().unwrap().into_iter().find(|x| x.id == a).unwrap();
+        assert_eq!(me.others(), ["info@firma.se", "Felix@firma.se"]);
+        assert_eq!((me.address_of("INFO@firma.se").email, me.address_of("vd@firma.se").email), ("info@firma.se".into(), own.clone()));
+        let to = |s: &str| Head { to: crate::address::parse_list(s), ..Head::default() };
+        assert_eq!(me.reached(&to("bo@b.se, felix@firma.se")), "Felix@firma.se");
+        assert_eq!(me.reached(&to(&format!("info@firma.se, {own}"))), "");
     }
 
     #[test]

@@ -486,7 +486,7 @@ impl App {
 
     /// The user's own addresses.
     pub fn own(&self) -> Vec<String> {
-        self.accounts.iter().map(|a| a.email.clone()).collect()
+        self.accounts.iter().flat_map(|a| std::iter::once(a.email.clone()).chain(a.others())).collect()
     }
 
     pub fn save_config(&mut self) -> Task {

@@ -27,12 +27,13 @@ Microsoft. Det är gratis och tar några minuter, se
 | Första mejlet från en ny avsändare märks ut | HEY | |
 | Avanmälan med ett tryck | Gmail, Apple Mail | |
 | Alla prenumerationer på ett ställe, de du läser minst först | Gmail, Outlook | |
-| Sök med `från:anna har:bilaga efter:2026-01-01` | Gmail | Ctrl+F |
+| Sök med `från:anna har:bilaga -utkast större:5M i:skickat` | Gmail | Ctrl+F |
 | Sammanfatta, föreslå svar, skriv åt mig | Gmail, Superhuman, Spark | Ctrl+J |
 | Svara på kallelser direkt i mejlet | Gmail, Outlook, Apple Mail | |
 | Tysta ett samtal, blockera en avsändare | Gmail, Outlook | `m` |
 | Påminnelse om ingen svarar | Gmail, Superhuman, Spark | |
 | Mallar för det du ofta skriver | Gmail, Outlook, Spark | |
+| Skriv från fler av dina adresser, och svara från den mejlet kom till | Gmail, Outlook, Thunderbird | |
 | Fortsätt på ett utkast från telefonen | Gmail, Apple Mail | |
 | Arkivera eller markera som läst direkt i notisen | Gmail på Android | |
 | Dra in filer i mejlet, eller spara ett mejl som fil | Thunderbird, Apple Mail | |

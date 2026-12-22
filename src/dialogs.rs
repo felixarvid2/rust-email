@@ -68,6 +68,7 @@ pub enum DialogMessage {
     Edit(i64),
     EditDone,
     Name(String),
+    Aliases(String),
     Colour(usize),
     Signature(cosmic::widget::text_editor::Action),
     LogOut(i64),
@@ -207,6 +208,12 @@ impl App {
             DialogMessage::Name(s) => {
                 if let Some(Dialog::Settings(Some(e))) = self.dialog() {
                     e.account.name = s;
+                }
+                Task::none()
+            }
+            DialogMessage::Aliases(s) => {
+                if let Some(Dialog::Settings(Some(e))) = self.dialog() {
+                    e.account.aliases = s;
                 }
                 Task::none()
             }
@@ -879,6 +886,20 @@ fn question<'a>(look: Look, head: &str, body: String, ok: &'static str, danger: 
 
 fn account_view(look: Look, e: &Edited) -> Element<'_, Message> {
     let name = text_input::text_input("", e.account.name.as_str()).on_input(|s| say(DialogMessage::Name(s))).width(Length::Fill);
+    let aliases = text_input::text_input(tr("info@exempel.se", "info@example.com"), e.account.aliases.as_str())
+        .on_input(|s| say(DialogMessage::Aliases(s)))
+        .width(Length::Fill);
+    let rules = if e.account.provider == Provider::Google {
+        tr(
+            "Lägg först till dem i Gmail under Inställningar > Konton > Skicka e-post som. Annars byter Gmail till kontots egen adress.",
+            "First add them in Gmail under Settings > Accounts > Send mail as. Otherwise Gmail changes them to the account's own address.",
+        )
+    } else {
+        tr(
+            "Lägg först till dem som alias för Microsoft-kontot. Annars tar Microsoft inte emot mejlet.",
+            "First add them as aliases of the Microsoft account. Otherwise Microsoft does not take the message.",
+        )
+    };
     let mut colours = row::with_capacity(art::COLORS.len()).spacing(6);
     for n in 0..art::COLORS.len() {
         let mark: Element<'_, Message> =
@@ -891,10 +912,13 @@ fn account_view(look: Look, e: &Edited) -> Element<'_, Message> {
         .padding(10)
         .style(crate::reader::paper(look))
         .on_action(|a| say(DialogMessage::Signature(a)));
-    column::with_capacity(8)
+    column::with_capacity(11)
         .push(title(e.account.email.as_str()))
         .push(quiet(look, tr("Ditt namn, som andra ser det", "Your name, as others see it")))
         .push(name)
+        .push(quiet(look, tr("Fler adresser du skickar från, med komma mellan", "More addresses that you send from, with commas between")))
+        .push(aliases)
+        .push(quiet(look, rules))
         .push(quiet(look, tr("Färg", "Colour")))
         .push(colours)
         .push(quiet(look, tr("Signatur", "Signature")))
@@ -933,10 +957,15 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
         .push(key("Ctrl+Enter"))
         .spacing(10)
         .align_y(Vertical::Center);
-    column::with_capacity(3)
+    let search = tr(
+        "Sök med från: till: ämne: har:bilaga är:oläst är:stjärnmärkt efter:2026-01-31 före:2026-12-31 i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
+        "Search with from: to: subject: has:attachment is:unread is:starred after:2026-01-31 before:2026-12-31 in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
+    );
+    column::with_capacity(4)
         .push(title(Cmd::Keys.title()))
-        .push(container(scroll(container(both).padding([0, 14, 0, 0]))).max_height(560.0))
+        .push(container(scroll(container(both).padding([0, 14, 0, 0]))).max_height(500.0))
         .push(send)
+        .push(quiet(look, search))
         .spacing(14)
         .into()
 }
