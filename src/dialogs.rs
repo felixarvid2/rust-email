@@ -66,6 +66,8 @@ pub enum Setting {
     Split(bool),
     Letters(bool),
     Notify(bool),
+    Background(bool),
+    Autostart(bool),
     OnlyHere(bool),
     AskAgain,
 }
@@ -153,6 +155,16 @@ impl App {
                     Setting::Split(on) => c.split = on,
                     Setting::Letters(on) => c.letter_keys = on,
                     Setting::Notify(on) => c.notify = on,
+                    Setting::Background(on) => {
+                        (c.background, c.background_told) = (on, true);
+                        if !on && self.autostart {
+                            self.autostart = kuvert_core::config::set_autostart(false).is_err();
+                        }
+                    }
+                    Setting::Autostart(on) => match kuvert_core::config::set_autostart(on) {
+                        Ok(()) => self.autostart = on,
+                        Err(e) => return self.say(e),
+                    },
                     Setting::OnlyHere(on) => c.agent_only_here = on,
                     Setting::AskAgain => c.agent_reader = None,
                 }
@@ -513,6 +525,26 @@ impl App {
             c.notify,
             Setting::Notify,
         ));
+        all = all.push(on(
+            tr("Fortsätt i bakgrunden", "Go on in the background"),
+            tr(
+                "Mejl hämtas och skickas även när fönstret är stängt. Ctrl+Q avslutar helt.",
+                "Mail is fetched and sent though the window is closed. Ctrl+Q ends it all.",
+            ),
+            c.background,
+            Setting::Background,
+        ));
+        if c.background {
+            all = all.push(on(
+                tr("Starta med datorn", "Start with the computer"),
+                tr(
+                    "Kuvert börjar hämta mejl när du loggar in, utan att visa sig.",
+                    "Kuvert begins to fetch mail when you log in, without showing itself.",
+                ),
+                self.autostart,
+                Setting::Autostart,
+            ));
+        }
 
         if self.panel.installed {
             all = all.push(part(look, tr("AI-agenten", "The AI agent")));

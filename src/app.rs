@@ -35,11 +35,18 @@ pub type Task = cosmic::app::Task<Message>;
 /// before the server hears of it.
 pub const PATIENCE: i64 = 6;
 const PAGE: usize = 60;
+/// The window, at first and at the least.
+pub const SIZE: (f32, f32) = (1280.0, 820.0);
+pub const LEAST: (f32, f32) = (420.0, 360.0);
+/// What another start of the program may ask of the one that runs.
+pub const QUIT: &str = "quit";
 
 #[derive(Debug, Clone, Default)]
 pub struct Flags {
-    /// A mailto address.
-    pub write: Vec<String>,
+    /// A mailto address, or QUIT.
+    pub args: Vec<String>,
+    /// Without a window.
+    pub hidden: bool,
 }
 
 impl CosmicFlags for Flags {
@@ -47,7 +54,7 @@ impl CosmicFlags for Flags {
     type Args = Vec<String>;
 
     fn action(&self) -> Option<&String> {
-        self.write.first()
+        self.args.first()
     }
 }
 
@@ -120,6 +127,7 @@ pub enum Message {
     UndoToast,
     Tick,
     New(Vec<store::Message>),
+    Show(Option<String>),
     Pressed(i64, Option<String>),
     Focused(bool),
     Reader(ReaderMessage),
@@ -128,7 +136,9 @@ pub enum Message {
     Palette(PaletteMessage),
     Dialog(DialogMessage),
     Login(LoginMessage),
-    Quit,
+    /// The window is closed.
+    Close,
+    Closed(window::Id),
     QuitNow,
 }
 
@@ -222,6 +232,9 @@ pub struct App {
     after_g: bool,
     focused: bool,
     quitting: bool,
+    pub autostart: bool,
+    /// When the clocks were last looked at, to notice that the computer has slept.
+    clocks: (i64, std::time::Instant),
     /// From the command line, for when there is an account.
     mailto: Option<String>,
 }
@@ -319,14 +332,19 @@ impl Application for App {
             after_g: false,
             focused: true,
             quitting: false,
-            mailto: flags.write.into_iter().next(),
+            autostart: kuvert_core::config::autostart(),
+            clocks: (when::now(), std::time::Instant::now()),
+            mailto: flags.args.into_iter().next(),
         };
+        if app.mailto.as_deref() == Some(QUIT) {
+            return (app, cosmic::iced::exit());
+        }
         (app, begin())
     }
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            event::listen_with(|e, status, _| match e {
+            event::listen_with(|e, status, id| match e {
                 cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, text, .. }) => {
                     let captured = status == event::Status::Captured;
                     let written = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)).map(|t| t.to_string());
@@ -336,7 +354,8 @@ impl Application for App {
                     let always = shortcut || enter || key == Key::Named(Named::Escape);
                     (!captured || always).then_some(Message::Key(key, modifiers, captured && !shortcut, written))
                 }
-                cosmic::iced::Event::Window(window::Event::CloseRequested) => Some(Message::Quit),
+                cosmic::iced::Event::Window(window::Event::CloseRequested) => Some(Message::Close),
+                cosmic::iced::Event::Window(window::Event::Closed) => Some(Message::Closed(id)),
                 cosmic::iced::Event::Window(window::Event::Focused) => Some(Message::Focused(true)),
                 cosmic::iced::Event::Window(window::Event::Unfocused) => Some(Message::Focused(false)),
                 _ => None,
@@ -370,20 +389,29 @@ impl Application for App {
     }
 
     fn on_app_exit(&mut self) -> Option<Message> {
-        Some(Message::Quit)
+        Some(Message::Close)
+    }
+
+    /// One that is just being closed.
+    fn view_window(&self, _: window::Id) -> Element<'_, Message> {
+        cosmic::widget::space().into()
     }
 
     /// Kuvert was started once more: with a message to write, or not.
     fn dbus_activation(&mut self, m: cosmic::dbus_activation::Message) -> Task {
         use cosmic::dbus_activation::Details;
+        if matches!(&m.msg, Details::ActivateAction { action, .. } if action == QUIT) {
+            return self.quit();
+        }
         let link = match m.msg {
             Details::Activate => None,
             Details::Open { url } => url.into_iter().map(String::from).find(|u| u.to_lowercase().starts_with("mailto:")),
             Details::ActivateAction { action, .. } => Some(action).filter(|a| a.to_lowercase().starts_with("mailto:")),
         };
+        let show = self.show(m.activation_token);
         match link {
-            Some(l) => self.write_to(&l),
-            None => Task::none(),
+            Some(l) => Task::batch([show, self.write_to(&l)]),
+            None => show,
         }
     }
 }
@@ -915,13 +943,8 @@ impl App {
             Message::UndoToast => self.undo(),
             Message::Tick => self.tick(),
             Message::New(all) => self.tell_of(&all),
-            Message::Pressed(thread, token) => {
-                let forward = match token {
-                    Some(t) => cosmic::task::message(cosmic::Action::Cosmic(cosmic::app::Action::Activate(t))),
-                    None => Task::none(),
-                };
-                Task::batch([forward, self.open_thread(thread)])
-            }
+            Message::Show(token) => self.show(token),
+            Message::Pressed(thread, token) => Task::batch([self.show(token), self.open_thread(thread)]),
             Message::Focused(on) => {
                 self.focused = on;
                 Task::none()
@@ -932,7 +955,13 @@ impl App {
             Message::Palette(m) => self.palette_update(m),
             Message::Dialog(m) => self.dialog_update(m),
             Message::Login(m) => self.login_update(m),
-            Message::Quit => self.quit(),
+            Message::Close => self.close(),
+            Message::Closed(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    self.core.set_main_window_id(None);
+                }
+                Task::none()
+            }
             Message::QuitNow => cosmic::iced::exit(),
         }
     }
@@ -1004,6 +1033,13 @@ impl App {
 
     fn tick(&mut self) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
+        // One clock stands still while the computer sleeps. The connections
+        // are dead then, though nobody has said so
+        let (then, start) = std::mem::replace(&mut self.clocks, (when::now(), std::time::Instant::now()));
+        let slept = self.clocks.0 - then - i64::try_from(start.elapsed().as_secs()).unwrap_or(0);
+        if slept > 45 {
+            post.job(Job::All(Command::Sync));
+        }
         if self.counts.snoozed == 0 {
             return Task::none();
         }
@@ -1119,6 +1155,62 @@ impl App {
         }
         let saved = self.put_away();
         Task::batch([saved, self.turn_page()])
+    }
+
+    /// The window goes away, but the mail goes on coming if the user wants.
+    fn close(&mut self) -> Task {
+        // Without mail to look after there is nothing to go on with
+        if !self.config.background || self.accounts.is_empty() || self.quitting {
+            return self.quit();
+        }
+        let Some(id) = self.core.main_window_id() else { return Task::none() };
+        let saved = self.put_away();
+        (self.open, self.overlay, self.menu, self.focused) = (None, None, None, false);
+        let mut all = vec![saved, window::close(id)];
+        if !self.config.background_told {
+            self.config.background_told = true;
+            all.push(self.save_config());
+            let words = tr(
+                "Mejl hämtas och skickas även när fönstret är stängt. Ctrl+Q avslutar helt, och det går att stänga av i inställningarna.",
+                "Mail is fetched and sent though the window is closed. Ctrl+Q ends it all, and it can be turned off in the settings.",
+            );
+            all.push(future(async move {
+                match notify::show(tr("Kuvert fortsätter i bakgrunden", "Kuvert goes on in the background").into(), words.into()).await {
+                    Some(token) => Message::Show(token),
+                    None => Message::Nothing,
+                }
+            }));
+        }
+        Task::batch(all)
+    }
+
+    /// The window comes forward, or comes back.
+    fn show(&mut self, token: Option<String>) -> Task {
+        if self.core.main_window_id().is_some() {
+            return match token {
+                Some(t) => cosmic::task::message(cosmic::Action::Cosmic(cosmic::app::Action::Activate(t))),
+                None => Task::none(),
+            };
+        }
+        let mut s = window::Settings {
+            size: SIZE.into(),
+            min_size: Some(LEAST.into()),
+            resizable: true,
+            resize_border: 8,
+            decorations: false,
+            transparent: true,
+            exit_on_close_request: false,
+            ..window::Settings::default()
+        };
+        s.platform_specific.application_id = <Self as Application>::APP_ID.into();
+        let (id, open) = window::open(s);
+        self.core.set_main_window_id(Some(id));
+        self.focused = true;
+        let forward = match token {
+            Some(t) => cosmic::task::message(cosmic::Action::Cosmic(cosmic::app::Action::Activate(t))),
+            None => Task::none(),
+        };
+        Task::batch([open.discard().chain(forward), self.refresh()])
     }
 
     fn quit(&mut self) -> Task {

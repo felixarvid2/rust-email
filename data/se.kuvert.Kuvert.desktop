@@ -13,9 +13,14 @@ Categories=Network;Email;
 Keywords=mail;e-mail;gmail;hotmail;outlook;inbox;
 Keywords[sv]=mejl;mail;e-post;epost;gmail;hotmail;outlook;inkorg;
 MimeType=x-scheme-handler/mailto;
-Actions=write;
+Actions=write;quit;
 
 [Desktop Action write]
 Name=New message
 Name[sv]=Nytt mejl
 Exec=kuvert mailto:
+
+[Desktop Action quit]
+Name=Quit
+Name[sv]=Avsluta
+Exec=kuvert --quit
