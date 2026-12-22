@@ -56,6 +56,8 @@ pub enum Said {
     Answer(String, markdown::Content),
     Replies(Vec<Reply>),
     Plan(Vec<Planned>, bool),
+    /// The conversation, who wrote, what it is about and what they wait for.
+    Waiting(Vec<(i64, String, String, String)>),
     /// And the account that the letter came to.
     Events(Vec<Event>, Option<Account>),
     Note(String),
@@ -176,10 +178,11 @@ impl App {
             Cmd::Check => Ask::Check,
             Cmd::Events => Ask::Events,
             Cmd::Brief => Ask::Brief,
+            Cmd::Waiting => Ask::Waiting,
             _ => Ask::Sort,
         };
         // One in the list is opened first, so that it is seen what it is about
-        let about_one = !matches!(task, Ask::Brief | Ask::Sort);
+        let about_one = !matches!(task, Ask::Brief | Ask::Sort | Ask::Waiting);
         if about_one && self.open.is_none() {
             let Some(t) = self.cursor else { return self.say(tr("Välj ett mejl först.", "Choose a message first.")) };
             let open = self.open_thread(t);
@@ -231,7 +234,7 @@ impl App {
                 if let Some(r) = self.panel.running.as_mut().filter(|r| r.turn == turn) {
                     r.text.push_str(&s);
                     // Lists for the program are shown when they are whole
-                    if r.place == For::Panel && !matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events) {
+                    if r.place == For::Panel && !matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events | Ask::Waiting) {
                         let page = markdown::Content::parse(&r.text);
                         match self.panel.said.last_mut() {
                             Some(Said::Answer(t, p)) => (*t, *p) = (r.text.clone(), page),
@@ -396,6 +399,40 @@ impl App {
         ))
     }
 
+    /// What people have written in the last month, that the user has not
+    /// answered: the last letter of each conversation.
+    #[allow(clippy::type_complexity)]
+    fn unanswered(&self) -> Result<(Vec<Letter>, Vec<(i64, String, String)>), String> {
+        let store = &self.post.as_ref().ok_or("…")?.store;
+        let own = self.own();
+        let mut f = store::Filter::new(View::Role(Role::Inbox));
+        (f.account, f.category, f.limit) = (self.account, Some(kuvert_core::message::Category::Main), 150);
+        let since = when::now() - 30 * 86_400;
+        let (mut letters, mut rows) = (vec![], vec![]);
+        for r in store.list(&f)?.into_iter().filter(|r| r.date > since) {
+            let Some(m) = store.thread(r.thread)?.pop() else { continue };
+            if m.head.auto || m.flags.answered || own.iter().any(|o| m.head.from.is(o)) {
+                continue;
+            }
+            let text = store.body(m.id)?.map_or(r.preview, |raw| kuvert_core::message::body(&raw).page.words_for_agent(false));
+            letters.push(Letter {
+                from: m.head.from.full(),
+                date: when::full(m.head.date),
+                subject: r.subject.clone(),
+                text,
+                ..Letter::default()
+            });
+            rows.push((r.thread, r.people, r.subject));
+            if rows.len() == TIDY {
+                break;
+            }
+        }
+        if rows.is_empty() {
+            return Err(tr("Allt är besvarat.", "Everything is answered.").into());
+        }
+        Ok((letters, rows))
+    }
+
     /// What the user has sent before, when what is written is to sound so.
     fn style_for(&self, task: &Ask, place: For) -> Vec<String> {
         if !self.config.agent_style || !matches!(task, Ask::Write(..) | Ask::Replies) {
@@ -439,6 +476,9 @@ impl App {
                 ..Letter::default()
             };
             return Ok((vec![l], vec![]));
+        }
+        if matches!(task, Ask::Waiting) {
+            return self.unanswered();
         }
         if matches!(task, Ask::Brief | Ask::Sort) || self.open.is_none() {
             let store = &self.post.as_ref().ok_or("…")?.store;
@@ -544,6 +584,18 @@ impl App {
                 }
                 None => self.trouble(For::Panel, odd()),
             },
+            (For::Panel, Ask::Waiting) => match ask::waiting(&answer, run.rows.len()) {
+                Some(v) if v.is_empty() => {
+                    self.panel.said.push(Said::Note(tr("Ingen väntar på svar.", "Nobody waits for an answer.").into()));
+                    Task::none()
+                }
+                Some(v) => {
+                    let all = v.into_iter().filter_map(|(n, why)| run.rows.get(n).cloned().map(|(t, who, what)| (t, who, what, why)));
+                    self.panel.said.push(Said::Waiting(all.collect()));
+                    Task::none()
+                }
+                None => self.trouble(For::Panel, odd()),
+            },
             (For::Panel, Ask::Sort) => match ask::suggestions(&answer, run.rows.len()) {
                 Some(v) if v.is_empty() => {
                     self.panel.said.push(Said::Note(
@@ -642,10 +694,9 @@ impl App {
         if let Some((_, _, reader)) = &p.waiting {
             c = c.push(consent(look, reader));
         }
-        if p.running
-            .as_ref()
-            .is_some_and(|r| r.place == For::Panel && (r.text.is_empty() || matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events)))
-        {
+        if p.running.as_ref().is_some_and(|r| {
+            r.place == For::Panel && (r.text.is_empty() || matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events | Ask::Waiting))
+        }) {
             c = c.push(quiet(look, tr("Agenten tänker …", "The agent is thinking …")));
         }
         let field = text_input::text_input(
@@ -679,7 +730,7 @@ impl App {
             let all: &[Cmd] = if self.open.is_some() {
                 &[Cmd::Summary, Cmd::Replies, Cmd::Events, Cmd::Translate, Cmd::Check]
             } else {
-                &[Cmd::Brief, Cmd::Tidy]
+                &[Cmd::Brief, Cmd::Waiting, Cmd::Tidy]
             };
             for c in all {
                 more = more.push(choice(look, c.title(), false, Message::Do(*c)));
@@ -712,6 +763,13 @@ impl App {
                 (
                     Cmd::Brief,
                     tr("De olästa på en halv minut, det viktigaste först.", "The unread in half a minute, the most important first."),
+                ),
+                (
+                    Cmd::Waiting,
+                    tr(
+                        "Obesvarade mejl från den senaste månaden, det mest brådskande först.",
+                        "Unanswered messages from the last month, the most pressing first.",
+                    ),
                 ),
                 (
                     Cmd::Tidy,
@@ -862,6 +920,20 @@ fn said(look: Look, i: usize, s: &Said) -> Element<'_, Message> {
             c.push(quiet(look, tr("Agenten kan läsa fel. Jämför med mejlet.", "The agent can be wrong. Compare with the message."))).into()
         }
         Said::Plan(v, done) => plan(look, i, v, *done),
+        Said::Waiting(v) => {
+            let mut c = column::with_capacity(v.len()).spacing(2).width(Length::Fill);
+            for (thread, who, subject, why) in v {
+                let words = column::with_capacity(3)
+                    .push(line(who.as_str()).font(cosmic::font::semibold()))
+                    .push(small(subject.as_str()))
+                    .push(small(why.as_str()).wrapping(Wrapping::WordOrGlyph).class(color(look.accent_text)))
+                    .spacing(1)
+                    .width(Length::Fill);
+                let b = button::custom(words).padding([8, 10]).width(Length::Fill).class(look.flat(false, look.m));
+                c = c.push(b.on_press(Message::Open(*thread)));
+            }
+            container(c).padding(4).width(Length::Fill).class(look.framed(look.raised()[0], look.m + 2.0, look.line, 1.0)).into()
+        }
     }
 }
 

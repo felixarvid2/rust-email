@@ -76,6 +76,14 @@ def answer(text):
                     deeds.append({"id": i, "do": deed, "why": why})
                     break
         return "```json\n" + json.dumps(deeds, ensure_ascii=False) + "\n```"
+    if "somebody waits for an answer" in task:
+        v = []
+        for i, l in enumerate(re.findall(r"--- Letter \d+ ---\nFrom: (.*)\n", text), 1):
+            if "Nora" in l:
+                v.append({"id": i, "why": "Undrar om du kan ta en fika på onsdag eller torsdag"})
+            if "Lina" in l:
+                v.insert(0, {"id": i, "why": "Vill ha ditt besked om testet senast i morgon"})
+        return json.dumps(v, ensure_ascii=False)
     if "user's calendar" in task:
         return json.dumps(EVENTS, ensure_ascii=False)
     if "three different replies" in task:
