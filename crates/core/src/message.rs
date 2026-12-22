@@ -119,9 +119,18 @@ fn id(s: &str) -> String {
     s.trim().trim_matches(['<', '>']).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(500).collect()
 }
 
-/// Those that only a draft tells of.
-pub fn hidden(raw: &[u8]) -> Vec<Address> {
-    MessageParser::default().parse_headers(raw).map(|m| people(m.bcc())).unwrap_or_default()
+/// To whom a draft goes: openly, as a copy and in secret. Every one, also
+/// what is no address yet, so that nobody goes missing without a word.
+pub fn addressed(raw: &[u8]) -> [String; 3] {
+    let Some(m) = MessageParser::default().parse_headers(raw) else { return Default::default() };
+    [m.to(), m.cc(), m.bcc()].map(|a| {
+        let all = a.into_iter().flat_map(Parsed::iter).filter_map(|a| match (a.name(), a.address()) {
+            (name, Some(email)) => Some(Address::new(name.unwrap_or_default(), email).full()),
+            (Some(name), None) => Some(clean(name)),
+            (None, None) => None,
+        });
+        all.filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join(", ")
+    })
 }
 
 /// From the first lines, or all, of a message.

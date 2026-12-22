@@ -79,10 +79,14 @@ pub async fn send(url: &str, token: &Secret, b: &Built) -> Result<(), Failed> {
     }
     let text = r.text().await.unwrap_or_default();
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let why = v.pointer("/error/code").and_then(|m| m.as_str()).unwrap_or_default();
     let words = v.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or_default();
     let words = format!("{code} {}", crate::address::clean(words).chars().take(300).collect::<String>()).trim().to_string();
     Err(match code {
-        401 | 403 => Failed::Login,
+        401 => Failed::Login,
+        // The others have reasons that no login helps against, such as an
+        // account that has to be verified first
+        403 if ["ErrorAccessDenied", "Authorization_RequestDenied"].contains(&why) => Failed::Login,
         // Asked to wait, or not taken in at all
         429 | 503 => Failed::Later(words),
         // It broke in the middle of it

@@ -228,6 +228,16 @@ pub struct Subscription {
     pub unread: i64,
 }
 
+/// What a message that was sent is called afterwards.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Given {
+    /// As it was called here.
+    Same,
+    New(String),
+    /// The server gives it a name, but does not say which.
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Saved {
     pub id: i64,
@@ -298,7 +308,7 @@ UPDATE messages SET worded = 1 WHERE hash IN (SELECT hash FROM bodies);
 ALTER TABLE messages ADD COLUMN back INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE senders ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE muted(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, thread INTEGER NOT NULL, PRIMARY KEY(account, thread)) WITHOUT ROWID;
-CREATE TABLE awaits(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, message_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(account, message_id)) WITHOUT ROWID;
+CREATE TABLE awaits(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, message_id TEXT NOT NULL, at INTEGER NOT NULL, subject TEXT, PRIMARY KEY(account, message_id)) WITHOUT ROWID;
 CREATE TABLE templates(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, body TEXT NOT NULL);
 CREATE TABLE replies(uid TEXT PRIMARY KEY, answer INTEGER NOT NULL) WITHOUT ROWID;
 ALTER TABLE ops ADD COLUMN begun INTEGER NOT NULL DEFAULT 0;
@@ -316,7 +326,12 @@ PRAGMA user_version = 2;
 ";
 
 /// Words that belong to no message any more.
-const ORPHANS: &str = "DELETE FROM bodies WHERE hash NOT IN (SELECT hash FROM messages)";
+/// Drafts have files from messages, that are to be found also when the server
+/// has no such message any more.
+const ORPHANS: &str = "DELETE FROM bodies WHERE hash NOT IN (SELECT hash FROM messages UNION SELECT COALESCE(json_extract(draft, '$.source'), '') FROM drafts UNION SELECT COALESCE(json_extract(draft, '$.source'), '') FROM outbox)";
+
+/// What is waiting for the user to log in again, to go the other way.
+pub const NO_SMTP: &str = "no-smtp";
 
 /// The kind of a message `m`, as the user has taught it, with `s` its sender.
 const KIND: &str = "COALESCE(s.category, CASE WHEN s.written > 0 THEN 0 ELSE m.category END)";
@@ -344,6 +359,13 @@ fn message(r: &SqlRow) -> rusqlite::Result<Message> {
 /// One that nothing has had before.
 fn number(c: &Connection) -> R<i64> {
     c.query_row("UPDATE numbers SET last = last + 1 RETURNING last", [], |r| r.get(0)).map_err(e)
+}
+
+pub fn no_smtp() -> &'static str {
+    tr(
+        "Microsoft har stängt av den vanliga vägen att skicka för kontot. Logga in på kontot igen, så skickar Kuvert på ett annat sätt.",
+        "Microsoft has turned off the usual way to send for this account. Log in to the account again, and Kuvert sends in another way.",
+    )
 }
 
 fn marks(n: usize) -> String {
@@ -685,8 +707,9 @@ impl Store {
             if role == Role::Sent {
                 let at: Option<i64> = t
                     .query_row(
-                        "DELETE FROM awaits WHERE account = ?1 AND message_id = ?2 RETURNING at",
-                        params![account, head.message_id],
+                        "DELETE FROM awaits WHERE account = ?1 AND message_id = COALESCE((SELECT message_id FROM awaits WHERE account = ?1 AND message_id = ?2), (SELECT message_id FROM awaits WHERE account = ?1 AND subject = ?3 AND ?4 > ?5 ORDER BY at LIMIT 1)) RETURNING at",
+                        // By what it is about, only when it has just been sent
+                        params![account, head.message_id, head.subject, head.date, when::now() - 3600],
                         |r| r.get(0),
                     )
                     .optional()
@@ -858,6 +881,15 @@ impl Store {
             .query_row("SELECT b.raw FROM bodies b JOIN messages m ON m.hash = b.hash WHERE m.id = ?1", [message], |r| r.get(0))
             .optional()
             .map_err(e)
+    }
+
+    /// By the store's own name for it.
+    pub fn body_named(&self, hash: &str) -> R<Option<Vec<u8>>> {
+        self.r().query_row("SELECT raw FROM bodies WHERE hash = ?1", [hash], |r| r.get(0)).optional().map_err(e)
+    }
+
+    pub fn name_of(&self, message: i64) -> R<String> {
+        self.r().query_row("SELECT hash FROM messages WHERE id = ?1", [message], |r| r.get(0)).map_err(e)
     }
 
     // ── To look at ──────────────────────────────────────────────────────
@@ -1255,10 +1287,21 @@ impl Store {
                     recipients: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
                 },
                 send_at: r.get(6)?,
-                error: r.get(7)?,
+                error: r.get::<_, Option<String>>(7)?.map(|s| if s == NO_SMTP { no_smtp().into() } else { s }),
             })
         });
         v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    /// The account can send in another way now, and what waited for that goes.
+    pub fn send_waiting(&self, account: i64) -> R<()> {
+        self.c()
+            .execute(
+                "UPDATE outbox SET error = NULL, tries = 0, send_at = ?2 WHERE account = ?1 AND sending = 0 AND error = ?3",
+                params![account, when::now(), NO_SMTP],
+            )
+            .map_err(e)?;
+        Ok(())
     }
 
     /// The next one to send now. From here on it cannot be taken back.
@@ -1280,18 +1323,24 @@ impl Store {
         Ok(o.filter(|_| gone > 0))
     }
 
-    /// It has gone. `id`: what the server has given it, instead of ours.
-    pub fn sent(&self, o: &Outgoing, id: Option<&str>) -> R<()> {
+    /// It has gone. `id`: what the server calls it.
+    pub fn sent(&self, o: &Outgoing, id: Given) -> R<()> {
         let mut c = self.c();
         let t = c.transaction().map_err(e)?;
         if let Some(d) = o.draft.remind.filter(|_| !o.draft.robot) {
             t.execute(
-                "INSERT OR REPLACE INTO awaits(account, message_id, at) VALUES(?1, ?2, ?3)",
-                params![o.account, id.unwrap_or(&o.built.message_id), when::now() + i64::from(d) * 86_400],
+                "INSERT OR REPLACE INTO awaits(account, message_id, at, subject) VALUES(?1, ?2, ?3, ?4)",
+                params![
+                    o.account,
+                    if let Given::New(id) = &id { id } else { &o.built.message_id },
+                    when::now() + i64::from(d) * 86_400,
+                    (id == Given::Unknown).then(|| message::head(&o.built.raw).subject)
+                ],
             )
             .map_err(e)?;
         }
         t.execute("DELETE FROM outbox WHERE id = ?1", [o.id]).map_err(e)?;
+        let_go(&t, &o.draft.source)?;
         for r in o.built.recipients.iter().filter(|_| !o.draft.robot) {
             t.execute(
                 "INSERT INTO senders(email, written) VALUES(?1, 1) ON CONFLICT(email) DO UPDATE SET written = written + 1",
@@ -1378,15 +1427,20 @@ impl Store {
     }
 
     pub fn drop_draft(&self, id: i64) -> R<()> {
-        self.c().execute("DELETE FROM drafts WHERE id = ?1", [id]).map_err(e)?;
-        Ok(())
+        let c = self.c();
+        let source = c
+            .query_row("DELETE FROM drafts WHERE id = ?1 RETURNING COALESCE(json_extract(draft, '$.source'), '')", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(e)?;
+        let_go(&c, &source.unwrap_or_default())
     }
 
     /// One from the server, to go on with, if all of it has come.
     pub fn draft_from(&self, message: i64) -> R<Option<Draft>> {
         let Some(raw) = self.body(message)? else { return Ok(None) };
-        let copy: String = self.r().query_row("SELECT hash FROM messages WHERE id = ?1", [message], |r| r.get(0)).map_err(e)?;
-        Ok(Some(Draft::from_server(&raw, &copy)))
+        Draft::from_server(&raw, &self.name_of(message)?).map(Some)
     }
 
     /// The one on the server has been sent from here, or thrown away.
@@ -1609,7 +1663,19 @@ fn drop_message(t: &Connection, id: i64) -> R<()> {
     let hash: String = t.query_row("SELECT hash FROM messages WHERE id = ?1", [id], |r| r.get(0)).map_err(e)?;
     t.execute("DELETE FROM words WHERE rowid = ?1", [id]).map_err(e)?;
     t.execute("DELETE FROM messages WHERE id = ?1", [id]).map_err(e)?;
-    t.execute("DELETE FROM bodies WHERE hash = ?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE hash = ?1)", [hash]).map_err(e)?;
+    let_go(t, &hash)
+}
+
+/// The body of a message that may have been the last to use it.
+fn let_go(t: &Connection, hash: &str) -> R<()> {
+    if hash.is_empty() {
+        return Ok(());
+    }
+    t.execute(
+        "DELETE FROM bodies WHERE hash = ?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE hash = ?1) AND NOT EXISTS(SELECT 1 FROM drafts WHERE json_extract(draft, '$.source') = ?1) AND NOT EXISTS(SELECT 1 FROM outbox WHERE json_extract(draft, '$.source') = ?1)",
+        [hash],
+    )
+    .map_err(e)?;
     Ok(())
 }
 
@@ -1732,6 +1798,40 @@ mod tests {
 
     fn inbox(s: &Store) -> Vec<Row> {
         s.list(&Filter::new(View::Role(Role::Inbox))).unwrap()
+    }
+
+    #[test]
+    fn files_of_a_draft_outlive_its_message() {
+        let (s, a, [inb, ..]) = store();
+        let ids = s.arrived(inb, &[arrived(1, "Bo <bo@b.se>", "Fil", "1", "", "")]).unwrap();
+        s.set_body(ids[0], b"Subject: Fil\r\n\r\nx").unwrap();
+        let name = s.name_of(ids[0]).unwrap();
+        let d = Draft { source: name.clone(), body: "x".into(), ..Draft::default() };
+        let id = s.save_draft(None, a, &d).unwrap();
+        s.gone(inb, &[1]).unwrap();
+        s.c().execute(ORPHANS, []).unwrap();
+        assert!(s.message(ids[0]).unwrap().is_none() && s.body_named(&name).unwrap().is_some());
+        s.drop_draft(id).unwrap();
+        assert!(s.body_named(&name).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_reminder_when_the_server_does_not_say_the_name() {
+        let (s, a, [_, sent, ..]) = store();
+        let d = Draft { to: "bo@b.se".into(), subject: "Fråga".into(), body: "?".into(), remind: Some(3), ..Draft::default() };
+        let b = d.build(&Address::new("", "jag@exempel.se")).unwrap();
+        s.send(a, &d, &b, when::now()).unwrap();
+        let o = s.take_outgoing(a, when::now()).unwrap().unwrap();
+        s.sent(&o, Given::Unknown).unwrap();
+        let now = |uid, subject: &str, id: &str| {
+            let mut x = arrived(uid, "jag@exempel.se", subject, id, "", "");
+            x.header = String::from_utf8(x.header).unwrap().replace("Tue, 22 Dec 2026", "Tue, 22 Dec 2099").into_bytes();
+            x.received = when::now();
+            x
+        };
+        let ids = s.arrived(sent, &[now(1, "Annat", "1@ms"), now(2, "Fråga", "2@ms"), now(3, "Fråga", "3@ms")]).unwrap();
+        let waits: Vec<bool> = ids.iter().map(|i| s.message(*i).unwrap().unwrap().snoozed.is_some()).collect();
+        assert_eq!(waits, [false, true, false]);
     }
 
     #[test]
@@ -1975,7 +2075,7 @@ mod tests {
             s.send(a, &d, &d.build(&Address::new("Jag", "jag@exempel.se")).unwrap(), 0).unwrap();
             // The server has put its own id on it
             let id = format!("{n}@outlook.com");
-            s.sent(&s.outbox().unwrap()[0], Some(&id)).unwrap();
+            s.sent(&s.outbox().unwrap()[0], Given::New(id.clone())).unwrap();
             s.arrived(inb, &[arrived(20 + n, "eva@b.se", "Re", &format!("svar{n}"), &format!("<{id}>"), auto)]).unwrap();
             let ids = s.arrived(sent, &[arrived(n, "jag@exempel.se", "Fråga", &id, "", "")]).unwrap();
             assert_eq!(s.message(ids[0]).unwrap().unwrap().snoozed.is_some(), waits, "{n}");
@@ -2014,7 +2114,7 @@ mod tests {
         let d = Draft { to: "bo@b.se".into(), ..s.draft_from(ids[1]).unwrap().unwrap() };
         s.send(a, &d, &d.build(&Address::new("Jag", "jag@exempel.se")).unwrap(), 0).unwrap();
         assert!(left().is_empty() && s.message(ids[1]).unwrap().unwrap().folder == there);
-        s.sent(&s.outbox().unwrap()[0], None).unwrap();
+        s.sent(&s.outbox().unwrap()[0], Given::Same).unwrap();
         assert!(left().is_empty() && s.message(ids[1]).unwrap().unwrap().folder == f[3]);
         assert!(s.trash_copy("").unwrap().is_empty());
     }
@@ -2073,7 +2173,7 @@ mod tests {
         assert!(s.take_outgoing(a, now + 99).unwrap().is_none() && s.outbox().unwrap()[0].error.is_some());
         s.send_again(id, now).unwrap();
         s.take_outgoing(a, now).unwrap().unwrap();
-        s.sent(&o, None).unwrap();
+        s.sent(&o, Given::Same).unwrap();
         assert!(s.outbox().unwrap().is_empty());
         let n = s.save_draft(None, a, &d).unwrap();
         assert_eq!(s.save_draft(Some(n), a, &d).unwrap(), n);
@@ -2183,7 +2283,7 @@ mod tests {
                 Draft { to: "anna@bosse.se".into(), subject: "Fråga".into(), body: "?".into(), remind: Some(days), ..Draft::default() };
             let id = s.send(a, &d, &d.build(&me).unwrap(), 0).unwrap();
             let o = s.outbox().unwrap().into_iter().find(|o| o.id == id).unwrap();
-            s.sent(&o, None).unwrap();
+            s.sent(&o, Given::Same).unwrap();
             o.built.message_id
         };
         let (one, two) = (send(1), send(1));

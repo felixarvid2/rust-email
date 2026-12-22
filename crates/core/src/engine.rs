@@ -20,7 +20,7 @@ use crate::oauth::{self, LoggedIn, Refused, Tokens};
 use crate::provider::{Provider, Security};
 use crate::query::Query;
 use crate::secrets::{Secret, Secrets, login_name};
-use crate::store::{Account, Op, Outgoing, Role, Store, Waiting};
+use crate::store::{self, Account, Given, Op, Outgoing, Role, Store, Waiting};
 use crate::{compose, graph, tr, when};
 
 const FOLDERS: usize = 40;
@@ -161,6 +161,7 @@ impl Engine {
         keep(&self.secrets, &l.email, refresh).await?;
         let id = self.store.add_account(l.provider, &l.email, &l.name)?;
         let account = self.store.accounts()?.into_iter().find(|a| a.id == id).ok_or("account")?;
+        self.store.send_waiting(id)?;
         self.begin(account, client, Some(l.tokens));
         Ok(id)
     }
@@ -897,7 +898,7 @@ impl Sender {
     async fn one(&self, o: Outgoing) {
         let r = match self.deliver(&o).await {
             Ok(id) => {
-                let r = self.store.sent(&o, id.as_deref());
+                let r = self.store.sent(&o, id);
                 let _ = self.events.send(Event::Sent(o.id));
                 let _ = self.reader.send(Command::Sync);
                 r
@@ -918,13 +919,9 @@ impl Sender {
                 r
             }
             Err(NotSent::NoSmtp) => {
-                let words = tr(
-                    "Microsoft har stängt av den vanliga vägen att skicka för kontot. Logga in på kontot igen, så skickar Kuvert på ett annat sätt.",
-                    "Microsoft has turned off the usual way to send for this account. Log in to the account again, and Kuvert sends in another way.",
-                );
-                let r = self.store.not_sent(o.id, Some(words)).map(|_| ());
+                let r = self.store.not_sent(o.id, Some(store::NO_SMTP)).map(|_| ());
                 let _ = self.events.send(Event::NoSmtp(self.account));
-                let _ = self.events.send(Event::NotSent(o.id, words.into()));
+                let _ = self.events.send(Event::NotSent(o.id, store::no_smtp().into()));
                 r
             }
         };
@@ -934,8 +931,7 @@ impl Sender {
         let _ = self.events.send(Event::Changed);
     }
 
-    /// Returns the id that the server has given it, if it has changed it.
-    async fn deliver(&self, o: &Outgoing) -> Result<Option<String>, NotSent> {
+    async fn deliver(&self, o: &Outgoing) -> Result<Given, NotSent> {
         let envelope = compose::envelope(&self.login.email, &o.built.recipients).map_err(NotSent::Stop)?;
         let token = self.token(None).await?;
         // Up to here nothing has been sent, and it can safely be tried again
@@ -944,7 +940,7 @@ impl Sender {
             r => r,
         };
         if matches!(smtp, Err(NotSent::NoSmtp)) {
-            return self.other_way(o).await.map(|()| None);
+            return self.other_way(o).await.map(|()| Given::Unknown);
         }
         let mut smtp = smtp?;
         // Nothing in there gives up by itself. From 20 kB a second.
@@ -955,7 +951,7 @@ impl Sender {
         // It has gone, or not. What comes after does not change that.
         tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(5), smtp.abort()).await });
         match r {
-            Ok(r) => Ok(r.message().find_map(|l| given_id(self.login.provider, l))),
+            Ok(r) => Ok(r.message().find_map(|l| given_id(self.login.provider, l)).map_or(Given::Same, Given::New)),
             Err(e) if e.is_permanent() || e.is_client() => Err(NotSent::Stop(explain(&e))),
             Err(e) if e.is_transient() => Err(NotSent::Later(explain(&e))),
             // Lost on the way: it may have come all the same

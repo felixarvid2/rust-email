@@ -48,6 +48,8 @@ pub struct Draft {
     /// Files of a message that is sent on: where the copy is, and in which
     /// message and place it can be found again when the copy is gone.
     pub carried: Vec<(PathBuf, i64, usize)>,
+    /// The store's name for that message, which it keeps as long as this does.
+    pub source: String,
     /// Written by Kuvert to get the user off a list. Whom it goes to does not
     /// become somebody that the user knows.
     pub robot: bool,
@@ -161,24 +163,40 @@ impl Draft {
     }
 
     /// One that was begun in another program, to go on with here. Its files are
-    /// not in it yet.
-    pub fn from_server(raw: &[u8], copy: &str) -> Self {
+    /// not in it yet. Not one that would lose something by it.
+    pub fn from_server(raw: &[u8], copy: &str) -> Result<Self, String> {
         let h = crate::message::head(raw);
-        let page = crate::message::body(raw).page;
+        let body = crate::message::body(raw);
+        if body.encrypted {
+            return Err(tr(
+                "Utkastet är krypterat och går bara att fortsätta på där det skrevs.",
+                "The draft is encrypted, and can only be gone on with where it was written.",
+            )
+            .into());
+        }
+        if body.page.cut {
+            return Err(tr(
+                "Utkastet är för långt för Kuvert. Fortsätt på det där det skrevs.",
+                "The draft is too long for Kuvert. Go on with it where it was written.",
+            )
+            .into());
+        }
         let mut refs = h.refs;
         let answers = refs.pop().unwrap_or_default();
-        Self {
+        let [to, cc, bcc] = crate::message::addressed(raw);
+        Ok(Self {
             kind: if answers.is_empty() { Kind::New } else { Kind::Reply },
-            to: write_list(&h.to),
-            cc: write_list(&h.cc),
-            bcc: write_list(&crate::message::hidden(raw)),
+            to,
+            cc,
+            bcc,
             subject: h.subject,
-            body: page.words(false, true),
+            body: if body.has_html { body.page.markdown() } else { body.page.words(false, true) },
             answers,
             refs,
             copy: copy.into(),
+            source: copy.into(),
             ..Self::default()
-        }
+        })
     }
 
     /// To leave a list, as the list has asked for it: to one address, with a
@@ -502,5 +520,26 @@ mod tests {
         d.to = "a@b.se, trasig".into();
         assert!(d.problem().unwrap().contains("trasig"));
         assert!(Draft::default().is_empty() && Draft::default().problem().is_some());
+    }
+
+    #[test]
+    fn gone_on_with_from_another_program() {
+        let html = "To: bo@b.se, Eva, Kalle <kalle@c.se>\r\nSubject: Avtal\r\nContent-Type: text/html\r\n\r\n<h2>Hej</h2><p>Läs <a href=\"https://docs.example.com/d/a(b)\">avtalet</a> <b>nu </b>och <i>noga</i>.</p><ul><li>ett</ul><p><a href=\"https://a.example/\">https://a.example</a></p>";
+        let d = Draft::from_server(html.as_bytes(), "x").unwrap();
+        assert_eq!(d.body, "## Hej\n\nLäs [avtalet](https://docs.example.com/d/a%28b%29) **nu** och *noga*.\n\n- ett\n\nhttps://a.example");
+        assert_eq!(d.to, "bo@b.se, Eva, Kalle <kalle@c.se>");
+        assert!(d.problem().unwrap().contains("Eva"));
+        let sent = markdown(&d.body);
+        assert!(
+            sent.contains("<a href=\"https://docs.example.com/d/a%28b%29\">avtalet</a> <strong>nu</strong> och <em>noga</em>"),
+            "{sent}"
+        );
+        // Not one that would lose its end, or that is locked
+        let long = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{}", "<p>rad</p>".repeat(8000));
+        assert!(Draft::from_server(long.as_bytes(), "x").is_err());
+        let locked = "Subject: x\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b--\r\n";
+        assert!(Draft::from_server(locked.as_bytes(), "x").is_err());
+        let many = format!("To: {}\r\n\r\nx", (0..600).map(|n| format!("a{n}@b.se")).collect::<Vec<_>>().join(",\r\n "));
+        assert_eq!(parse_list(&Draft::from_server(many.as_bytes(), "x").unwrap().to).len(), 600);
     }
 }

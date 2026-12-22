@@ -873,6 +873,10 @@ impl App {
                 Task::none()
             }
             Message::OpenSaved(id) => {
+                // What is open is newer than what is in the list
+                if self.writing.as_ref().is_some_and(|w| w.is_kept_as(id)) {
+                    return Task::none();
+                }
                 let Some(s) = self.saved.iter().find(|s| s.id == id).cloned() else { return Task::none() };
                 if s.elsewhere { self.go_on(s.id, s.account) } else { self.edit(s.account, s.draft, Some(s.id)) }
             }
@@ -1042,12 +1046,14 @@ impl App {
             Message::Handled(account, id, archive) => {
                 let Some(post) = self.post.clone() else { return Task::none() };
                 self.write_down(move || {
-                    post.store.mark(&[id], false, true)?;
-                    if archive {
-                        post.store.move_to(&[id], Role::Archive, 0)?;
-                    }
+                    // It may have been moved since it was told of
+                    let here = post.store.message(id)?.is_some_and(|m| m.role == Role::Inbox);
+                    let r = post
+                        .store
+                        .mark(&[id], false, true)
+                        .and_then(|()| if archive && here { post.store.move_to(&[id], Role::Archive, 0).map(|_| ()) } else { Ok(()) });
                     post.work([account]);
-                    Ok(())
+                    r
                 })
             }
             Message::Focused(on) => {
@@ -1086,6 +1092,10 @@ impl App {
             Event::Body(id) if self.going_on == Some(id) => {
                 let account = self.saved.iter().find(|s| s.elsewhere && s.id == id).map(|s| s.account);
                 self.going_on = None;
+                if self.writing.is_some() || self.place != Place::Drafts {
+                    // Not over what the user does now
+                    return self.say(tr("Utkastet är hämtat och går att öppna.", "The draft has come, and can be opened."));
+                }
                 account.map_or_else(Task::none, |a| self.go_on(id, a))
             }
             Event::Body(id) => match &self.open {

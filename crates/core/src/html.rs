@@ -97,6 +97,48 @@ impl Page {
         Self::words_of(&self.blocks[..end], links)
     }
 
+    /// The words as they are written here, for one that is to be written on:
+    /// with the links, and what is bold or leaning.
+    pub fn markdown(&self) -> String {
+        let mut page = self.clone();
+        for b in &mut page.blocks {
+            let Block::Text { spans, kind, .. } = b else { continue };
+            for s in spans.iter_mut() {
+                let mark = |t: &str, m: &str| {
+                    // The marks stand close to the words, or they are none
+                    let words = t.trim();
+                    if words.is_empty() { t.to_string() } else { t.replacen(words, &format!("{m}{words}{m}"), 1) }
+                };
+                if let Some(l) = s.link.as_deref().filter(|l| links::allowed(l).is_some()) {
+                    let words = s.text.trim();
+                    let bare = l.trim_start_matches("mailto:").trim_end_matches('/');
+                    if !words.is_empty() && words.trim_end_matches('/') != bare {
+                        let link = format!("[{}]({})", words.replace(['[', ']'], ""), l.replace('(', "%28").replace(')', "%29"));
+                        s.text = s.text.replacen(words, &link, 1);
+                    }
+                }
+                if s.italic {
+                    s.text = mark(&s.text, "*");
+                }
+                if s.bold {
+                    s.text = mark(&s.text, "**");
+                }
+                if s.strike {
+                    s.text = mark(&s.text, "~~");
+                }
+            }
+            if let (Kind::Heading(n), Some(s)) = (&kind, spans.first_mut()) {
+                s.text = format!("{} {}", "#".repeat(usize::from(*n)), s.text.trim_start());
+            }
+            if let Kind::Item(m, _) = kind
+                && !m.ends_with('.')
+            {
+                *m = "-".into();
+            }
+        }
+        page.words(false, true)
+    }
+
     /// For the agent: what the program folds away is told apart, so that
     /// nothing is said there that the user does not know of.
     pub fn words_for_agent(&self, quoted: bool) -> String {
@@ -111,11 +153,16 @@ impl Page {
 
     fn words_of(blocks: &[Block], links: bool) -> String {
         let mut out = String::new();
+        let mut in_list = false;
         for b in blocks {
             if out.len() > MAX_WORDS {
                 break;
             }
             let Block::Text { spans, kind, quote } = b else { continue };
+            if std::mem::replace(&mut in_list, matches!(kind, Kind::Item(..))) && !in_list {
+                // Or it would be a part of the last thing in the list
+                out.push('\n');
+            }
             let mut line = String::new();
             for (i, s) in spans.iter().enumerate() {
                 line.push_str(&s.text);

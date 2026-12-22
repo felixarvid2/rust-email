@@ -20,6 +20,7 @@ import grp
 import json
 import os
 import pwd
+import re
 import secrets
 import shutil
 import signal
@@ -179,6 +180,8 @@ class Smtp:
         head = email.message_from_bytes(raw)
         to = [a for _, a in email.utils.getaddresses(head.get_all("To", []) + head.get_all("Cc", []))]
         print("other way", file=self.log, flush=True)
+        # Exchange gives it a name of its own
+        raw = re.sub(rb"(?im)^message-id:.*(?:\r\n[ \t].*)*", b"Message-ID: <" + secrets.token_hex(8).encode() + b"@outlook.example>", raw, count=1)
         self.sent(sender, to, raw)
 
     def sent(self, sender, to, raw):

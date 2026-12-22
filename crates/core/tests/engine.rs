@@ -248,21 +248,30 @@ async fn story(servers: &Servers) {
     // ── One that may not send as usual: first the user is asked to log in
     // again, and then it goes the other way
     http.post(format!("http://127.0.0.1:{}/close", servers.http)).body("sam.ek@hotmail.example").send().await.unwrap();
-    let d = Draft { to: "Bo <bo@example.net>".into(), subject: "Andra vägen".into(), body: "Räksmörgås".into(), ..Draft::default() };
+    let d = Draft {
+        to: "Bo <bo@example.net>".into(),
+        subject: "Andra vägen".into(),
+        body: "Räksmörgås".into(),
+        remind: Some(2),
+        ..Draft::default()
+    };
     let b = d.build(&Address::new("Sam Ek", "sam.ek@hotmail.example")).unwrap();
     let id = store.send(other, &d, &b, when::now()).unwrap();
     engine.tell(other, Command::Work);
     until(&mut rx, "that it is closed", |e| *e == Event::NoSmtp(other)).await;
     until(&mut rx, "not sent", |e| matches!(e, Event::NotSent(n, _) if *n == id)).await;
-    store.unsend(id).unwrap();
     let (l, client) = log_in(Provider::Microsoft, true).await;
     assert_eq!(engine.add(l, client).await.unwrap(), other);
-    let id = store.send(other, &d, &b, when::now()).unwrap();
-    engine.tell(other, Command::Work);
     until(&mut rx, "sent the other way", |e| *e == Event::Sent(id)).await;
     let log = std::fs::read_to_string(servers.log.path()).unwrap();
     assert!(log.lines().any(|l| l == "other way"));
     soon("among the sent", || find(&store, View::Role(Role::Sent), "Andra vägen").is_some()).await;
+    // The server has called it something else, and it is still waited for
+    soon("a reminder", || {
+        let r = find(&store, View::Role(Role::Sent), "Andra vägen").unwrap();
+        store.message(r.messages[0]).unwrap().unwrap().snoozed.is_some()
+    })
+    .await;
     // One that somebody would get in secret does not go at all
     let d = Draft { bcc: "dold@example.net".into(), ..d };
     let b = d.build(&Address::new("Sam Ek", "sam.ek@hotmail.example")).unwrap();

@@ -106,10 +106,14 @@ pub struct Writing {
 /// The files of a message that is sent on are copies that are gone when the
 /// session ends, but the message is still there.
 fn again(store: &kuvert_core::store::Store, d: &mut Draft) {
+    if d.files.iter().all(|p| p.exists()) {
+        return;
+    }
+    let named = store.body_named(&d.source).ok().flatten();
     for (path, id, index) in &mut d.carried {
         let Some(old) = d.files.iter_mut().find(|p| *p == path && !p.exists()) else { continue };
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let raw = store.body(*id).ok().flatten().unwrap_or_default();
+        let raw = named.clone().or_else(|| store.body(*id).ok().flatten()).unwrap_or_default();
         if let Some(p) = kuvert_core::message::attachment(&raw, *index).and_then(|b| files::temporary(&name, &b).ok()) {
             old.clone_from(&p);
             *path = p;
@@ -121,6 +125,10 @@ impl Writing {
     pub fn set_text(&mut self, s: &str) {
         self.body = text_editor::Content::with_text(s);
         self.turn += 1;
+    }
+
+    pub fn is_kept_as(&self, id: i64) -> bool {
+        self.saved == Some(id)
     }
 
     pub fn touched(&mut self) {
@@ -245,6 +253,7 @@ impl App {
     /// Opens a draft, and puts away the one that is open.
     pub fn edit(&mut self, account: i64, mut draft: Draft, saved: Option<i64>) -> Task {
         let away = self.put_away();
+        self.going_on = None;
         if let Some(post) = &self.post {
             again(&post.store, &mut draft);
         }
@@ -308,6 +317,7 @@ impl App {
         blocking(
             move || {
                 let raw = post.store.body(id).ok().flatten().unwrap_or_default();
+                d.source = post.store.name_of(id).unwrap_or_default();
                 for a in all {
                     if let Some(p) = kuvert_core::message::attachment(&raw, a.index).and_then(|b| files::temporary(&a.name, &b).ok()) {
                         d.carried.push((p.clone(), id, a.index));
@@ -355,7 +365,8 @@ impl App {
                 if let Some(id) = saved {
                     post.store.drop_draft(id)?;
                 }
-                let mut moves = post.store.trash_copy(&draft.copy)?;
+                // Whatever comes of that one, this can be taken back
+                let mut moves = post.store.trash_copy(&draft.copy).unwrap_or_default();
                 if let Some(id) = message {
                     moves.extend(post.store.move_to(&[id], kuvert_core::store::Role::Trash, crate::app::PATIENCE)?);
                 }
@@ -538,14 +549,19 @@ impl App {
             }
             WriteMessage::Dropped(list) => {
                 w.over = false;
-                let v = files::dropped(&list);
-                if v.is_empty() {
-                    return self.say(tr(
-                        "Bara filer på datorn kan bifogas, inte mappar.",
-                        "Only files on the computer can be attached, not folders.",
-                    ));
-                }
-                self.write_update(WriteMessage::Added(v))
+                blocking(
+                    move || files::dropped(&list),
+                    |v| {
+                        if v.is_empty() {
+                            let words = tr(
+                                "Bara filer på datorn kan bifogas, inte mappar.",
+                                "Only files on the computer can be attached, not folders.",
+                            );
+                            return Message::Done(Err(words.into()));
+                        }
+                        say(WriteMessage::Added(v))
+                    },
+                )
             }
             WriteMessage::DropFile(i) => {
                 if i < w.draft.files.len() {
@@ -603,6 +619,8 @@ impl App {
                 self.ask(Dialog::Template(name))
             }
             WriteMessage::Close => self.put_away(),
+            // It is on its way, and is taken back from there
+            WriteMessage::Discard if w.sending => Task::none(),
             WriteMessage::Discard => {
                 let (saved, account, draft) = (w.saved, w.account, w.now());
                 self.writing = None;
