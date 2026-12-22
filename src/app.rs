@@ -105,6 +105,7 @@ pub enum Message {
     Open(i64),
     Choose(i64),
     ChooseNone,
+    Held(keyboard::Modifiers),
     Hover(i64, bool),
     Scrolled(f32, f32, f32),
     OpenSaved(i64),
@@ -157,6 +158,8 @@ pub enum Message {
 pub enum Menu {
     /// For the conversation.
     More,
+    /// For one line in the list.
+    Row(i64),
     /// For one message.
     Letter(i64),
     /// When to send.
@@ -236,6 +239,8 @@ pub struct App {
     pub scrolled: (f32, f32, f32),
     pub find: Option<Find>,
     pub chosen: HashSet<i64>,
+    /// The keys that are held down when something is pressed.
+    held: keyboard::Modifiers,
     pub cursor: Option<i64>,
     pub hover: Option<i64>,
     pub open: Option<Conversation>,
@@ -346,6 +351,7 @@ impl Application for App {
             scrolled: (0.0, 600.0, 0.0),
             find: None,
             chosen: HashSet::new(),
+            held: keyboard::Modifiers::empty(),
             cursor: None,
             hover: None,
             open: None,
@@ -389,6 +395,7 @@ impl Application for App {
                     let always = shortcut || enter || key == Key::Named(Named::Escape);
                     (!captured || always).then_some(Message::Key(key, modifiers, captured && !shortcut, written))
                 }
+                cosmic::iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Message::Held(m)),
                 // The fields keep this to themselves
                 cosmic::iced::Event::Dnd(DndEvent::Offer(_, OfferEvent::Leave)) => {
                     Some(Message::Write(crate::write::WriteMessage::Over(false)))
@@ -854,8 +861,23 @@ impl App {
                 self.only_unread = on;
                 self.turn_page()
             }
+            Message::Open(t) if self.held.shift() => {
+                // All from the one that was touched last
+                let at = |t: i64| self.rows.iter().position(|r| r.thread == t);
+                let Some(end) = at(t) else { return Task::none() };
+                let start = self.cursor.and_then(at).unwrap_or(end);
+                let some: Vec<i64> = self.rows[start.min(end)..=start.max(end)].iter().map(|r| r.thread).collect();
+                self.chosen.extend(some);
+                Task::none()
+            }
+            Message::Open(t) if self.held.control() => self.handle(Message::Choose(t)),
             Message::Open(t) => self.open_thread(t),
+            Message::Held(m) => {
+                self.held = m;
+                Task::none()
+            }
             Message::Choose(t) => {
+                self.menu = None;
                 if !self.chosen.remove(&t) {
                     self.chosen.insert(t);
                 }
@@ -1106,6 +1128,7 @@ impl App {
             }
             Message::Focused(on) => {
                 self.focused = on;
+                self.held = keyboard::Modifiers::empty();
                 Task::none()
             }
             Message::Reader(m) => self.reader_update(m),

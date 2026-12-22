@@ -10,7 +10,7 @@ use kuvert_core::message::Category;
 use kuvert_core::store::{Outgoing, Role, Row, Saved, View};
 use kuvert_core::{sv, tr, when};
 
-use crate::app::{App, INBOX, Message, Overlay, Place, find_id, list_id};
+use crate::app::{App, INBOX, Menu, Message, Overlay, Place, find_id, list_id};
 use crate::art;
 use crate::cmd::Cmd;
 use crate::dialogs::DialogMessage;
@@ -536,11 +536,43 @@ impl App {
             look.flat(false, look.m)
         };
         let b = button::custom(all).padding([6, 10, 6, 4]).width(Length::Fill).height(ROW).class(class).on_press(Message::Open(r.thread));
-        mouse_area(b)
+        let menu = Menu::Row(r.thread);
+        let b = mouse_area(b)
             .on_enter(Message::Hover(r.thread, true))
             .on_exit(Message::Hover(r.thread, false))
-            .on_right_press(Message::Choose(r.thread))
-            .into()
+            .on_right_press(Message::Menu(Some(menu.clone())));
+        let mut p = widget::popover(b).on_close(Message::Menu(None)).position(widget::popover::Position::Bottom);
+        if self.menu == Some(menu) {
+            p = p.popup(self.row_menu(look, r));
+        }
+        p.into()
+    }
+
+    /// For all that are chosen, when it is one of them.
+    fn row_menu(&self, look: Look, r: &Row) -> Element<'_, Message> {
+        let many = self.chosen.len() > 1 && self.chosen.contains(&r.thread);
+        let here = |role| self.place == Place::Mail(View::Role(role)) && self.find.is_none();
+        let mut all = vec![];
+        if !many {
+            all.extend([Cmd::Reply, Cmd::Forward]);
+        }
+        all.push(if here(Role::Archive) || here(Role::Trash) || here(Role::Junk) { Cmd::ToInbox } else { Cmd::Archive });
+        all.extend([Cmd::Delete, Cmd::Snooze, Cmd::MoveTo, if r.unread { Cmd::Read } else { Cmd::Unread }, Cmd::Star, Cmd::Mute]);
+        if !here(Role::Junk) {
+            all.push(Cmd::Spam);
+        }
+        if !many {
+            all.push(Cmd::Block);
+        }
+        let words = |c| match c {
+            Cmd::Star if r.starred => tr("Ta bort stjärnan", "Remove the star"),
+            Cmd::Mute if r.muted => tr("Sluta tysta samtalet", "Unmute the conversation"),
+            c => c.title(),
+        };
+        let mut items: Vec<_> = all.into_iter().map(|c| (c.icon(), words(c).to_string(), Message::DoTo(c, r.thread))).collect();
+        let choose = if self.chosen.contains(&r.thread) { tr("Avmarkera", "Deselect") } else { Cmd::Choose.title() };
+        items.push((Cmd::Choose.icon(), choose.into(), Message::Choose(r.thread)));
+        crate::reader::menu(look, items)
     }
 
     fn saved_list(&self, look: Look) -> Element<'_, Message> {
