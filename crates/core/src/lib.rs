@@ -9,6 +9,7 @@ pub mod compose;
 pub mod config;
 pub mod engine;
 pub mod files;
+pub mod fuzzy;
 pub mod html;
 pub mod i18n;
 pub mod imap;

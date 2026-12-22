@@ -1,0 +1,314 @@
+//! Everything that can be done, with its name, sign and keys. The letters are
+//! those of Gmail, which many hands know already.
+
+use cosmic::iced::keyboard::key::Named;
+use cosmic::iced::keyboard::{Key, Modifiers};
+use kuvert_core::tr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmd {
+    Write,
+    Reply,
+    ReplyAll,
+    Forward,
+    Archive,
+    ToInbox,
+    Delete,
+    Spam,
+    Star,
+    Read,
+    Unread,
+    Snooze,
+    MoveTo,
+    Undo,
+    Next,
+    Previous,
+    Open,
+    Back,
+    Choose,
+    ChooseAll,
+    Find,
+    Palette,
+    Agent,
+    Summary,
+    Replies,
+    Translate,
+    Check,
+    Brief,
+    Tidy,
+    Sync,
+    OnlyUnread,
+    NextTab,
+    Sidebar,
+    Inbox,
+    Starred,
+    Snoozed,
+    Sent,
+    Drafts,
+    Archived,
+    Spammed,
+    Trash,
+    Login,
+    Settings,
+    Keys,
+    Quit,
+}
+
+impl Cmd {
+    pub const ALL: [Self; 45] = [
+        Self::Write,
+        Self::Reply,
+        Self::ReplyAll,
+        Self::Forward,
+        Self::Archive,
+        Self::ToInbox,
+        Self::Delete,
+        Self::Spam,
+        Self::Star,
+        Self::Read,
+        Self::Unread,
+        Self::Snooze,
+        Self::MoveTo,
+        Self::Undo,
+        Self::Next,
+        Self::Previous,
+        Self::Open,
+        Self::Back,
+        Self::Choose,
+        Self::ChooseAll,
+        Self::Find,
+        Self::Palette,
+        Self::Agent,
+        Self::Summary,
+        Self::Replies,
+        Self::Translate,
+        Self::Check,
+        Self::Brief,
+        Self::Tidy,
+        Self::Sync,
+        Self::OnlyUnread,
+        Self::NextTab,
+        Self::Sidebar,
+        Self::Inbox,
+        Self::Starred,
+        Self::Snoozed,
+        Self::Sent,
+        Self::Drafts,
+        Self::Archived,
+        Self::Spammed,
+        Self::Trash,
+        Self::Login,
+        Self::Settings,
+        Self::Keys,
+        Self::Quit,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Write => tr("Nytt mejl", "New message"),
+            Self::Reply => tr("Svara", "Reply"),
+            Self::ReplyAll => tr("Svara alla", "Reply all"),
+            Self::Forward => tr("Vidarebefordra", "Forward"),
+            Self::Archive => tr("Arkivera", "Archive"),
+            Self::ToInbox => tr("Flytta till inkorgen", "Move to the inbox"),
+            Self::Delete => tr("Ta bort", "Delete"),
+            Self::Spam => tr("Skräppost", "Spam"),
+            Self::Star => tr("Stjärnmärk", "Star"),
+            Self::Read => tr("Markera som läst", "Mark as read"),
+            Self::Unread => tr("Markera som oläst", "Mark as unread"),
+            Self::Snooze => tr("Snooza", "Snooze"),
+            Self::MoveTo => tr("Flytta till mapp", "Move to folder"),
+            Self::Undo => tr("Ångra", "Undo"),
+            Self::Next => tr("Nästa", "Next"),
+            Self::Previous => tr("Föregående", "Previous"),
+            Self::Open => tr("Öppna", "Open"),
+            Self::Back => tr("Tillbaka", "Back"),
+            Self::Choose => tr("Markera", "Select"),
+            Self::ChooseAll => tr("Markera alla", "Select all"),
+            Self::Find => tr("Sök", "Search"),
+            Self::Palette => tr("Allt i ett fält", "Everything in one field"),
+            Self::Agent => tr("AI-agenten", "The AI agent"),
+            Self::Summary => tr("Sammanfatta", "Summarise"),
+            Self::Replies => tr("Föreslå svar", "Suggest replies"),
+            Self::Translate => tr("Översätt", "Translate"),
+            Self::Check => tr("Är det äkta?", "Is it genuine?"),
+            Self::Brief => tr("Dagens post i korthet", "The day's mail in short"),
+            Self::Tidy => tr("Städa inkorgen", "Tidy the inbox"),
+            Self::Sync => tr("Hämta mejl", "Get mail"),
+            Self::OnlyUnread => tr("Visa bara olästa", "Show only unread"),
+            Self::NextTab => tr("Nästa flik", "Next tab"),
+            Self::Sidebar => tr("Sidofältet", "The sidebar"),
+            Self::Inbox => tr("Inkorgen", "Inbox"),
+            Self::Starred => tr("Stjärnmärkt", "Starred"),
+            Self::Snoozed => tr("Snoozat", "Snoozed"),
+            Self::Sent => tr("Skickat", "Sent"),
+            Self::Drafts => tr("Utkast", "Drafts"),
+            Self::Archived => tr("Arkivet", "Archive"),
+            Self::Spammed => tr("Skräpposten", "Spam"),
+            Self::Trash => tr("Papperskorgen", "Trash"),
+            Self::Login => tr("Lägg till konto", "Add account"),
+            Self::Settings => tr("Inställningar", "Settings"),
+            Self::Keys => tr("Kortkommandon", "Keyboard shortcuts"),
+            Self::Quit => tr("Avsluta", "Quit"),
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Write => "kuvert:write",
+            Self::Reply => "kuvert:reply",
+            Self::ReplyAll => "kuvert:reply-all",
+            Self::Forward => "kuvert:forward",
+            Self::Archive | Self::Archived => "kuvert:archive",
+            Self::ToInbox | Self::Inbox => "kuvert:inbox",
+            Self::Delete | Self::Trash => "user-trash-symbolic",
+            Self::Spam | Self::Spammed => "kuvert:spam",
+            Self::Star | Self::Starred => "kuvert:star",
+            Self::Read => "kuvert:mail-open",
+            Self::Unread | Self::OnlyUnread => "kuvert:mail",
+            Self::Snooze | Self::Snoozed => "kuvert:snooze",
+            Self::MoveTo => "folder-symbolic",
+            Self::Undo => "edit-undo-symbolic",
+            Self::Next => "pan-down-symbolic",
+            Self::Previous => "pan-up-symbolic",
+            Self::Open | Self::NextTab => "go-next-symbolic",
+            Self::Back => "go-previous-symbolic",
+            Self::Choose | Self::ChooseAll => "object-select-symbolic",
+            Self::Find => "system-search-symbolic",
+            Self::Palette | Self::Keys => "input-keyboard-symbolic",
+            Self::Agent | Self::Summary | Self::Replies | Self::Brief | Self::Tidy => "kuvert:agent",
+            Self::Translate => "kuvert:translate",
+            Self::Check => "kuvert:shield",
+            Self::Sync => "view-refresh-symbolic",
+            Self::Sidebar => "kuvert:sidebar",
+            Self::Sent => "kuvert:sent",
+            Self::Drafts => "edit-symbolic",
+            Self::Login => "list-add-symbolic",
+            Self::Settings => "emblem-system-symbolic",
+            Self::Quit => "window-close-symbolic",
+        }
+    }
+
+    /// Those that always work, and the single letter.
+    pub fn keys(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Write => ("Ctrl+N", "c"),
+            Self::Reply => ("Ctrl+R", "r"),
+            Self::ReplyAll => ("Ctrl+Shift+R", "a"),
+            Self::Forward => ("Ctrl+Shift+F", "f"),
+            Self::Archive => ("Ctrl+E", "e"),
+            Self::Delete => ("Delete", "#"),
+            Self::Spam => ("", "!"),
+            Self::Star => ("Ctrl+D", "s"),
+            Self::Read => ("", "Shift+I"),
+            Self::Unread => ("Ctrl+U", "Shift+U"),
+            Self::Snooze => ("Ctrl+B", "b"),
+            Self::MoveTo => ("Ctrl+Shift+V", "v"),
+            Self::Undo => ("Ctrl+Z", "z"),
+            Self::Next => ("↓", "j"),
+            Self::Previous => ("↑", "k"),
+            Self::Open => ("Enter", "o"),
+            Self::Back => ("Esc", "u"),
+            Self::Choose => ("", "x"),
+            Self::ChooseAll => ("Ctrl+A", ""),
+            Self::Find => ("Ctrl+F", "/"),
+            Self::Palette => ("Ctrl+K", ""),
+            Self::Agent => ("Ctrl+J", ""),
+            Self::Sync => ("F5", ""),
+            Self::NextTab => ("Ctrl+Tab", ""),
+            Self::Sidebar => ("F9", ""),
+            Self::Inbox => ("Ctrl+1", "g i"),
+            Self::Starred => ("Ctrl+2", "g s"),
+            Self::Snoozed => ("Ctrl+3", "g b"),
+            Self::Sent => ("Ctrl+4", "g t"),
+            Self::Drafts => ("Ctrl+5", "g d"),
+            Self::Archived => ("Ctrl+6", "g a"),
+            Self::Settings => ("Ctrl+,", ""),
+            Self::Keys => ("F1", "?"),
+            Self::Quit => ("Ctrl+Q", ""),
+            _ => ("", ""),
+        }
+    }
+
+    /// The name and the keys, for a tip.
+    pub fn tip(self, letters: bool) -> String {
+        let (always, letter) = self.keys();
+        let keys = if letters && !letter.is_empty() { letter } else { always };
+        if keys.is_empty() { self.title().into() } else { format!("{}  ({keys})", self.title()) }
+    }
+
+    /// Those that work with anything in focus.
+    pub fn from_key(key: &Key, m: Modifiers) -> Option<Self> {
+        if let Key::Named(n) = key {
+            return Some(match n {
+                Named::F1 => Self::Keys,
+                Named::F5 => Self::Sync,
+                Named::F9 => Self::Sidebar,
+                Named::Tab if m.control() => Self::NextTab,
+                _ => return None,
+            });
+        }
+        let Key::Character(c) = key else { return None };
+        if !m.control() || m.alt() || m.logo() {
+            return None;
+        }
+        Some(match (c.to_lowercase().as_str(), m.shift()) {
+            ("n", false) => Self::Write,
+            ("r", false) => Self::Reply,
+            ("r", true) => Self::ReplyAll,
+            ("f", true) => Self::Forward,
+            ("e", false) => Self::Archive,
+            ("d", false) => Self::Star,
+            ("u", false) => Self::Unread,
+            ("b", false) => Self::Snooze,
+            ("v", true) => Self::MoveTo,
+            ("z", false) => Self::Undo,
+            ("a", false) => Self::ChooseAll,
+            ("f", false) => Self::Find,
+            ("k", false) => Self::Palette,
+            ("j", false) => Self::Agent,
+            ("1", _) => Self::Inbox,
+            ("2", _) => Self::Starred,
+            ("3", _) => Self::Snoozed,
+            ("4", _) => Self::Sent,
+            ("5", _) => Self::Drafts,
+            ("6", _) => Self::Archived,
+            (",", _) => Self::Settings,
+            ("q", _) => Self::Quit,
+            _ => return None,
+        })
+    }
+
+    /// A single letter, as it is written; `g`: after a g.
+    pub fn from_letter(text: &str, g: bool) -> Option<Self> {
+        if text.is_empty() {
+            return None;
+        }
+        let want = if g { format!("g {text}") } else { text.to_string() };
+        Self::ALL.into_iter().find(|c| {
+            let l = c.keys().1;
+            l == want || (l.strip_prefix("Shift+") == Some(&want))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters() {
+        assert_eq!(Cmd::from_letter("e", false), Some(Cmd::Archive));
+        assert_eq!(Cmd::from_letter("U", false), Some(Cmd::Unread));
+        assert_eq!(Cmd::from_letter("u", false), Some(Cmd::Back));
+        assert_eq!(Cmd::from_letter("a", true), Some(Cmd::Archived));
+        assert_eq!(Cmd::from_letter("", false).map(Cmd::title), None);
+        // No two do the same
+        for (i, a) in Cmd::ALL.iter().enumerate() {
+            for b in &Cmd::ALL[i + 1..] {
+                assert!(a.keys().0.is_empty() || a.keys().0 != b.keys().0, "{a:?} {b:?}");
+                assert!(a.keys().1.is_empty() || a.keys().1 != b.keys().1, "{a:?} {b:?}");
+            }
+        }
+    }
+}

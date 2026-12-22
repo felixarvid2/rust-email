@@ -1,0 +1,791 @@
+//! The AI agent of the LFS build, beside the mail. It is asked with the
+//! letters that the question is about and nothing else; the user sees who
+//! will read them before the first time; and nothing that it answers is done
+//! until the user says so.
+
+use cosmic::Element;
+use cosmic::iced::advanced::text::Wrapping;
+use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::widget::markdown;
+use cosmic::iced::{Background, Border, Length};
+use cosmic::widget::{Id, button, checkbox, column, container, row, text, text_input};
+use futures::SinkExt as _;
+use kuvert_core::agent::{self, Setup};
+use kuvert_core::ask::{self, Deed, Letter, Reply, Task as Ask};
+use kuvert_core::store::{Role, Row, View};
+use kuvert_core::{acp, mails, sv, tr, when};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::app::{App, Message, Task};
+use crate::cmd::Cmd;
+use crate::reader::plate;
+use crate::style::{Look, act, alpha, choice, color, fill, icon_button, line, quiet, scroll, small, tinted};
+
+/// So many lines of the inbox are looked at in one go.
+const TIDY: usize = 30;
+
+#[derive(Debug, Clone)]
+pub enum PanelMessage {
+    Input(String),
+    Submit,
+    Ask(Ask),
+    /// For the draft that is being written.
+    Draft(Ask),
+    /// Words to turn into a search.
+    Find(String),
+    /// The user lets this one read, from now on.
+    Agree,
+    Decline,
+    Text(u64, String),
+    Done(u64, Result<String, String>),
+    Stop,
+    Clear,
+    Reply(usize, usize),
+    Tick(usize, usize, bool),
+    Carry(usize),
+    Copy(String),
+    Link,
+}
+
+pub enum Said {
+    You(String),
+    Answer(String, markdown::Content),
+    Replies(Vec<Reply>),
+    Plan(Vec<Planned>, bool),
+    Note(String),
+    Problem(String),
+}
+
+pub struct Planned {
+    thread: i64,
+    who: String,
+    subject: String,
+    deed: Deed,
+    why: String,
+    on: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum For {
+    Panel,
+    Draft,
+    Search,
+}
+
+struct Running {
+    turn: u64,
+    task: Ask,
+    place: For,
+    /// The conversations that the numbers in the answer stand for.
+    rows: Vec<(i64, String, String)>,
+    text: String,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+pub struct Panel {
+    pub installed: bool,
+    pub open: bool,
+    input: String,
+    said: Vec<Said>,
+    running: Option<Running>,
+    /// Waits for the user's yes to who will read it.
+    waiting: Option<(Ask, For, String)>,
+    turn: u64,
+}
+
+fn say(m: PanelMessage) -> Message {
+    Message::Panel(m)
+}
+
+fn input_id() -> Id {
+    Id::new("agent")
+}
+
+impl Panel {
+    pub fn new() -> Self {
+        Self { installed: agent::installed(), open: false, input: String::new(), said: vec![], running: None, waiting: None, turn: 0 }
+    }
+
+    /// Another conversation is open: what was said was about the last one.
+    pub fn moved_on(&mut self) {
+        if self.running.as_ref().is_none_or(|r| r.place == For::Panel) {
+            self.running = None;
+            self.waiting = None;
+            self.said.clear();
+        }
+    }
+
+    pub fn stop_draft(&mut self) {
+        if self.running.as_ref().is_some_and(|r| r.place == For::Draft) {
+            self.running = None;
+        }
+    }
+}
+
+/// The user's words for who answers: this computer, or a company.
+fn who(provider: Option<&str>) -> String {
+    provider.map_or_else(|| tr("den här datorn", "this computer").into(), String::from)
+}
+
+impl App {
+    pub fn toggle_panel(&mut self) -> Task {
+        if !self.panel.installed {
+            return self.say(tr("AI-agenten finns inte på den här datorn.", "The AI agent is not on this computer."));
+        }
+        self.panel.open = !self.panel.open;
+        if self.panel.open { text_input::focus(input_id()) } else { Task::none() }
+    }
+
+    pub fn ask_for(&mut self, c: Cmd) -> Task {
+        if !self.panel.installed {
+            return self.toggle_panel();
+        }
+        let task = match c {
+            Cmd::Summary => Ask::Summary,
+            Cmd::Replies => Ask::Replies,
+            Cmd::Translate => Ask::Translate,
+            Cmd::Check => Ask::Check,
+            Cmd::Brief => Ask::Brief,
+            _ => Ask::Sort,
+        };
+        // One in the list is opened first, so that it is seen what it is about
+        let about_one = !matches!(task, Ask::Brief | Ask::Sort);
+        if about_one && self.open.is_none() {
+            let Some(t) = self.cursor else { return self.say(tr("Välj ett mejl först.", "Choose a message first.")) };
+            let open = self.open_thread(t);
+            return Task::batch([open, self.panel_update(PanelMessage::Ask(task))]);
+        }
+        self.panel_update(PanelMessage::Ask(task))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn panel_update(&mut self, m: PanelMessage) -> Task {
+        match m {
+            PanelMessage::Input(s) => {
+                self.panel.input = s;
+                Task::none()
+            }
+            PanelMessage::Submit => {
+                let q = self.panel.input.trim().to_string();
+                if q.is_empty() || self.panel.running.is_some() {
+                    return Task::none();
+                }
+                self.panel.input.clear();
+                self.begin(Ask::Ask(q), For::Panel)
+            }
+            PanelMessage::Ask(t) => {
+                self.panel.open = true;
+                self.begin(t, For::Panel)
+            }
+            PanelMessage::Draft(t) => self.begin(t, For::Draft),
+            PanelMessage::Find(w) => self.begin(Ask::Find(w), For::Search),
+            PanelMessage::Agree => {
+                let Some((task, place, reader)) = self.panel.waiting.take() else { return Task::none() };
+                self.config.agent_reader = Some(reader);
+                let t = self.save_config();
+                Task::batch([t, self.begin(task, place)])
+            }
+            PanelMessage::Decline => {
+                self.panel.waiting = None;
+                self.panel.said.push(Said::Note(tr("Inget skickades.", "Nothing was sent.").into()));
+                Task::none()
+            }
+            PanelMessage::Text(turn, s) => {
+                if let Some(r) = self.panel.running.as_mut().filter(|r| r.turn == turn) {
+                    r.text.push_str(&s);
+                    // Lists for the program are shown when they are whole
+                    if r.place == For::Panel && !matches!(r.task, Ask::Replies | Ask::Sort) {
+                        let page = markdown::Content::parse(&r.text);
+                        match self.panel.said.last_mut() {
+                            Some(Said::Answer(t, p)) => (*t, *p) = (r.text.clone(), page),
+                            _ => self.panel.said.push(Said::Answer(r.text.clone(), page)),
+                        }
+                    }
+                }
+                Task::none()
+            }
+            PanelMessage::Done(turn, r) => self.answered(turn, r),
+            PanelMessage::Stop => {
+                if let Some(s) = self.panel.running.as_mut().and_then(|r| r.stop.take()) {
+                    let _ = s.send(());
+                }
+                Task::none()
+            }
+            PanelMessage::Clear => {
+                self.panel.said.clear();
+                self.panel.running = None;
+                self.panel.waiting = None;
+                Task::none()
+            }
+            PanelMessage::Reply(i, n) => {
+                let words = match self.panel.said.get(i) {
+                    Some(Said::Replies(v)) => v.get(n).map(|r| r.text.clone()),
+                    _ => None,
+                };
+                let (Some(words), Some(thread)) = (words, self.open.as_ref().map(|c| c.thread)) else { return Task::none() };
+                let t = self.answer(kuvert_core::compose::Kind::Reply, thread);
+                Task::batch([t, self.written_by_agent(&words)])
+            }
+            PanelMessage::Tick(i, n, on) => {
+                if let Some(Said::Plan(v, false)) = self.panel.said.get_mut(i)
+                    && let Some(p) = v.get_mut(n)
+                {
+                    p.on = on;
+                }
+                Task::none()
+            }
+            PanelMessage::Carry(i) => self.carry_out(i),
+            PanelMessage::Copy(s) => {
+                let t = self.say(tr("Kopierat", "Copied"));
+                Task::batch([cosmic::iced::clipboard::write(s), t])
+            }
+            PanelMessage::Link => self.say(tr(
+                "Länkar i agentens svar öppnas inte: de kan komma från mejlet.",
+                "Links in the agent's answers are not opened: they may come from the message.",
+            )),
+        }
+    }
+
+    fn trouble(&mut self, place: For, e: String) -> Task {
+        if let Some(w) = self.writing.as_mut().filter(|_| place == For::Draft) {
+            w.busy = false;
+        }
+        if place == For::Panel {
+            self.panel.said.push(Said::Problem(e));
+            return Task::none();
+        }
+        self.toast(e, None, 8)
+    }
+
+    /// Who will answer is looked up every time: it can be changed at any
+    /// time, and then the user is asked again.
+    fn begin(&mut self, task: Ask, place: For) -> Task {
+        if self.panel.running.is_some() {
+            return self.say(tr("Agenten svarar redan på något.", "The agent is already answering something."));
+        }
+        let setup = match Setup::load() {
+            Ok(s) => s,
+            Err(e) => return self.trouble(place, e),
+        };
+        if let Some(p) = setup.provider.as_ref().filter(|_| self.config.agent_only_here) {
+            let words = if sv() {
+                format!(
+                    "Du har valt att mejl bara får läsas på den här datorn, men nu svarar {p}. Kör ai-local on, eller ändra det i inställningarna."
+                )
+            } else {
+                format!(
+                    "You have chosen that mail may only be read on this computer, but {p} answers now. Run ai-local on, or change it in the settings."
+                )
+            };
+            return self.trouble(place, words);
+        }
+        let reader = setup.provider.clone().unwrap_or_default();
+        if self.config.agent_reader.as_deref() != Some(&reader) {
+            self.panel.waiting = Some((task, place, reader));
+            self.panel.open = true;
+            return Task::none();
+        }
+        let secret = match agent::secret() {
+            Ok(s) => s,
+            Err(e) => return self.trouble(place, e),
+        };
+        let letters = match self.letters_for(&task, place) {
+            Ok(v) => v,
+            Err(e) => return self.trouble(place, e),
+        };
+        if place == For::Panel {
+            self.panel.said.push(Said::You(match &task {
+                Ask::Ask(q) => q.clone(),
+                t => t.title().into(),
+            }));
+            let to = who(setup.provider.as_deref());
+            self.panel.said.push(Said::Note(match (letters.0.len(), sv()) {
+                (0, true) => format!("Frågan går till {to}."),
+                (0, false) => format!("The question goes to {to}."),
+                (n, true) => format!("{} läses av {to}.", mails(n)),
+                (n, false) => format!("{} read by {to}.", mails(n)),
+            }));
+        }
+        if let Some(w) = self.writing.as_mut().filter(|_| place == For::Draft) {
+            w.busy = true;
+        }
+        self.panel.turn += 1;
+        let turn = self.panel.turn;
+        let (stop, stopped) = oneshot::channel();
+        self.panel.running = Some(Running { turn, task: task.clone(), place, rows: letters.1, text: String::new(), stop: Some(stop) });
+        let letters = letters.0;
+        cosmic::task::stream(cosmic::iced::stream::channel(
+            100,
+            async move |mut out: cosmic::iced::futures::channel::mpsc::Sender<cosmic::Action<Message>>| {
+                let made = tokio::task::spawn_blocking(move || ask::prompt(&task, &letters, &setup.redactor()?).map(|p| (p, setup.url)));
+                let result = match made.await {
+                    Ok(Ok((prompt, url))) => {
+                        let (parts, mut coming) = mpsc::unbounded_channel();
+                        let asked = acp::ask(&url, &secret, &prompt, parts, stopped);
+                        tokio::pin!(asked);
+                        loop {
+                            tokio::select! {
+                                r = &mut asked => break r,
+                                Some(mut s) = coming.recv() => {
+                                    while let Ok(more) = coming.try_recv() {
+                                        s.push_str(&more);
+                                    }
+                                    let _ = out.send(cosmic::Action::App(say(PanelMessage::Text(turn, s)))).await;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = out.send(cosmic::Action::App(say(PanelMessage::Done(turn, result)))).await;
+            },
+        ))
+    }
+
+    /// What is sent along: the open conversation, or the lines of the list.
+    #[allow(clippy::type_complexity)]
+    fn letters_for(&self, task: &Ask, place: For) -> Result<(Vec<Letter>, Vec<(i64, String, String)>), String> {
+        let none = Ok((vec![], vec![]));
+        if place == For::Search || matches!(task, Ask::Rewrite(..)) {
+            return none;
+        }
+        if place == For::Draft {
+            // An answer needs what is answered
+            let Some(w) = self.writing.as_ref().filter(|w| !w.draft.quote.is_empty()) else { return none };
+            let l = Letter {
+                from: w.draft.quote_head.clone(),
+                subject: w.draft.subject.clone(),
+                text: w.draft.quote.clone(),
+                ..Letter::default()
+            };
+            return Ok((vec![l], vec![]));
+        }
+        if matches!(task, Ask::Brief | Ask::Sort) || self.open.is_none() {
+            let store = &self.post.as_ref().ok_or("…")?.store;
+            let rows: Vec<Row> = if matches!(task, Ask::Ask(_)) {
+                self.rows.iter().take(TIDY).cloned().collect()
+            } else {
+                let mut f = kuvert_core::store::Filter::new(View::Role(Role::Inbox));
+                f.account = self.account;
+                f.unread = matches!(task, Ask::Brief);
+                f.limit = TIDY;
+                store.list(&f)?
+            };
+            if rows.is_empty() {
+                return Err(match task {
+                    Ask::Brief => tr("Det finns inga olästa mejl.", "There are no unread messages."),
+                    _ => tr("Det finns inga mejl här.", "There are no messages here."),
+                }
+                .into());
+            }
+            let letters = rows
+                .iter()
+                .map(|r| Letter {
+                    from: r.from.full(),
+                    date: when::long(r.date),
+                    subject: r.subject.clone(),
+                    text: r.preview.clone(),
+                    ..Letter::default()
+                })
+                .collect();
+            return Ok((letters, rows.into_iter().map(|r| (r.thread, r.people, r.subject)).collect()));
+        }
+        let c = self.open.as_ref().ok_or("…")?;
+        let post = self.post.as_ref().ok_or("…")?;
+        let all = if c.letters.is_empty() { post.store.thread(c.thread)? } else { c.letters.iter().map(|l| l.m.clone()).collect() };
+        let alone = all.len() == 1;
+        let mut v = vec![];
+        for m in all {
+            let known = c.letters.iter().find(|l| l.m.id == m.id).and_then(|l| l.read.clone());
+            let (text, notes) = match known {
+                // What is quoted is there already, but for the only one
+                Some(r) => (r.body.page.words(true, alone), r.notes.iter().map(|n| n.words.clone()).collect()),
+                None => match post.store.body(m.id)? {
+                    Some(raw) => (kuvert_core::message::body(&raw).page.words(true, alone), vec![]),
+                    None => continue,
+                },
+            };
+            let to: Vec<String> = m.head.to.iter().chain(&m.head.cc).map(kuvert_core::address::Address::full).collect();
+            v.push(Letter {
+                from: m.head.from.full(),
+                to: to.join(", "),
+                date: when::long(m.head.date),
+                subject: m.head.subject.clone(),
+                text,
+                notes,
+            });
+        }
+        if v.is_empty() {
+            return Err(tr("Mejlet har inte kommit än.", "The message has not come yet.").into());
+        }
+        if matches!(task, Ask::Translate | Ask::Check) {
+            // Only the last one that somebody else has written
+            let own = self.own();
+            let last = v.iter().rposition(|l| !own.iter().any(|o| l.from.contains(o.as_str()))).unwrap_or(v.len() - 1);
+            v = vec![v.swap_remove(last)];
+        }
+        Ok((v, vec![]))
+    }
+
+    fn answered(&mut self, turn: u64, r: Result<String, String>) -> Task {
+        let Some(run) = self.panel.running.take_if(|r| r.turn == turn) else { return Task::none() };
+        let answer = match r {
+            Ok(a) => a,
+            Err(e) => return self.trouble(run.place, e),
+        };
+        if answer.trim().is_empty() {
+            return self.trouble(run.place, tr("Agenten svarade inget.", "The agent gave no answer.").into());
+        }
+        let odd = || tr("Svaret gick inte att tolka. Försök igen.", "The answer could not be understood. Try again.").to_string();
+        match (run.place, &run.task) {
+            (For::Draft, _) => self.written_by_agent(&ask::draft(&answer)),
+            (For::Search, _) => {
+                let q = ask::search(&answer);
+                crate::app::message(Message::Find(q))
+            }
+            (For::Panel, Ask::Replies) => match ask::replies(&answer) {
+                Some(v) => {
+                    self.panel.said.push(Said::Replies(v));
+                    Task::none()
+                }
+                None => self.trouble(For::Panel, odd()),
+            },
+            (For::Panel, Ask::Sort) => match ask::suggestions(&answer, run.rows.len()) {
+                Some(v) if v.is_empty() => {
+                    self.panel.said.push(Said::Note(
+                        tr("Agenten tycker att allt kan ligga kvar.", "The agent thinks that all of it can stay.").into(),
+                    ));
+                    Task::none()
+                }
+                Some(v) => {
+                    let plan = v.into_iter().map(|s| {
+                        let (thread, who, subject) = run.rows[s.letter].clone();
+                        Planned { thread, who, subject, deed: s.deed, why: s.why, on: true }
+                    });
+                    self.panel.said.push(Said::Plan(plan.collect(), false));
+                    Task::none()
+                }
+                None => self.trouble(For::Panel, odd()),
+            },
+            _ => Task::none(),
+        }
+    }
+
+    /// Does what the user has ticked, with the same commands as by hand.
+    fn carry_out(&mut self, i: usize) -> Task {
+        let Some(Said::Plan(v, done)) = self.panel.said.get_mut(i) else { return Task::none() };
+        if std::mem::replace(done, true) {
+            return Task::none();
+        }
+        let of = |d: Deed| -> Vec<i64> { v.iter().filter(|p| p.on && p.deed == d).map(|p| p.thread).collect() };
+        let (archive, star, read, snooze) = (of(Deed::Archive), of(Deed::Star), of(Deed::Read), of(Deed::Snooze));
+        let (Some(post), accounts) = (self.post.clone(), self.accounts.iter().map(|a| a.id).collect::<Vec<_>>()) else {
+            return Task::none();
+        };
+        let n = archive.len() + star.len() + read.len() + snooze.len();
+        let words = if sv() { format!("Klart: {n} samtal") } else { format!("Done: {n} conversations") };
+        let open = self.open.as_ref().map(|c| c.thread);
+        if open.is_some_and(|t| archive.contains(&t) || snooze.contains(&t)) {
+            self.open = None;
+        }
+        crate::app::blocking(
+            move || {
+                let s = &post.store;
+                // Those in the inbox now: more may have come
+                let ids = |threads: &[i64]| -> Result<Vec<i64>, String> {
+                    let mut v = vec![];
+                    for t in threads {
+                        v.extend(s.thread(*t)?.into_iter().filter(|m| m.role == Role::Inbox).map(|m| m.id));
+                    }
+                    Ok(v)
+                };
+                for t in &star {
+                    if let Some(m) = ids(&[*t])?.last() {
+                        s.mark(&[*m], true, true)?;
+                    }
+                }
+                s.mark(&ids(&read)?, false, true)?;
+                let (_, tomorrow) = when::later().into_iter().find(|(_, t)| *t > when::now() + 6 * 3600).ok_or("…")?;
+                s.snooze(&ids(&snooze)?, Some(tomorrow))?;
+                let undo = s.move_to(&ids(&archive)?, Role::Archive, 6)?;
+                post.work(accounts);
+                Ok(undo)
+            },
+            move |result| Message::Moved { words, result },
+        )
+    }
+
+    // ── What it looks like ──────────────────────────────────────────────
+
+    pub fn panel_view(&self, look: Look) -> Element<'_, Message> {
+        let p = &self.panel;
+        let mut top = row::with_capacity(5)
+            .push(tinted("kuvert:agent", 20, look.accent_text))
+            .push(text::title4(tr("AI-agenten", "The AI agent")).font(cosmic::font::semibold()))
+            .push(fill())
+            .spacing(9)
+            .align_y(Vertical::Center);
+        if !p.said.is_empty() {
+            top = top.push(icon_button(
+                look,
+                "edit-clear-symbolic",
+                tr("Börja om", "Start again").into(),
+                false,
+                Some(say(PanelMessage::Clear)),
+            ));
+        }
+        top = top.push(icon_button(look, "window-close-symbolic", tr("Stäng", "Close").into(), false, Some(Message::Do(Cmd::Agent))));
+        let mut c = column::with_capacity(p.said.len() + 3).spacing(12).width(Length::Fill);
+        if p.said.is_empty() && p.waiting.is_none() {
+            c = c.push(self.beginnings(look));
+        }
+        for (i, s) in p.said.iter().enumerate() {
+            c = c.push(said(look, i, s));
+        }
+        if let Some((_, _, reader)) = &p.waiting {
+            c = c.push(consent(look, reader));
+        }
+        if p.running.as_ref().is_some_and(|r| r.place == For::Panel && (r.text.is_empty() || matches!(r.task, Ask::Replies | Ask::Sort))) {
+            c = c.push(quiet(look, tr("Agenten tänker …", "The agent is thinking …")));
+        }
+        let field = text_input::text_input(
+            if self.open.is_some() {
+                tr("Fråga om mejlet", "Ask about the message")
+            } else {
+                tr("Fråga om mejlen i listan", "Ask about the mail in the list")
+            },
+            p.input.as_str(),
+        )
+        .id(input_id())
+        .on_input(|s| say(PanelMessage::Input(s)))
+        .on_submit(|_| say(PanelMessage::Submit))
+        .width(Length::Fill);
+        let go = if p.running.is_some() {
+            icon_button(look, "media-playback-stop-symbolic", tr("Avbryt", "Stop").into(), true, Some(say(PanelMessage::Stop)))
+        } else {
+            icon_button(
+                look,
+                "go-up-symbolic",
+                tr("Fråga", "Ask").into(),
+                true,
+                (!p.input.trim().is_empty()).then(|| say(PanelMessage::Submit)),
+            )
+        };
+        let mut foot = column::with_capacity(2).spacing(6);
+        // What else there is to ask, once the first answer has taken its place
+        if !p.said.is_empty() && p.running.is_none() && p.waiting.is_none() {
+            let mut more = row::with_capacity(4).spacing(2);
+            let all: &[Cmd] =
+                if self.open.is_some() { &[Cmd::Summary, Cmd::Replies, Cmd::Translate, Cmd::Check] } else { &[Cmd::Brief, Cmd::Tidy] };
+            for c in all {
+                more = more.push(choice(look, c.title(), false, Message::Do(*c)));
+            }
+            foot = foot.push(more.wrap());
+        }
+        let foot = foot.push(row::with_capacity(2).push(field).push(go).spacing(6).align_y(Vertical::Center));
+        column::with_capacity(3)
+            .push(container(top).padding([10, 10, 8, 16]))
+            .push(scroll(container(c).padding([4, 16, 12, 16])).anchor_bottom().height(Length::Fill).width(Length::Fill))
+            .push(container(foot).padding([6, 12, 14, 12]))
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// What there is to ask, for what is on the screen.
+    fn beginnings(&self, look: Look) -> Element<'_, Message> {
+        let all: &[(Cmd, &'static str)] = if self.open.is_some() {
+            &[
+                (Cmd::Summary, tr("Vad handlar det om, vad ska jag göra och när?", "What is it about, what do I have to do, and when?")),
+                (Cmd::Replies, tr("Tre svar att välja mellan och ändra i.", "Three answers to choose from and change.")),
+                (Cmd::Translate, tr("Hela mejlet, på ditt språk.", "The whole message, in your language.")),
+                (Cmd::Check, tr("Vad som talar för och emot att det är bedrägeri.", "What speaks for and against it being a fraud.")),
+            ]
+        } else {
+            &[
+                (
+                    Cmd::Brief,
+                    tr("De olästa på en halv minut, det viktigaste först.", "The unread in half a minute, the most important first."),
+                ),
+                (
+                    Cmd::Tidy,
+                    tr(
+                        "Förslag för varje mejl. Du bockar av, och inget raderas.",
+                        "A suggestion for each message. You tick them, and nothing is deleted.",
+                    ),
+                ),
+            ]
+        };
+        let mut c = column::with_capacity(all.len() + 1).spacing(8);
+        for (cmd, more) in all {
+            let words = column::with_capacity(2)
+                .push(text::body(cmd.title()).font(cosmic::font::semibold()))
+                .push(quiet(look, *more))
+                .spacing(2)
+                .width(Length::Fill);
+            let r = row::with_capacity(2)
+                .push(tinted(if *cmd == Cmd::Replies { "kuvert:reply" } else { cmd.icon() }, 20, look.accent_text))
+                .push(words)
+                .spacing(13)
+                .align_y(Vertical::Center);
+            let [rest, over, down] = look.raised();
+            c = c.push(
+                button::custom(r)
+                    .padding([12, 14])
+                    .width(Length::Fill)
+                    .class(look.colored(rest, over, down, look.text, look.m + 2.0))
+                    .on_press(Message::Do(*cmd)),
+            );
+        }
+        let safe = tr(
+            "Agenten läser bara det du frågar om, har inga verktyg här och kan varken skicka eller ta bort. Koder, lösenord och länkars innehåll tas bort först.",
+            "The agent only reads what you ask about, has no tools here, and can neither send nor delete. Codes, passwords and what is in links are taken out first.",
+        );
+        c.push(quiet(look, safe)).into()
+    }
+}
+
+fn consent<'a>(look: Look, reader: &str) -> Element<'a, Message> {
+    let here = reader.is_empty();
+    let words = match (here, sv()) {
+        (true, true) => "Modellen körs på den här datorn. Mejlen du frågar om lämnar den inte.".into(),
+        (true, false) => "The model runs on this computer. The mail that you ask about does not leave it.".into(),
+        (false, true) => format!(
+            "Mejlen du frågar om skickas till {reader}, som då kan läsa dem. Andra människor har skrivit dem, så fundera på om de vore med på det. Du blir tillfrågad igen om någon annan ska svara."
+        ),
+        (false, false) => format!(
+            "The mail that you ask about is sent to {reader}, who can then read it. Other people have written it, so consider whether they would mind. You are asked again if somebody else is to answer."
+        ),
+    };
+    let title = if here {
+        tr("Får agenten läsa?", "May the agent read?").to_string()
+    } else {
+        format!("{} {reader}?", tr("Skicka till", "Send to"))
+    };
+    let c = column::with_capacity(3)
+        .push(text::heading(title))
+        .push(text::body(words).wrapping(Wrapping::Word))
+        .push(
+            row::with_capacity(2)
+                .push(act(look, None, tr("Ja, fortsätt", "Yes, go on"), true, Some(say(PanelMessage::Agree))))
+                .push(act(look, None, tr("Nej", "No"), false, Some(say(PanelMessage::Decline))))
+                .spacing(8),
+        )
+        .spacing(12);
+    container(c)
+        .padding(16)
+        .width(Length::Fill)
+        .class(look.framed(alpha(look.accent, 0.10), look.m + 2.0, alpha(look.accent, 0.4), 1.0))
+        .into()
+}
+
+fn said(look: Look, i: usize, s: &Said) -> Element<'_, Message> {
+    match s {
+        Said::You(q) => {
+            let bubble = container(text::body(q.as_str()).wrapping(Wrapping::WordOrGlyph))
+                .padding([9, 14])
+                .class(look.plate(alpha(look.accent, if look.dark { 0.22 } else { 0.18 }), 14.0));
+            container(bubble).width(Length::Fill).align_x(Horizontal::Right).padding([0, 0, 0, 34]).into()
+        }
+        Said::Note(n) => quiet(look, n.as_str()),
+        Said::Problem(p) => plate(look, look.warn, "dialog-warning-symbolic", p.clone(), None),
+        Said::Answer(all, page) => {
+            let copy = icon_button(
+                look,
+                "edit-copy-symbolic",
+                tr("Kopiera svaret", "Copy the answer").into(),
+                false,
+                Some(say(PanelMessage::Copy(all.clone()))),
+            );
+            column::with_capacity(2).push(written(look, page)).push(copy).spacing(4).into()
+        }
+        Said::Replies(v) => {
+            let mut c = column::with_capacity(v.len()).spacing(8);
+            for (n, r) in v.iter().enumerate() {
+                let words = column::with_capacity(2)
+                    .push(text::body(r.title.as_str()).font(cosmic::font::semibold()).class(color(look.accent_text)))
+                    .push(text::body(r.text.as_str()).wrapping(Wrapping::WordOrGlyph))
+                    .spacing(5)
+                    .width(Length::Fill);
+                let [rest, over, down] = look.raised();
+                c = c.push(
+                    button::custom(words)
+                        .padding([12, 14])
+                        .width(Length::Fill)
+                        .class(look.colored(rest, over, down, look.text, look.m + 2.0))
+                        .on_press(say(PanelMessage::Reply(i, n))),
+                );
+            }
+            c.push(quiet(look, tr("Tryck på ett för att ändra och skicka det själv.", "Press one to change it and send it yourself.")))
+                .into()
+        }
+        Said::Plan(v, done) => plan(look, i, v, *done),
+    }
+}
+
+fn plan(look: Look, i: usize, v: &[Planned], done: bool) -> Element<'_, Message> {
+    let mut c = column::with_capacity(v.len() + 1).spacing(10).width(Length::Fill);
+    for (n, p) in v.iter().enumerate() {
+        let words = column::with_capacity(3)
+            .push(
+                row::with_capacity(2)
+                    .push(line(p.deed.words()).font(cosmic::font::semibold()).class(color(look.accent_text)).width(Length::Shrink))
+                    .push(line(p.who.as_str()).width(Length::Fill))
+                    .spacing(8),
+            )
+            .push(small(p.subject.as_str()))
+            .push(small(p.why.as_str()).class(color(look.dim)))
+            .spacing(1)
+            .width(Length::Fill);
+        let mut b = checkbox(p.on);
+        if !done {
+            b = b.on_toggle(move |on| say(PanelMessage::Tick(i, n, on)));
+        }
+        c = c.push(row::with_capacity(2).push(b).push(words).spacing(11).align_y(Vertical::Center));
+    }
+    let n = v.iter().filter(|p| p.on).count();
+    c = if done {
+        c.push(quiet(look, tr("Det är gjort.", "It is done.")))
+    } else {
+        let label = if sv() { format!("Gör det för {n}") } else { format!("Do it for {n}") };
+        c.push(act(look, None, label, true, (n > 0).then(|| say(PanelMessage::Carry(i)))))
+    };
+    container(c).padding(14).width(Length::Fill).class(look.framed(look.raised()[0], look.m + 2.0, look.line, 1.0)).into()
+}
+
+/// The agent's words. Links are not followed and pictures not fetched: a
+/// letter may have put them there.
+struct Page;
+
+impl<'a> markdown::Viewer<'a, Message, cosmic::Theme, cosmic::Renderer> for Page {
+    fn on_link_click(_: markdown::Uri) -> Message {
+        say(PanelMessage::Link)
+    }
+}
+
+fn written(look: Look, page: &markdown::Content) -> Element<'_, Message> {
+    let style = markdown::Style {
+        font: cosmic::font::default(),
+        inline_code_highlight: markdown::Highlight {
+            background: Background::Color(look.press),
+            border: Border { radius: 4.0.into(), ..Border::default() },
+        },
+        inline_code_padding: [0, 3].into(),
+        inline_code_color: look.text,
+        inline_code_font: cosmic::font::mono(),
+        code_block_font: cosmic::font::mono(),
+        link_color: look.text,
+    };
+    let sizes = markdown::Settings {
+        h1_size: 18.into(),
+        h2_size: 16.into(),
+        h3_size: 15.into(),
+        h4_size: 14.into(),
+        h5_size: 14.into(),
+        h6_size: 14.into(),
+        code_size: 12.into(),
+        spacing: 9.into(),
+        ..markdown::Settings::with_text_size(14, style)
+    };
+    markdown::view_with(page.items(), sizes, &Page)
+}

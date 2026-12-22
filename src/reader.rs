@@ -1,0 +1,1033 @@
+//! A conversation, read as in a book: the words of the letters in the type of
+//! the desktop, and nothing fetched from the network until the user says so.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use cosmic::Element;
+use cosmic::iced::advanced::text::Wrapping;
+use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::core::image::Handle;
+use cosmic::iced::widget::{image, rich_text, span};
+use cosmic::iced::{Color, ContentFit, Font, Length, font};
+use cosmic::widget::{Id, button, column, container, mouse_area, popover, row, text, text_editor};
+use kuvert_core::address::Address;
+use kuvert_core::compose::{self, Draft};
+use kuvert_core::engine::Command;
+use kuvert_core::html::{Block, Kind, Source, Span};
+use kuvert_core::message::{self, Attachment, Auth, Body, Category};
+use kuvert_core::store::{self, Role, Store};
+use kuvert_core::trust::{Level, Note};
+use kuvert_core::{files, links, remote, size, sv, tr, trust, when};
+
+use crate::app::{App, Menu, Message, Place, Task, blocking, future, launch, message};
+use crate::art;
+use crate::cmd::Cmd;
+use crate::dialogs::Dialog;
+use crate::post::Job;
+use crate::style::{Look, act, alpha, color, fill, gap, icon_button, line, mix, quiet, scroll, small, tinted};
+
+/// Wider than this is hard to read.
+const LINE: f32 = 780.0;
+/// Of the conversation, the last ones are enough to begin with.
+const MOST: usize = 60;
+
+pub fn page_id() -> Id {
+    Id::new("page")
+}
+
+pub struct Conversation {
+    pub thread: i64,
+    pub letters: Vec<Letter>,
+}
+
+impl Conversation {
+    pub fn new(thread: i64) -> Self {
+        Self { thread, letters: vec![] }
+    }
+
+    /// The last one that somebody else has written, or the last one.
+    pub fn answered(&self, own: &[String]) -> Option<&Letter> {
+        let other = |l: &&Letter| !own.iter().any(|o| l.m.head.from.is(o));
+        self.letters.iter().rev().find(other).or(self.letters.last())
+    }
+
+    fn letter(&mut self, id: i64) -> Option<&mut Letter> {
+        self.letters.iter_mut().find(|l| l.m.id == id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remote {
+    /// Not fetched, and the user may say yes.
+    Not,
+    Coming,
+    Here,
+}
+
+pub struct Letter {
+    pub m: store::Message,
+    /// Shown in full, and not only as a line.
+    pub open: bool,
+    pub read: Option<Arc<Read>>,
+    pub trouble: Option<String>,
+    /// What is answered is shown too.
+    quoted: bool,
+    details: bool,
+    remote: Remote,
+    fetched: HashMap<String, Picture>,
+    /// Its words, to mark and copy.
+    select: Option<text_editor::Content<cosmic::Renderer>>,
+}
+
+/// All that is known of a message once its words are here.
+#[derive(Debug)]
+pub struct Read {
+    pub body: Body,
+    pub notes: Vec<Note>,
+    /// Those that came with it, by the number of their block.
+    pictures: HashMap<usize, Picture>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Picture {
+    handle: Handle,
+    width: f32,
+}
+
+impl From<remote::Picture> for Picture {
+    fn from(p: remote::Picture) -> Self {
+        Self { width: p.width as f32, handle: Handle::from_rgba(p.width, p.height, p.rgba) }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadLetter {
+    m: store::Message,
+    read: Option<Arc<Read>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ReaderMessage {
+    Toggle(i64),
+    Quoted(i64),
+    Details(i64),
+    Pictures(i64),
+    PicturesAlways(i64),
+    Fetched(i64, Result<Vec<(String, Picture)>, String>),
+    /// Where it leads, and what it says.
+    Link(String, String),
+    OpenFile(i64, usize),
+    SaveFile(i64, usize),
+    SaveAll(i64),
+    Saved(Result<String, String>),
+    Original(i64),
+    Select(i64),
+    Selecting(i64, text_editor::Action),
+    Copy(String),
+    Unsubscribe(i64),
+    Unsubscribed(Result<(), String>),
+    Answer(compose::Kind, i64),
+    Star(i64),
+    WriteTo(String),
+}
+
+fn say(m: ReaderMessage) -> Message {
+    Message::Reader(m)
+}
+
+fn read_one(store: &Store, m: &store::Message) -> Option<Read> {
+    let raw = store.body(m.id).ok().flatten()?;
+    let body = message::body(&raw);
+    let known = store.known(m).unwrap_or_default();
+    let notes = trust::notes(&m.head, &known, &body.page.links(), &body.attachments);
+    let mut pictures = HashMap::new();
+    for (i, b) in body.page.blocks.iter().enumerate() {
+        let data = match b {
+            Block::Image { source: Source::Data(d), .. } => Some(d),
+            Block::Image { source: Source::Cid(c), .. } => body.pictures.iter().find(|(n, _)| n == c).map(|(_, d)| d),
+            _ => None,
+        };
+        if let Some(p) = data.filter(|_| pictures.len() < 40).and_then(|d| remote::decode(d)) {
+            pictures.insert(i, p.into());
+        }
+    }
+    Some(Read { body, notes, pictures })
+}
+
+impl App {
+    /// The conversation from the disk: what is not known already.
+    pub fn read(&self, thread: i64) -> Task {
+        let Some(post) = self.post.clone() else { return Task::none() };
+        let here = self.open.as_ref().filter(|c| c.thread == thread);
+        let have: Vec<i64> = here.iter().flat_map(|c| &c.letters).filter(|l| l.read.is_some()).map(|l| l.m.id).collect();
+        let work = move || {
+            let mut all = post.store.thread(thread)?;
+            all.drain(..all.len().saturating_sub(MOST));
+            let mut v = Vec::with_capacity(all.len());
+            for m in all {
+                let read = if have.contains(&m.id) { None } else { read_one(&post.store, &m).map(Arc::new) };
+                if read.is_none() && !have.contains(&m.id) {
+                    post.job(Job::Tell(m.account, Command::Body(m.id)));
+                }
+                v.push(ReadLetter { m, read });
+            }
+            Ok(v)
+        };
+        blocking(work, move |r| Message::Read(thread, r))
+    }
+
+    pub fn conversation_read(&mut self, thread: i64, r: Result<Vec<ReadLetter>, String>) -> Task {
+        let all = match r {
+            Ok(v) => v,
+            Err(e) => return self.say(e),
+        };
+        let Some(c) = self.open.as_mut().filter(|c| c.thread == thread) else { return Task::none() };
+        let first = c.letters.is_empty();
+        let mut old: HashMap<i64, Letter> = std::mem::take(&mut c.letters).into_iter().map(|l| (l.m.id, l)).collect();
+        let last = all.last().map(|l| l.m.id);
+        let mut unread = vec![];
+        for l in all {
+            if !l.m.flags.seen {
+                unread.push(l.m.id);
+            }
+            let mut n = old.remove(&l.m.id).unwrap_or_else(|| Letter {
+                open: Some(l.m.id) == last || !l.m.flags.seen,
+                m: l.m.clone(),
+                read: None,
+                trouble: None,
+                quoted: false,
+                details: false,
+                remote: Remote::Not,
+                fetched: HashMap::new(),
+                select: None,
+            });
+            n.m = l.m;
+            if l.read.is_some() {
+                (n.read, n.trouble) = (l.read, None);
+            }
+            c.letters.push(n);
+        }
+        let mut tasks = vec![];
+        if !unread.is_empty()
+            && let Some(post) = self.post.clone()
+        {
+            for l in &mut c.letters {
+                l.m.flags.seen = true;
+            }
+            if let Some(r) = self.rows.iter_mut().find(|r| r.thread == thread) {
+                r.unread = false;
+            }
+            let account = c.letters.last().map(|l| l.m.account);
+            tasks.push(self.write_down(move || {
+                post.store.mark(&unread, false, true)?;
+                post.work(account);
+                Ok(())
+            }));
+        }
+        // Pictures from those that the user trusts, and that prove who they are
+        let c = self.open.as_ref();
+        let trusted: Vec<i64> = c
+            .iter()
+            .flat_map(|c| &c.letters)
+            .filter(|l| l.open && l.remote == Remote::Not && l.m.head.auth == Auth::Pass && self.config.pictures_ok(&l.m.head.from.email))
+            .map(|l| l.m.id)
+            .collect();
+        tasks.extend(trusted.into_iter().map(|id| message(say(ReaderMessage::Pictures(id)))));
+        if first && let Some(kind) = self.then.take() {
+            tasks.push(self.answer(kind, thread));
+        }
+        Task::batch(tasks)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn reader_update(&mut self, m: ReaderMessage) -> Task {
+        self.menu = None;
+        let post = self.post.clone();
+        let Some(post) = post else { return Task::none() };
+        let find = |a: &Self, id: i64| {
+            a.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id)).map(|l| (l.m.clone(), l.read.clone()))
+        };
+        match m {
+            ReaderMessage::Toggle(id) => {
+                if let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) {
+                    l.open = !l.open;
+                }
+                Task::none()
+            }
+            ReaderMessage::Quoted(id) => {
+                if let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) {
+                    l.quoted = !l.quoted;
+                }
+                Task::none()
+            }
+            ReaderMessage::Details(id) => {
+                if let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) {
+                    l.details = !l.details;
+                }
+                Task::none()
+            }
+            ReaderMessage::PicturesAlways(id) => {
+                let Some((m, _)) = find(self, id) else { return Task::none() };
+                let from = m.head.from.email.to_lowercase();
+                if !self.config.pictures_ok(&from) {
+                    self.config.pictures_from.push(from);
+                }
+                let t = self.save_config();
+                Task::batch([t, self.reader_update(ReaderMessage::Pictures(id))])
+            }
+            ReaderMessage::Pictures(id) => {
+                let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) else { return Task::none() };
+                let Some(r) = l.read.clone().filter(|_| l.remote == Remote::Not) else { return Task::none() };
+                let urls = r.body.page.remote();
+                if urls.is_empty() {
+                    return Task::none();
+                }
+                l.remote = Remote::Coming;
+                future(async move {
+                    let r = remote::pictures(urls).await;
+                    let made = tokio::task::spawn_blocking(|| r.map(|v| v.into_iter().map(|(u, p)| (u, p.into())).collect()));
+                    say(ReaderMessage::Fetched(id, made.await.unwrap_or_else(|e| Err(e.to_string()))))
+                })
+            }
+            ReaderMessage::Fetched(id, r) => {
+                let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) else { return Task::none() };
+                match r {
+                    Ok(v) => {
+                        l.remote = Remote::Here;
+                        l.fetched.extend(v);
+                        Task::none()
+                    }
+                    Err(e) => {
+                        l.remote = Remote::Not;
+                        self.say(e)
+                    }
+                }
+            }
+            ReaderMessage::Link(href, words) => self.follow(&href, &words),
+            ReaderMessage::OpenFile(id, i) => {
+                let Some((_, Some(r))) = find(self, id) else { return Task::none() };
+                let Some(a) = r.body.attachments.iter().find(|a| a.index == i).cloned() else { return Task::none() };
+                if files::risky(&a.name) {
+                    return self.ask(Dialog::RiskyFile(id, i, a.name));
+                }
+                blocking(
+                    move || {
+                        let p = files::temporary(&a.name, &file_of(&post.store, id, i)?)?;
+                        launch(&p).map(|()| String::new())
+                    },
+                    |r| say(ReaderMessage::Saved(r)),
+                )
+            }
+            ReaderMessage::SaveFile(id, i) => self.save_files(id, move |a| a.index == i),
+            ReaderMessage::SaveAll(id) => self.save_files(id, |a| !a.inline),
+            ReaderMessage::Saved(Ok(s)) => {
+                if s.is_empty() {
+                    return Task::none();
+                }
+                self.say(s)
+            }
+            ReaderMessage::Saved(Err(e)) => self.say(e),
+            ReaderMessage::Original(id) => {
+                let Some((m, _)) = find(self, id) else { return Task::none() };
+                let pictures = self.config.pictures_ok(&m.head.from.email) && m.head.auth == Auth::Pass;
+                blocking(
+                    move || {
+                        let raw = post.store.body(id)?.ok_or("…")?;
+                        let html = message::html_source(&raw)
+                            .ok_or_else(|| tr("Mejlet är bara text.", "The message is only text.").to_string())?;
+                        let page = kuvert_core::html::original(&html, m.head.title(), pictures);
+                        launch(files::temporary("mejl.html", page.as_bytes())?).map(|()| String::new())
+                    },
+                    |r| say(ReaderMessage::Saved(r)),
+                )
+            }
+            ReaderMessage::Select(id) => {
+                if let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) {
+                    l.select = match (&l.select, &l.read) {
+                        (None, Some(r)) => Some(text_editor::Content::with_text(&r.body.page.words(false, true))),
+                        _ => None,
+                    };
+                }
+                Task::none()
+            }
+            ReaderMessage::Selecting(id, a) => {
+                if !a.is_edit()
+                    && let Some(c) = self.open.as_mut().and_then(|c| c.letter(id)).and_then(|l| l.select.as_mut())
+                {
+                    c.perform(a);
+                }
+                Task::none()
+            }
+            ReaderMessage::Copy(s) => {
+                let t = self.say(tr("Kopierat", "Copied"));
+                Task::batch([cosmic::iced::clipboard::write(s), t])
+            }
+            ReaderMessage::Unsubscribe(id) => {
+                let Some((m, _)) = find(self, id) else { return Task::none() };
+                self.ask(Dialog::Unsubscribe(Box::new(m)))
+            }
+            ReaderMessage::Unsubscribed(r) => match r {
+                Ok(()) => self.say(tr("Du är avanmäld.", "You are unsubscribed.")),
+                Err(e) => self.say(e),
+            },
+            ReaderMessage::Answer(kind, id) => self.answer_letter(kind, id),
+            ReaderMessage::Star(id) => {
+                let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) else { return Task::none() };
+                l.m.flags.starred = !l.m.flags.starred;
+                let (on, account) = (l.m.flags.starred, l.m.account);
+                self.write_down(move || {
+                    post.store.mark(&[id], true, on)?;
+                    post.work([account]);
+                    Ok(())
+                })
+            }
+            ReaderMessage::WriteTo(a) => {
+                let account = self.default_account();
+                self.edit(account, Draft { to: a, ..Draft::default() }, None)
+            }
+        }
+    }
+
+    /// Straight to the place when there is nothing odd about it. Otherwise
+    /// the user first sees where it leads.
+    fn follow(&mut self, href: &str, words: &str) -> Task {
+        let Some(u) = links::allowed(href) else {
+            return self.say(tr("Kuvert öppnar inte sådana länkar.", "Kuvert does not open such links."));
+        };
+        if u.scheme() == "mailto" {
+            return self.write_to(u.as_str());
+        }
+        let to = links::without_tracking(&links::unwrapped(&u).unwrap_or(u));
+        let doubts = links::doubts(&to, words);
+        let suspect = self.open.as_ref().is_some_and(|c| {
+            c.letters
+                .iter()
+                .any(|l| l.m.role == Role::Junk || l.read.as_ref().is_some_and(|r| r.notes.iter().any(|n| n.level == Level::Danger)))
+        });
+        if doubts.is_empty() && !suspect {
+            return match launch(to.as_str()) {
+                Ok(()) => Task::none(),
+                Err(e) => self.say(e),
+            };
+        }
+        self.ask(Dialog::Link(to.into(), doubts, suspect))
+    }
+
+    fn save_files(&mut self, id: i64, which: impl Fn(&Attachment) -> bool) -> Task {
+        let Some(post) = self.post.clone() else { return Task::none() };
+        let letter = self.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id));
+        let Some(r) = letter.and_then(|l| l.read.clone()) else { return Task::none() };
+        let all: Vec<Attachment> = r.body.attachments.iter().filter(|a| which(a)).cloned().collect();
+        blocking(
+            move || {
+                let mut last = std::path::PathBuf::new();
+                for a in &all {
+                    last = files::save(&a.name, &file_of(&post.store, id, a.index)?)?;
+                }
+                let dir = last.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                let name = last.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                Ok(match (all.len(), sv()) {
+                    (0, _) => String::new(),
+                    (1, true) => format!("{name} sparades i {dir}"),
+                    (1, false) => format!("{name} was saved in {dir}"),
+                    (n, true) => format!("{n} filer sparades i {dir}"),
+                    (n, false) => format!("{n} files were saved in {dir}"),
+                })
+            },
+            |r| say(ReaderMessage::Saved(r)),
+        )
+    }
+
+    // ── What it looks like ──────────────────────────────────────────────
+
+    pub fn reader(&self) -> Element<'_, Message> {
+        let look = Look::now();
+        let Some(c) = &self.open else { return self.nothing_open(look) };
+        let subject = c.letters.first().map_or("", |l| l.m.head.title());
+        let head = text::title3(subject).font(cosmic::font::semibold()).wrapping(Wrapping::WordOrGlyph).width(Length::Fill);
+        let mut top = column::with_capacity(2).push(head).spacing(6);
+        if c.letters.len() > 1 {
+            let n = c.letters.len();
+            top = top.push(
+                small(if sv() { format!("{n} mejl i samtalet") } else { format!("{n} messages in the conversation") })
+                    .class(color(look.dim)),
+            );
+        }
+        let mut all = column::with_capacity(c.letters.len() + 1).push(container(top).padding([8, 6, 4, 6])).spacing(10).width(Length::Fill);
+        for (i, l) in c.letters.iter().enumerate() {
+            all = all.push(if l.open { self.letter(look, l, i + 1 == c.letters.len()) } else { closed(look, l) });
+        }
+        let page =
+            container(container(all).max_width(LINE + 80.0)).padding([4, 18, 24, 18]).align_x(Horizontal::Center).width(Length::Fill);
+        column::with_capacity(2)
+            .push(self.tools(look))
+            .push(scroll(page).id(page_id()).height(Length::Fill).width(Length::Fill))
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn nothing_open(&self, look: Look) -> Element<'_, Message> {
+        let n = self.chosen.len();
+        let (icon, title, more) = if n > 0 {
+            let title = if sv() { format!("{n} samtal markerade") } else { format!("{n} conversations selected") };
+            ("object-select-symbolic", title, "")
+        } else if self.place == Place::Drafts {
+            ("edit-symbolic", tr("Välj ett utkast att fortsätta på", "Choose a draft to go on with").into(), "")
+        } else {
+            (
+                "kuvert:mail-open",
+                tr("Välj ett mejl att läsa", "Choose a message to read").into(),
+                tr("eller tryck Ctrl+K för allt annat", "or press Ctrl+K for everything else"),
+            )
+        };
+        let mut c = column::with_capacity(4)
+            .push(tinted(icon, 56, look.faint))
+            .push(text::title4(title).class(color(look.dim)))
+            .push(small(more).width(Length::Shrink).class(color(look.faint)))
+            .spacing(10)
+            .align_x(Horizontal::Center);
+        if n > 0 {
+            let mut r = row::with_capacity(5).spacing(8);
+            for cmd in [Cmd::Archive, Cmd::Delete, Cmd::Read, Cmd::Star, Cmd::Snooze] {
+                r = r.push(act(look, Some(cmd.icon()), cmd.title(), false, Some(Message::Do(cmd))));
+            }
+            c = c.push(container(r.wrap()).max_width(460.0));
+        }
+        container(c).center(Length::Fill).into()
+    }
+
+    /// What can be done with the conversation.
+    fn tools(&self, look: Look) -> Element<'_, Message> {
+        let letters = self.config.letter_keys;
+        let b = |c: Cmd| icon_button(look, c.icon(), c.tip(letters), false, Some(Message::Do(c)));
+        let is = |r: Role| self.place == Place::Mail(store::View::Role(r)) && self.find.is_none();
+        let mut r = row::with_capacity(14).spacing(2).align_y(Vertical::Center);
+        r = r.push(b(Cmd::Back));
+        r = r.push(gap(6.0, 1.0));
+        if is(Role::Archive) || is(Role::Trash) || self.place == Place::Mail(store::View::Snoozed) {
+            r = r.push(b(Cmd::ToInbox));
+        } else {
+            r = r.push(b(Cmd::Archive));
+        }
+        r = r.push(b(Cmd::Delete));
+        if is(Role::Junk) {
+            r = r.push(act(look, None, tr("Inte skräppost", "Not spam"), false, Some(Message::Do(Cmd::Spam))));
+        } else {
+            r = r.push(b(Cmd::Spam));
+        }
+        r = r.push(gap(6.0, 1.0)).push(b(Cmd::Snooze)).push(b(Cmd::MoveTo)).push(b(Cmd::Unread)).push(fill());
+        // The open panel has them
+        if self.panel.installed && !self.panel.open {
+            let ai = |c: Cmd| {
+                let label = row::with_capacity(2)
+                    .push(tinted(c.icon(), 16, look.accent_text))
+                    .push(line(c.title()).width(Length::Shrink))
+                    .spacing(7)
+                    .align_y(Vertical::Center);
+                button::custom(label).padding([7, 12]).class(look.flat(false, look.m)).on_press(Message::Do(c))
+            };
+            if self.width > 1050.0 {
+                r = r.push(ai(Cmd::Summary)).push(ai(Cmd::Replies));
+            } else {
+                r = r.push(b(Cmd::Summary));
+            }
+        }
+        let more = icon_button(
+            look,
+            "open-menu-symbolic",
+            tr("Mer", "More").into(),
+            self.menu == Some(Menu::More),
+            Some(Message::Menu(Some(Menu::More))),
+        );
+        let mut more = popover(more).on_close(Message::Menu(None)).position(popover::Position::Bottom);
+        if self.menu == Some(Menu::More) {
+            more = more.popup(self.more(look));
+        }
+        container(r.push(more)).padding([8, 10]).width(Length::Fill).into()
+    }
+
+    fn more(&self, look: Look) -> Element<'_, Message> {
+        let mut items = vec![];
+        if self.panel.installed {
+            for c in [Cmd::Translate, Cmd::Check] {
+                items.push((c.icon(), c.title().to_string(), Message::Do(c)));
+            }
+        }
+        let now = self.rows.iter().find(|r| self.open.as_ref().is_some_and(|c| c.thread == r.thread)).map(|r| r.category);
+        for k in [Category::Main, Category::Notice, Category::News].into_iter().filter(|k| Some(*k) != now) {
+            let words = if sv() { format!("Avsändaren hör till {}", k.words()) } else { format!("The sender belongs in {}", k.words()) };
+            items.push((category_icon(k), words, Message::Teach(k)));
+        }
+        items.push((Cmd::Star.icon(), Cmd::Star.title().into(), Message::Do(Cmd::Star)));
+        menu(look, items)
+    }
+
+    fn letter<'a>(&'a self, look: Look, l: &'a Letter, last: bool) -> Element<'a, Message> {
+        let (h, id) = (&l.m.head, l.m.id);
+        // Who, to whom and when
+        let name = line(h.from.short()).font(cosmic::font::semibold()).size(15.0).width(Length::Shrink);
+        let address = small(if h.from.name.is_empty() { "" } else { h.from.email.as_str() }).class(color(look.dim)).width(Length::Fill);
+        let who = row::with_capacity(2).push(name).push(address).spacing(8).align_y(Vertical::Center);
+        let own = self.own();
+        let to: Vec<String> =
+            h.to.iter()
+                .chain(&h.cc)
+                .map(|a| if own.iter().any(|o| a.is(o)) { tr("mig", "me").into() } else { a.short().to_string() })
+                .collect();
+        let to = format!("{} {}", tr("till", "to"), to.join(", "));
+        let mark = if l.details { "pan-up-symbolic" } else { "pan-down-symbolic" };
+        let to = row::with_capacity(2)
+            .push(container(small(to).class(color(look.dim)).width(Length::Shrink)).max_width(420.0))
+            .push(tinted(mark, 10, look.dim))
+            .spacing(5)
+            .align_y(Vertical::Center);
+        let to = button::custom(to).padding([1, 4]).class(look.flat(false, look.s)).on_press(say(ReaderMessage::Details(id)));
+        let names = column::with_capacity(2).push(who).push(to).width(Length::Fill);
+        let star = icon_button(
+            look,
+            if l.m.flags.starred { "kuvert:starred" } else { "kuvert:star" },
+            Cmd::Star.title().into(),
+            false,
+            Some(say(ReaderMessage::Star(id))),
+        );
+        let answer =
+            icon_button(look, "kuvert:reply", Cmd::Reply.title().into(), false, Some(say(ReaderMessage::Answer(compose::Kind::Reply, id))));
+        let open = self.menu == Some(Menu::Letter(id));
+        let more = icon_button(look, "open-menu-symbolic", tr("Mer", "More").into(), open, Some(Message::Menu(Some(Menu::Letter(id)))));
+        let mut more = popover(more).on_close(Message::Menu(None)).position(popover::Position::Bottom);
+        if open {
+            more = more.popup(letter_menu(look, l));
+        }
+        let date = small(when::long(h.date)).width(Length::Shrink).class(color(look.dim));
+        let head = row::with_capacity(6)
+            .push(art::face(look, &h.from.name, &h.from.email, 40.0))
+            .push(gap(4.0, 1.0))
+            .push(names)
+            .push(date)
+            .push(star)
+            .push(answer)
+            .push(more)
+            .spacing(4)
+            .align_y(Vertical::Center);
+        let head = mouse_area(head).on_press(say(ReaderMessage::Toggle(id)));
+        let mut c = column::with_capacity(8).push(head).spacing(14).width(Length::Fill);
+        if l.details {
+            c = c.push(details(look, l));
+        }
+        let Some(r) = &l.read else {
+            let words = match &l.trouble {
+                Some(e) => e.clone(),
+                None => tr("Hämtar mejlet …", "Getting the message …").into(),
+            };
+            return card(look, c.push(quiet(look, words)));
+        };
+        if let Some(n) = self.notes(look, l, r) {
+            c = c.push(n);
+        }
+        if r.body.encrypted {
+            c = c.push(plate(
+                look,
+                look.warn,
+                "system-lock-screen-symbolic",
+                tr(
+                    "Mejlet är krypterat av avsändaren (PGP eller S/MIME). Kuvert kan inte öppna det.",
+                    "The message is encrypted by the sender (PGP or S/MIME). Kuvert cannot open it.",
+                )
+                .into(),
+                None,
+            ));
+        }
+        if let Some(s) = &l.select {
+            let hint = quiet(look, tr("Markera och kopiera med Ctrl+C.", "Select, and copy with Ctrl+C."));
+            let done = act(look, None, tr("Klar", "Done"), false, Some(say(ReaderMessage::Select(id))));
+            let editor =
+                text_editor::TextEditor::new(s).size(15).on_action(move |a| say(ReaderMessage::Selecting(id, a))).style(paper(look));
+            c = c.push(editor).push(row::with_capacity(2).push(hint).push(done).spacing(10).align_y(Vertical::Center));
+        } else {
+            c = c.push(page(look, l, r));
+        }
+        if r.body.page.quoted.is_some() && l.select.is_none() {
+            let label =
+                if l.quoted { tr("Dölj det tidigare", "Hide what came before") } else { tr("Visa det tidigare", "Show what came before") };
+            let b = button::custom(
+                row::with_capacity(2)
+                    .push(tinted("open-menu-symbolic", 12, look.dim))
+                    .push(small(label).width(Length::Shrink).class(color(look.dim)))
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+            );
+            c = c.push(
+                b.padding([4, 10])
+                    .class(look.colored(look.hover, look.press, look.press, look.text, look.s))
+                    .on_press(say(ReaderMessage::Quoted(id))),
+            );
+        }
+        if r.body.page.cut {
+            c = c.push(quiet(
+                look,
+                tr("Mejlet är mycket stort, och slutet visas inte.", "The message is very large, and the end is not shown."),
+            ));
+        }
+        let shown: Vec<&Attachment> = r.body.attachments.iter().filter(|a| !a.inline).collect();
+        if !shown.is_empty() {
+            c = c.push(attachments(look, id, &shown));
+        }
+        if last {
+            c = c.push(answers(look, l, &own));
+        }
+        card(look, c)
+    }
+
+    /// What Kuvert has noticed, with the most serious first; and what it has
+    /// kept from being fetched.
+    fn notes<'a>(&'a self, look: Look, l: &'a Letter, r: &'a Read) -> Option<Element<'a, Message>> {
+        let id = l.m.id;
+        let mut c = column::with_capacity(4).spacing(8).width(Length::Fill);
+        let mut any = false;
+        for n in r.notes.iter().filter(|n| n.level >= Level::Warn) {
+            let (ink, icon) =
+                if n.level == Level::Danger { (look.danger, "kuvert:danger") } else { (look.warn, "dialog-warning-symbolic") };
+            c = c.push(plate(look, ink, icon, n.words.clone(), None));
+            any = true;
+        }
+        let mut chips: Vec<Element<'a, Message>> = vec![];
+        for n in r.notes.iter().filter(|n| n.level < Level::Warn) {
+            let (ink, icon) =
+                if n.level == Level::Good { (look.good, "kuvert:shield") } else { (look.dim, "document-properties-symbolic") };
+            chips.push(chip(look, ink, icon, n.words.clone()));
+        }
+        let trackers = r.body.page.trackers.len();
+        if trackers > 0 {
+            let who = r.body.page.trackers.iter().map(|t| links::owner(t)).next().unwrap_or_default();
+            let words = match (trackers, sv()) {
+                (1, true) => format!("Spårning stoppad: {who}"),
+                (1, false) => format!("Tracking stopped: {who}"),
+                (n, true) => format!("{n} spårare stoppade, bland dem {who}"),
+                (n, false) => format!("{n} trackers stopped, among them {who}"),
+            };
+            chips.push(chip(look, look.good, "kuvert:shield", words));
+        }
+        if l.m.head.unsubscribe.any() && l.m.role != Role::Junk {
+            let b = button::custom(small(tr("Avanmäl", "Unsubscribe")).width(Length::Shrink).class(color(look.accent_text)));
+            chips.push(b.padding([4, 10]).class(look.flat(false, look.s)).on_press(say(ReaderMessage::Unsubscribe(id))).into());
+        }
+        if !chips.is_empty() {
+            c = c.push(chips.into_iter().fold(row::with_capacity(6).spacing(6), row::Row::push).wrap());
+            any = true;
+        }
+        let n = r.body.page.remote().len();
+        if n > 0 && l.remote != Remote::Here {
+            let words = match (n, sv()) {
+                (1, true) => "En bild på nätet hämtas inte: då ser avsändaren att du läser.".into(),
+                (1, false) => "One picture on the network is not fetched: it would tell the sender that you read this.".into(),
+                (n, true) => format!("{n} bilder på nätet hämtas inte: då ser avsändaren att du läser."),
+                (n, false) => format!("{n} pictures on the network are not fetched: they would tell the sender that you read this."),
+            };
+            let mut b = row::with_capacity(2).spacing(6);
+            if l.remote == Remote::Coming {
+                b = b.push(quiet(look, tr("Hämtar …", "Getting …")));
+            } else {
+                b = b.push(act(look, None, tr("Visa bilder", "Show pictures"), false, Some(say(ReaderMessage::Pictures(id)))));
+                if l.m.head.auth == Auth::Pass {
+                    b = b.push(act(
+                        look,
+                        None,
+                        tr("Alltid härifrån", "Always from here"),
+                        false,
+                        Some(say(ReaderMessage::PicturesAlways(id))),
+                    ));
+                }
+            }
+            c = c.push(plate(look, look.dim, "folder-pictures-symbolic", words, Some(b.into())));
+            any = true;
+        }
+        any.then(|| c.into())
+    }
+}
+
+fn file_of(store: &Store, id: i64, index: usize) -> Result<Vec<u8>, String> {
+    let raw = store.body(id)?;
+    raw.and_then(|r| message::attachment(&r, index)).ok_or_else(|| tr("Bilagan finns inte.", "The attachment is not there.").into())
+}
+
+pub fn category_icon(k: Category) -> &'static str {
+    match k {
+        Category::Main => "kuvert:inbox",
+        Category::Notice => "kuvert:bell",
+        Category::News => "kuvert:news",
+    }
+}
+
+fn card<'a>(look: Look, c: cosmic::widget::Column<'a, Message, cosmic::Theme>) -> Element<'a, Message> {
+    let [ground, ..] = look.raised();
+    container(c).padding([16, 18, 18, 18]).width(Length::Fill).class(look.framed(ground, look.l, look.line, 1.0)).into()
+}
+
+/// A message of which only a line is shown.
+fn closed(look: Look, l: &Letter) -> Element<'_, Message> {
+    let h = &l.m.head;
+    let words = l.read.as_ref().map(|r| message::preview(&r.body.page)).unwrap_or_default();
+    let r = row::with_capacity(4)
+        .push(art::face(look, &h.from.name, &h.from.email, 28.0))
+        .push(line(h.from.short()).font(cosmic::font::semibold()).width(150.0))
+        .push(line(words).class(color(look.dim)).width(Length::Fill))
+        .push(small(when::short(h.date)).width(Length::Shrink).class(color(look.dim)))
+        .spacing(12)
+        .align_y(Vertical::Center);
+    let [ground, over, down] = look.raised();
+    button::custom(r)
+        .padding([10, 18])
+        .width(Length::Fill)
+        .class(look.colored(ground, over, down, look.text, look.l))
+        .on_press(say(ReaderMessage::Toggle(l.m.id)))
+        .into()
+}
+
+/// The addresses in full, which the name alone does not tell.
+fn details(look: Look, l: &Letter) -> Element<'_, Message> {
+    let h = &l.m.head;
+    let mut c = column::with_capacity(5).spacing(5);
+    let mut push = |label: &'static str, v: &[Address]| {
+        if v.is_empty() {
+            return;
+        }
+        let mut r = row::with_capacity(v.len()).spacing(4);
+        for a in v.iter().take(40) {
+            let b = button::custom(small(a.full()).width(Length::Shrink))
+                .padding([2, 8])
+                .class(look.colored(look.hover, look.press, look.press, look.text, look.s));
+            r = r.push(b.on_press(say(ReaderMessage::WriteTo(a.full()))));
+        }
+        let label = small(label).width(70.0).class(color(look.dim));
+        let c2 = std::mem::replace(&mut c, column::with_capacity(0));
+        c = c2.push(row::with_capacity(2).push(label).push(container(r.wrap()).width(Length::Fill)).spacing(8));
+    };
+    push(tr("Från", "From"), std::slice::from_ref(&h.from));
+    push(tr("Till", "To"), &h.to);
+    push(tr("Kopia", "Cc"), &h.cc);
+    push(tr("Svar till", "Reply to"), &h.reply_to);
+    container(c).padding([10, 12]).width(Length::Fill).class(look.plate(look.hover, look.m)).into()
+}
+
+/// A few words with a colour behind them, and perhaps something to press.
+pub fn plate<'a>(look: Look, ink: Color, icon: &'static str, words: String, b: Option<Element<'a, Message>>) -> Element<'a, Message> {
+    let words = text::body(words).wrapping(Wrapping::WordOrGlyph).width(Length::Fill);
+    let mut c = column::with_capacity(2).push(words).spacing(8).width(Length::Fill);
+    if let Some(b) = b {
+        c = c.push(b);
+    }
+    let r = row::with_capacity(2).push(tinted(icon, 18, ink)).push(c).spacing(12);
+    container(r).padding([10, 14]).width(Length::Fill).class(look.plate(alpha(ink, 0.11), look.m + 2.0)).into()
+}
+
+fn chip<'a>(look: Look, ink: Color, icon: &'static str, words: String) -> Element<'a, Message> {
+    let r = row::with_capacity(2)
+        .push(tinted(icon, 14, ink))
+        .push(text::caption(words).wrapping(Wrapping::WordOrGlyph).class(color(look.dim)))
+        .spacing(6)
+        .align_y(Vertical::Center);
+    container(r).padding([4, 10]).class(look.plate(look.hover, look.s)).into()
+}
+
+pub fn menu<'a>(look: Look, items: Vec<(&'static str, String, Message)>) -> Element<'a, Message> {
+    let mut c = column::with_capacity(items.len()).spacing(1);
+    for (icon, words, m) in items {
+        let r =
+            row::with_capacity(2).push(art::icon(icon, 16)).push(line(words).width(Length::Shrink)).spacing(11).align_y(Vertical::Center);
+        c = c.push(button::custom(r).padding([8, 14]).width(Length::Fill).class(look.flat(false, look.s)).on_press(m));
+    }
+    container(c).padding(6).width(310.0).class(look.floating(look.m + 2.0)).into()
+}
+
+fn letter_menu(look: Look, l: &Letter) -> Element<'_, Message> {
+    let id = l.m.id;
+    let mut v = vec![
+        (Cmd::Reply.icon(), Cmd::Reply.title().to_string(), say(ReaderMessage::Answer(compose::Kind::Reply, id))),
+        (Cmd::ReplyAll.icon(), Cmd::ReplyAll.title().to_string(), say(ReaderMessage::Answer(compose::Kind::ReplyAll, id))),
+        (Cmd::Forward.icon(), Cmd::Forward.title().to_string(), say(ReaderMessage::Answer(compose::Kind::Forward, id))),
+    ];
+    if let Some(r) = &l.read {
+        v.push(("insert-text-symbolic", tr("Markera text", "Select text").into(), say(ReaderMessage::Select(id))));
+        v.push((
+            "edit-copy-symbolic",
+            tr("Kopiera all text", "Copy all text").into(),
+            say(ReaderMessage::Copy(r.body.page.words(false, true))),
+        ));
+        if r.body.has_html {
+            v.push((
+                "window-pop-out-symbolic",
+                tr("Visa som avsändaren ritat det", "Show as the sender drew it").into(),
+                say(ReaderMessage::Original(id)),
+            ));
+        }
+    }
+    menu(look, v)
+}
+
+fn answers<'a>(look: Look, l: &'a Letter, own: &[String]) -> Element<'a, Message> {
+    let id = l.m.id;
+    let others = l.m.head.to.iter().chain(&l.m.head.cc).filter(|a| !own.iter().any(|o| a.is(o))).count();
+    let b = |c: Cmd, k| act(look, Some(c.icon()), c.title(), false, Some(say(ReaderMessage::Answer(k, id))));
+    let mut r = row::with_capacity(3).spacing(8).push(b(Cmd::Reply, compose::Kind::Reply));
+    if others > 0 {
+        r = r.push(b(Cmd::ReplyAll, compose::Kind::ReplyAll));
+    }
+    r.push(b(Cmd::Forward, compose::Kind::Forward)).into()
+}
+
+fn file_icon(a: &Attachment) -> &'static str {
+    match a.mime.split('/').next().unwrap_or_default() {
+        _ if files::risky(&a.name) => "dialog-warning-symbolic",
+        "image" => "folder-pictures-symbolic",
+        _ => "folder-documents-symbolic",
+    }
+}
+
+fn attachments<'a>(look: Look, id: i64, all: &[&'a Attachment]) -> Element<'a, Message> {
+    let mut r = row::with_capacity(all.len()).spacing(8);
+    for a in all {
+        let names = column::with_capacity(2)
+            .push(container(line(a.name.as_str()).width(Length::Shrink)).max_width(230.0))
+            .push(small(size(a.size)).class(color(look.dim)).width(Length::Shrink));
+        let open = row::with_capacity(2).push(art::icon(file_icon(a), 22)).push(names).spacing(10).align_y(Vertical::Center);
+        let open =
+            button::custom(open).padding([8, 12]).class(look.flat(false, look.m)).on_press(say(ReaderMessage::OpenFile(id, a.index)));
+        let save = icon_button(
+            look,
+            "folder-download-symbolic",
+            tr("Spara i Hämtningar", "Save in Downloads").into(),
+            false,
+            Some(say(ReaderMessage::SaveFile(id, a.index))),
+        );
+        let both = row::with_capacity(2).push(open).push(save).align_y(Vertical::Center);
+        r = r.push(container(both).padding([2, 6, 2, 2]).class(look.framed(look.hover, look.m, look.line, 1.0)));
+    }
+    let mut c = column::with_capacity(2).push(r.wrap()).spacing(8);
+    if all.len() > 1 {
+        c = c.push(act(look, Some("folder-download-symbolic"), tr("Spara alla", "Save all"), false, Some(say(ReaderMessage::SaveAll(id)))));
+    }
+    c.into()
+}
+
+/// What is written, in the desktop's own type and colours.
+fn page<'a>(look: Look, l: &'a Letter, r: &'a Read) -> Element<'a, Message> {
+    let p = &r.body.page;
+    let end = if l.quoted { p.blocks.len() } else { p.quoted.unwrap_or(p.blocks.len()) };
+    let mut c = column::with_capacity(end).spacing(11).width(Length::Fill);
+    let mut i = 0;
+    while i < end {
+        let depth = quote_of(&p.blocks[i]);
+        if depth == 0 {
+            c = c.push(block(look, l, r, i));
+            i += 1;
+            continue;
+        }
+        // All that is quoted hangs together, along one line
+        let mut q = column::with_capacity(4).spacing(8).width(Length::Fill);
+        while i < end && (quote_of(&p.blocks[i]) > 0 || matches!(p.blocks[i], Block::Image { .. })) {
+            q = q.push(block(look, l, r, i));
+            i += 1;
+        }
+        let bar = container(gap(3.0, 1.0)).height(Length::Fill).class(look.plate(alpha(look.accent, 0.5), 1.5));
+        c = c.push(row::with_capacity(2).push(bar).push(q).spacing(13).height(Length::Shrink));
+    }
+    if p.blocks.is_empty() {
+        c = c.push(quiet(look, tr("Mejlet är tomt.", "The message is empty.")));
+    }
+    container(c).max_width(LINE).into()
+}
+
+fn quote_of(b: &Block) -> u8 {
+    if let Block::Text { quote, .. } = b { *quote } else { 0 }
+}
+
+type Link = (String, String);
+
+fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize) -> Element<'a, Message> {
+    match &r.body.page.blocks[i] {
+        Block::Rule => container(gap(1.0, 1.0)).width(Length::Fill).class(look.plate(look.line, 0.0)).into(),
+        Block::Image { source, alt, link, width } => {
+            let p = match source {
+                Source::Remote(u) => l.fetched.get(u),
+                _ => r.pictures.get(&i),
+            };
+            let Some(p) = p else {
+                // Its words, if it has any that say something
+                let words = if alt.trim().is_empty() { tr("[bild]", "[picture]").to_string() } else { format!("[{}]", alt.trim()) };
+                let ink = if link.is_some() { look.accent_text } else { look.faint };
+                let t = text::caption(words.clone()).wrapping(Wrapping::WordOrGlyph).class(color(ink));
+                return match link {
+                    Some(u) => mouse_area(t)
+                        .on_press(say(ReaderMessage::Link(u.clone(), words)))
+                        .interaction(cosmic::iced::mouse::Interaction::Pointer)
+                        .into(),
+                    None => t.into(),
+                };
+            };
+            let w = width.unwrap_or(p.width).clamp(8.0, p.width.max(8.0)).min(LINE);
+            let e = image(p.handle.clone()).content_fit(ContentFit::ScaleDown).width(Length::Shrink);
+            let e = container(e).max_width(w);
+            match link {
+                Some(u) => mouse_area(e)
+                    .on_press(say(ReaderMessage::Link(u.clone(), alt.clone())))
+                    .interaction(cosmic::iced::mouse::Interaction::Pointer)
+                    .into(),
+                None => e.into(),
+            }
+        }
+        Block::Text { spans, kind, .. } => {
+            let (size, heavy) = match kind {
+                Kind::Heading(1) => (22.0, true),
+                Kind::Heading(2) => (18.5, true),
+                Kind::Heading(_) => (16.0, true),
+                Kind::Pre => (13.0, false),
+                _ => (15.0, false),
+            };
+            let made: Vec<_> = spans.iter().map(|s| piece(look, s, heavy, *kind == Kind::Pre)).collect();
+            let t = rich_text(made)
+                .size(size)
+                .line_height(1.5)
+                .wrapping(Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .on_link_click(|(u, w): Link| say(ReaderMessage::Link(u, w)));
+            match kind {
+                Kind::Item(mark, deep) => {
+                    let mark = text::body(mark.as_str()).size(size).line_height(1.5).class(color(look.dim));
+                    let left = 6.0 + 20.0 * f32::from((*deep).min(6).saturating_sub(1));
+                    let mark = container(mark).width(24.0 + left).padding([0.0, 0.0, 0.0, left]);
+                    row::with_capacity(2).push(mark).push(t).into()
+                }
+                Kind::Pre => container(t).padding([10, 12]).width(Length::Fill).class(look.plate(look.hover, look.m)).into(),
+                _ => t.into(),
+            }
+        }
+    }
+}
+
+fn piece(look: Look, s: &Span, heavy: bool, pre: bool) -> cosmic::iced::advanced::text::Span<'_, Link, Font> {
+    let mut f = if pre || s.code { cosmic::font::mono() } else { cosmic::font::default() };
+    if s.bold || heavy {
+        f.weight = font::Weight::Semibold;
+    }
+    if s.italic {
+        f.style = font::Style::Italic;
+    }
+    let mut p = span(s.text.as_str()).font(f).strikethrough(s.strike).color_maybe(s.link.as_ref().map(|_| look.accent_text));
+    if let Some(u) = &s.link {
+        p = p.link((u.clone(), s.text.clone())).underline(true);
+    }
+    p
+}
+
+/// A place to write or mark in, that looks like the paper around it.
+pub fn paper(look: Look) -> impl Fn(&cosmic::Theme, text_editor::Status) -> text_editor::Style + 'static {
+    let marked = mix(look.card, look.accent, 0.35);
+    move |_, _| text_editor::Style {
+        background: Color::TRANSPARENT.into(),
+        border: cosmic::iced::Border::default(),
+        placeholder: look.faint,
+        value: look.text,
+        selection: marked,
+    }
+}

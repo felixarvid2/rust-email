@@ -127,17 +127,28 @@ fn error_text(e: &Value) -> String {
 
 /// Asks, and gives the whole answer. The parts of it go to `parts` as they
 /// come. When `stop` is told, or dropped, it ends.
-pub async fn ask(url: &str, secret: &str, prompt: &str, parts: UnboundedSender<String>, mut stop: oneshot::Receiver<()>) -> Result<String, String> {
+pub async fn ask(
+    url: &str,
+    secret: &str,
+    prompt: &str,
+    parts: UnboundedSender<String>,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<String, String> {
     let gone = || tr("Kontakten med agenten bröts.", "The connection to the agent was lost.").to_string();
     let asleep = || {
-        tr("Agenten svarar inte. Kör den? systemctl status ai-goose", "The agent does not answer. Is it running? systemctl status ai-goose").to_string()
+        tr("Agenten svarar inte. Kör den? systemctl status ai-goose", "The agent does not answer. Is it running? systemctl status ai-goose")
+            .to_string()
     };
     let (Ok(mut request), Ok(secret)) = (url.into_client_request(), HeaderValue::from_str(secret)) else { return Err(asleep()) };
     request.headers_mut().insert("X-Secret-Key", secret);
     let ws = match tokio::time::timeout(Duration::from_secs(10), connect_async(request)).await {
         Ok(Ok((ws, _))) => ws,
         Ok(Err(Error::Http(r))) if r.status().as_u16() == 401 => {
-            return Err(tr("Agenten godtog inte nyckeln. Kör system/install-agent.sh som root.", "The agent refused the key. Run system/install-agent.sh as root.").into());
+            return Err(tr(
+                "Agenten godtog inte nyckeln. Kör system/install-agent.sh som root.",
+                "The agent refused the key. Run system/install-agent.sh as root.",
+            )
+            .into());
         }
         _ => return Err(asleep()),
     };
@@ -227,12 +238,18 @@ mod tests {
     #[test]
     fn it_gets_nothing_to_work_with() {
         let mut t = opened();
-        let ask = json!({"id": 9, "method": "session/request_permission", "params": {"options": [{"optionId": "a", "kind": "allow_once"}]}});
+        let ask =
+            json!({"id": 9, "method": "session/request_permission", "params": {"options": [{"optionId": "a", "kind": "allow_once"}]}});
         let Ok(Heard::Say(no)) = t.heard(&ask, "") else { panic!() };
         assert_eq!(no.pointer("/result/outcome/outcome"), Some(&json!("cancelled")));
-        let Ok(Heard::Say(no)) = t.heard(&json!({"id": "x", "method": "fs/read_text_file", "params": {"path": "/a"}}), "") else { panic!() };
+        let Ok(Heard::Say(no)) = t.heard(&json!({"id": "x", "method": "fs/read_text_file", "params": {"path": "/a"}}), "") else {
+            panic!()
+        };
         assert_eq!(no["error"]["code"], -32601);
         assert!(t.heard(&news(&json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "shell"})), "").is_err());
-        assert!(t.heard(&json!({"id": 3, "error": {"message": "Internal error", "data": "no model"}}), "").is_err_and(|e| e == "goose: Internal error: no model"));
+        assert!(
+            t.heard(&json!({"id": 3, "error": {"message": "Internal error", "data": "no model"}}), "")
+                .is_err_and(|e| e == "goose: Internal error: no model")
+        );
     }
 }
