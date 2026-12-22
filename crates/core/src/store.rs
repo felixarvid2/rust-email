@@ -1627,6 +1627,28 @@ impl Store {
         Ok(())
     }
 
+    /// What the user has written before, without what was quoted: first to the
+    /// same person, and then the newest.
+    pub fn written(&self, account: i64, to: &str, most: usize) -> R<Vec<String>> {
+        let c = self.r();
+        let mut q = c
+            .prepare("SELECT b.raw FROM messages m JOIN folders f ON f.id = m.folder JOIN bodies b ON b.hash = m.hash WHERE f.role = 1 AND m.account = ?1 AND m.size < 2000000 ORDER BY json_extract(m.head, '$.to[0].email') = ?2 COLLATE NOCASE DESC, m.date DESC LIMIT 30")
+            .map_err(e)?;
+        let all = q.query_map(params![account, to], |r| r.get::<_, Vec<u8>>(0)).map_err(e)?;
+        let mut v: Vec<String> = vec![];
+        for raw in all {
+            let words = message::body(&raw.map_err(e)?).page.words(false, false);
+            // "Ok" says nothing of how somebody writes
+            if words.len() > 25 && !v.contains(&words) {
+                v.push(words);
+            }
+            if v.len() == most {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
     /// The account, the sender and the folder of each.
     pub fn rules(&self) -> R<Vec<(i64, String, i64)>> {
         let c = self.r();
@@ -2352,6 +2374,35 @@ mod tests {
         s.begin(s.waiting(a, when::now()).unwrap()[0].id).unwrap();
         s.begin_again(a).unwrap();
         assert_eq!(s.waiting(a, when::now()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_was_written_before() {
+        let (s, a, [_, sent, ..]) = store();
+        let get = |uid: u32, to: &str| {
+            let mut x = arrived(uid, "jag@exempel.se", &format!("nr {uid}"), &uid.to_string(), "", "");
+            x.header = String::from_utf8(x.header).unwrap().replacen("Subject:", &format!("To: {to}\r\nSubject:"), 1).into_bytes();
+            x
+        };
+        let ids = s.arrived(sent, &[get(1, "bo@b.se"), get(2, "anna@b.se"), get(3, "bo@b.se"), get(4, "bo@b.se")]).unwrap();
+        let ids = if ids.is_empty() {
+            s.list(&Filter::new(View::Role(Role::Sent))).unwrap().iter().flat_map(|r| r.messages.clone()).collect()
+        } else {
+            ids
+        };
+        for id in ids {
+            let n = s.message(id).unwrap().unwrap().uid.unwrap();
+            let words = if n == 4 {
+                "Ok".into()
+            } else {
+                format!("Hej, det här är brev nummer {n}.\r\n\r\nDen 1 maj 2026 skrev Bo:\r\n> gammalt")
+            };
+            s.set_body(id, format!("Subject: nr {n}\r\n\r\n{words}\r\n").as_bytes()).unwrap();
+        }
+        let v = s.written(a, "ANNA@b.se", 5).unwrap();
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], "Hej, det här är brev nummer 2.");
+        assert_eq!(s.written(a, "", 1).unwrap().len(), 1);
     }
 
     #[test]

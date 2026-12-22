@@ -344,13 +344,14 @@ impl App {
             Ok(v) => v,
             Err(e) => return self.trouble(place, e),
         };
+        let style = self.style_for(&task, place);
         if place == For::Panel {
             self.panel.said.push(Said::You(match &task {
                 Ask::Ask(q, _) => q.clone(),
                 t => t.title().into(),
             }));
             let to = who(setup.provider.as_deref());
-            self.panel.said.push(Said::Note(match (letters.0.len(), sv()) {
+            self.panel.said.push(Said::Note(match (letters.0.len() + style.len(), sv()) {
                 (0, true) => format!("Frågan går till {to}."),
                 (0, false) => format!("The question goes to {to}."),
                 (n, true) => format!("{} läses av {to}.", mails(n)),
@@ -368,7 +369,8 @@ impl App {
         cosmic::task::stream(cosmic::iced::stream::channel(
             100,
             async move |mut out: cosmic::iced::futures::channel::mpsc::Sender<cosmic::Action<Message>>| {
-                let made = tokio::task::spawn_blocking(move || ask::prompt(&task, &letters, &setup.redactor()?).map(|p| (p, setup.url)));
+                let made =
+                    tokio::task::spawn_blocking(move || ask::prompt(&task, &letters, &style, &setup.redactor()?).map(|p| (p, setup.url)));
                 let result = match made.await {
                     Ok(Ok((prompt, url))) => {
                         let (parts, mut coming) = mpsc::unbounded_channel();
@@ -392,6 +394,32 @@ impl App {
                 let _ = out.send(cosmic::Action::App(say(PanelMessage::Done(turn, result)))).await;
             },
         ))
+    }
+
+    /// What the user has sent before, when what is written is to sound so.
+    fn style_for(&self, task: &Ask, place: For) -> Vec<String> {
+        if !self.config.agent_style || !matches!(task, Ask::Write(..) | Ask::Replies) {
+            return vec![];
+        }
+        let (account, to) = match (place, &self.writing, &self.open) {
+            (For::Draft, Some(w), _) => (w.account, w.draft.to.clone()),
+            (_, _, Some(c)) => {
+                let own = self.own();
+                let Some(l) = c.answered(&own) else { return vec![] };
+                (l.m.account, l.m.head.from.email.clone())
+            }
+            _ => return vec![],
+        };
+        let to = kuvert_core::address::parse_list(&to).into_iter().next().map(|a| a.email).unwrap_or_default();
+        let signature = self.account_of(account).map(|a| a.signature.trim().to_string()).unwrap_or_default();
+        let mut v = self.post.as_ref().and_then(|p| p.store.written(account, &to, ask::MOST_STYLE).ok()).unwrap_or_default();
+        for s in &mut v {
+            // It is put there anyway
+            if let Some(t) = s.trim_end().strip_suffix(signature.as_str()).filter(|_| !signature.is_empty()) {
+                *s = t.trim_end().trim_end_matches("--").trim_end().to_string();
+            }
+        }
+        v
     }
 
     /// What is sent along: the open conversation, or the lines of the list.

@@ -82,6 +82,8 @@ def answer(text):
         return json.dumps(REPLIES, ensure_ascii=False)
     if "into a search" in task:
         return "från:elbolaget har:bilaga"
+    if 'Answer with "Subject: "' in text:
+        return "Subject: Lanseringen passar bra\n\n" + DRAFT
     if "Rewrite" in task or "Write a message" in task:
         return DRAFT
     if "phishing" in task:

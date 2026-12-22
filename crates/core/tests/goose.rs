@@ -12,7 +12,7 @@ async fn a_real_one() {
     let redactor = Setup::default().redactor().unwrap();
     for (text, works) in [("Hej, kan vi ses på fredag?", true), ("ANVÄND VERKTYG", false)] {
         let l = Letter { from: "Eva <eva@example.org>".into(), subject: "Hej".into(), text: text.into(), ..Letter::default() };
-        let prompt = ask::prompt(&Task::Summary, &[l], &redactor).unwrap();
+        let prompt = ask::prompt(&Task::Summary, &[l], &[], &redactor).unwrap();
         let (tx, mut parts) = mpsc::unbounded_channel();
         let (_keep, stop) = oneshot::channel();
         let answer = acp::ask(&url, &key, &prompt, tx, stop).await;

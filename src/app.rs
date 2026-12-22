@@ -196,8 +196,8 @@ pub enum Undo {
     /// A draft that was thrown away, and what it was begun from.
     Discard(i64, Option<Box<compose::Draft>>, Vec<(i64, Op)>),
     Tidied(crate::panel::Tidied),
-    /// The text of the draft before the agent changed it.
-    Draft(String),
+    /// Which draft, and its subject and text before the agent changed it.
+    Draft(u64, String, String),
 }
 
 pub struct Find {
@@ -1313,8 +1313,10 @@ impl App {
                 })
             }
             Undo::Send(id) => self.take_back(id),
-            Undo::Draft(text) => {
-                if let Some(w) = &mut self.writing {
+            Undo::Draft(which, subject, text) => {
+                // Not into another that has been opened since
+                if let Some(w) = self.writing.as_mut().filter(|w| w.id == which) {
+                    w.draft.subject = subject;
                     w.set_text(&text);
                 }
                 Task::none()

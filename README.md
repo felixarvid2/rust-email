@@ -54,6 +54,8 @@ Finns agenten från LFS-bygget (`/etc/ai/agent.toml`) på datorn kan den:
 - **föreslå tre svar** att välja mellan och ändra i
 - **skriva åt dig** från några ord, eller göra ditt utkast kortare, vänligare,
   mer formellt eller rättstavat. Ångra tar tillbaka det gamla
+- **låta som du**: kryssa för det, så läser den några mejl du har skickat, helst
+  till samma mottagare, och skriver på samma sätt
 - **översätta** ett mejl
 - bedöma om ett mejl **är äkta**
 - berätta om **dagens post** i korthet

@@ -11,7 +11,7 @@ use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::{Length, Rectangle};
-use cosmic::widget::{Id, button, column, container, popover, row, text, text_editor, text_input};
+use cosmic::widget::{Id, button, checkbox, column, container, popover, row, text, text_editor, text_input};
 use kuvert_core::address::Address;
 use kuvert_core::ask::Tone;
 use kuvert_core::compose::{self, Draft, Kind};
@@ -22,7 +22,7 @@ use crate::art;
 use crate::dialogs::Dialog;
 use crate::panel::PanelMessage;
 use crate::reader::{menu, paper, plate};
-use crate::style::{Look, act, choice, color, dot, fill, gap, icon_button, line, small, tinted};
+use crate::style::{Look, act, choice, color, dot, fill, gap, icon_button, line, quiet, small, tinted};
 
 /// Seconds of quiet after which a draft is kept.
 const REST: u64 = 2;
@@ -77,11 +77,13 @@ pub enum WriteMessage {
     Agent,
     Wish(String),
     AskAgent,
+    /// The agent is to write as the user does.
+    LikeMe(bool),
     Tone(Tone),
 }
 
 pub struct Writing {
-    id: u64,
+    pub id: u64,
     pub account: i64,
     pub draft: Draft,
     pub body: text_editor::Content<cosmic::Renderer>,
@@ -639,12 +641,17 @@ impl App {
                 w.wish = s;
                 Task::none()
             }
+            WriteMessage::LikeMe(on) => {
+                self.config.agent_style = on;
+                self.save_config()
+            }
             WriteMessage::AskAgent => {
                 let wish = w.wish.trim().to_string();
+                let no_subject = w.draft.subject.trim().is_empty();
                 if wish.is_empty() {
                     return Task::none();
                 }
-                self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Write(wish)))
+                self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Write(wish, no_subject)))
             }
             WriteMessage::Tone(t) => {
                 let words = w.body.text();
@@ -900,13 +907,24 @@ impl App {
         } else {
             act(look, Some("kuvert:agent"), tr("Skriv", "Write"), true, (!w.wish.trim().is_empty()).then(|| say(WriteMessage::AskAgent)))
         };
-        let mut tones = row::with_capacity(5).spacing(4).align_y(Vertical::Center);
+        let mut tones = row::with_capacity(6).spacing(4).align_y(Vertical::Center);
         for t in Tone::ALL {
             tones = tones.push(choice(look, t.words(), false, say(WriteMessage::Tone(t))));
         }
-        let c = column::with_capacity(2)
+        let like = self.config.agent_style;
+        let words = tr(
+            "Låt som jag: läs också upp till fem mejl som jag har skickat",
+            "Sound like me: also read up to five messages that I have sent",
+        );
+        let mine = row::with_capacity(2)
+            .push(checkbox(like).on_toggle(|on| say(WriteMessage::LikeMe(on))))
+            .push(quiet(look, words))
+            .spacing(9)
+            .align_y(Vertical::Center);
+        let c = column::with_capacity(3)
             .push(row::with_capacity(2).push(field).push(go).spacing(8).align_y(Vertical::Center))
             .push(tones.wrap())
+            .push(mine)
             .spacing(8);
         container(c).padding(12).width(Length::Fill).class(look.plate(crate::style::alpha(look.accent, 0.10), look.m + 2.0)).into()
     }
@@ -1105,6 +1123,11 @@ impl App {
         let Some(w) = &mut self.writing else { return Task::none() };
         let old = w.body.text();
         let words = words.trim();
+        let (subject, words) = if w.draft.subject.trim().is_empty() { kuvert_core::ask::subject(words) } else { (None, words) };
+        let before = Undo::Draft(w.id, w.draft.subject.clone(), old.clone());
+        if let Some(s) = subject {
+            w.draft.subject = s;
+        }
         // The signature stays where it was
         let end = if !signature.is_empty() && old.trim_end().ends_with(signature.trim()) && !words.ends_with(signature.trim()) {
             signature
@@ -1117,7 +1140,7 @@ impl App {
         if matches!(self.overlay, Some(Overlay::Palette(_))) {
             self.overlay = None;
         }
-        Task::batch([t, self.toast(tr("Agenten skrev i utkastet", "The agent wrote in the draft").into(), Some(Undo::Draft(old)), 12)])
+        Task::batch([t, self.toast(tr("Agenten skrev i utkastet", "The agent wrote in the draft").into(), Some(before), 12)])
     }
 }
 

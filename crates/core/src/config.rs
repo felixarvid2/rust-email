@@ -83,6 +83,9 @@ pub struct Config {
     pub agent_reader: Option<String>,
     /// Only ask the agent when the model runs on this computer.
     pub agent_only_here: bool,
+    /// What it writes is to sound like the user: it reads some of what the
+    /// user has sent.
+    pub agent_style: bool,
     pub oauth: Clients,
 }
 
@@ -99,6 +102,7 @@ impl Default for Config {
             no_smtp: vec![],
             agent_reader: None,
             agent_only_here: false,
+            agent_style: false,
             oauth: Clients::default(),
         }
     }
