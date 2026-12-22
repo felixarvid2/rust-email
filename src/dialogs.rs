@@ -392,12 +392,13 @@ impl App {
         for l in all.into_iter().flatten() {
             let s = &l.of;
             let (m, from) = (&s.newest, &s.newest.head.from);
+            let all = kuvert_core::mails(usize::try_from(s.count).unwrap_or(0));
             let counted = match (s.unread, sv()) {
                 _ if l.thrown => tr("I papperskorgen", "In the trash").into(),
-                (0, true) => format!("{} mejl, alla lästa", s.count),
-                (0, false) => format!("{} messages, all read", s.count),
-                (n, true) => format!("{} mejl, {n} olästa", s.count),
-                (n, false) => format!("{} messages, {n} unread", s.count),
+                (0, true) => format!("{all}, {}", if s.count == 1 { "läst" } else { "alla lästa" }),
+                (0, false) => format!("{all}, {}", if s.count == 1 { "read" } else { "all read" }),
+                (n, true) => format!("{all}, {n} {}", if n == 1 { "oläst" } else { "olästa" }),
+                (n, false) => format!("{all}, {n} unread"),
             };
             let names = column::with_capacity(2)
                 .push(line(from.short()).font(cosmic::font::semibold()))

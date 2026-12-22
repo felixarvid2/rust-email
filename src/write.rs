@@ -816,7 +816,7 @@ impl App {
         let hint = if w.busy { tr("Agenten skriver …", "The agent is writing …") } else { tr("Skriv här …", "Write here …") };
         let editor = text_editor::TextEditor::new(&w.body)
             .placeholder(hint)
-            .size(15)
+            .size(15.0 * self.config.scale())
             .height(Length::Fill)
             .padding(12)
             .style(paper(look))

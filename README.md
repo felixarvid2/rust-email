@@ -38,6 +38,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Fortsätt på ett utkast från telefonen | Gmail, Apple Mail | |
 | Arkivera eller markera som läst direkt i notisen | Gmail på Android | |
 | Dra in filer i mejlet, eller spara ett mejl som fil | Thunderbird, Apple Mail | |
+| Större eller mindre text i mejlen | Thunderbird, Outlook | Ctrl +/− |
 | Mejl hämtas och skickas när fönstret är stängt | Thunderbird, Outlook | |
 
 | Skriva | Ctrl+K |

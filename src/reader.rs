@@ -757,14 +757,17 @@ impl App {
                 None,
             ));
         }
+        let scale = self.config.scale();
         if let Some(s) = &l.select {
             let hint = quiet(look, tr("Markera och kopiera med Ctrl+C.", "Select, and copy with Ctrl+C."));
             let done = act(look, None, tr("Klar", "Done"), false, Some(say(ReaderMessage::Select(id))));
-            let editor =
-                text_editor::TextEditor::new(s).size(15).on_action(move |a| say(ReaderMessage::Selecting(id, a))).style(paper(look));
+            let editor = text_editor::TextEditor::new(s)
+                .size(15.0 * scale)
+                .on_action(move |a| say(ReaderMessage::Selecting(id, a)))
+                .style(paper(look));
             c = c.push(editor).push(row::with_capacity(2).push(hint).push(done).spacing(10).align_y(Vertical::Center));
         } else {
-            c = c.push(page(look, l, r));
+            c = c.push(page(look, l, r, scale));
         }
         if r.body.page.quoted.is_some() && l.select.is_none() {
             let label =
@@ -980,6 +983,11 @@ fn letter_menu(look: Look, l: &Letter) -> Element<'_, Message> {
                 say(ReaderMessage::Original(id)),
             ));
         }
+        let from = &l.m.head.from;
+        if kuvert_core::address::valid(&from.email) {
+            let words = format!("{} {}", tr("Alla mejl från", "All mail from"), from.short());
+            v.push(("system-search-symbolic", words, Message::Find(format!("{}:{}", tr("från", "from"), from.email))));
+        }
         v.push(("document-print-symbolic", tr("Skriv ut …", "Print …").into(), say(ReaderMessage::Print(id))));
         v.push(("folder-download-symbolic", tr("Spara mejlet som fil", "Save the message as a file").into(), say(ReaderMessage::Keep(id))));
     }
@@ -1094,7 +1102,7 @@ fn attachments<'a>(look: Look, id: i64, all: &[&'a Attachment]) -> Element<'a, M
 }
 
 /// What is written, in the desktop's own type and colours.
-fn page<'a>(look: Look, l: &'a Letter, r: &'a Read) -> Element<'a, Message> {
+fn page<'a>(look: Look, l: &'a Letter, r: &'a Read, scale: f32) -> Element<'a, Message> {
     let p = &r.body.page;
     let end = if l.quoted { p.blocks.len() } else { p.quoted.unwrap_or(p.blocks.len()) };
     let mut c = column::with_capacity(end).spacing(11).width(Length::Fill);
@@ -1102,14 +1110,14 @@ fn page<'a>(look: Look, l: &'a Letter, r: &'a Read) -> Element<'a, Message> {
     while i < end {
         let depth = quote_of(&p.blocks[i]);
         if depth == 0 {
-            c = c.push(block(look, l, r, i));
+            c = c.push(block(look, l, r, i, scale));
             i += 1;
             continue;
         }
         // All that is quoted hangs together, along one line
         let mut q = column::with_capacity(4).spacing(8).width(Length::Fill);
         while i < end && (quote_of(&p.blocks[i]) > 0 || matches!(p.blocks[i], Block::Image { .. })) {
-            q = q.push(block(look, l, r, i));
+            q = q.push(block(look, l, r, i, scale));
             i += 1;
         }
         let bar = container(gap(3.0, 1.0)).height(Length::Fill).class(look.plate(alpha(look.accent, 0.5), 1.5));
@@ -1118,7 +1126,7 @@ fn page<'a>(look: Look, l: &'a Letter, r: &'a Read) -> Element<'a, Message> {
     if p.blocks.is_empty() {
         c = c.push(quiet(look, tr("Mejlet är tomt.", "The message is empty.")));
     }
-    container(c).max_width(LINE).into()
+    container(c).max_width(LINE * scale).into()
 }
 
 fn quote_of(b: &Block) -> u8 {
@@ -1127,7 +1135,7 @@ fn quote_of(b: &Block) -> u8 {
 
 type Link = (String, String);
 
-fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize) -> Element<'a, Message> {
+fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32) -> Element<'a, Message> {
     match &r.body.page.blocks[i] {
         Block::Rule => container(gap(1.0, 1.0)).width(Length::Fill).class(look.plate(look.line, 0.0)).into(),
         Block::Image { source, alt, link, width } => {
@@ -1167,6 +1175,7 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize) -> Element<'a, Me
                 Kind::Pre => (13.0, false),
                 _ => (15.0, false),
             };
+            let size = size * scale;
             let made: Vec<_> = (0..spans.len()).map(|i| piece(look, spans, i, heavy, *kind == Kind::Pre)).collect();
             let t = rich_text(made)
                 .size(size)

@@ -910,6 +910,7 @@ impl App {
                 })
             }
             Message::Find(text) => {
+                self.menu = None;
                 if text.trim().is_empty() && self.find.is_none() {
                     return Task::none();
                 }
@@ -1614,6 +1615,15 @@ impl App {
             Cmd::Sidebar => {
                 self.sidebar = !self.sidebar;
                 Task::none()
+            }
+            Cmd::Larger | Cmd::Smaller | Cmd::UsualSize => {
+                let now = self.config.text_size.clamp(80, 200);
+                self.config.text_size = match c {
+                    Cmd::Larger => (now + 10).min(200),
+                    Cmd::Smaller => (now - 10).max(80),
+                    _ => 100,
+                };
+                self.save_config()
             }
             Cmd::Inbox => self.go(INBOX),
             Cmd::Starred => self.go(Place::Mail(View::Starred)),

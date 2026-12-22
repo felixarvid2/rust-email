@@ -74,6 +74,8 @@ pub struct Config {
     pub background: bool,
     /// The user has been told of that.
     pub background_told: bool,
+    /// How large the text in the messages is, in percent.
+    pub text_size: u32,
     /// Senders whose pictures are fetched from the network without asking.
     pub pictures_from: Vec<String>,
     /// Accounts that Microsoft does not let send with SMTP.
@@ -98,6 +100,7 @@ impl Default for Config {
             notify: true,
             background: true,
             background_told: false,
+            text_size: 100,
             pictures_from: vec![],
             no_smtp: vec![],
             agent_reader: None,
@@ -126,6 +129,11 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         write_private(&config_dir().join("config.toml"), text.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    /// To multiply sizes with, whatever has been written in the file.
+    pub fn scale(&self) -> f32 {
+        self.text_size.clamp(80, 200) as f32 / 100.0
     }
 
     pub fn pictures_ok(&self, sender: &str) -> bool {
