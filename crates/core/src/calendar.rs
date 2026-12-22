@@ -5,8 +5,10 @@
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
+use url::Url;
 
 use crate::address::{Address, clean, valid};
+use crate::provider::Provider;
 use crate::{tr, when};
 
 const MAX: usize = 500_000;
@@ -306,26 +308,7 @@ impl Invitation {
 
     /// When it is, on the user's clock.
     pub fn when(&self) -> String {
-        let Some(start) = &self.start else { return String::new() };
-        let name = |t: &Time| match t {
-            Time::Day(d) => when::whole_day(*d),
-            Time::At(t) => when::with_day(*t),
-            Time::Clock(t, zone) => format!("{} {:02}:{:02} ({zone})", when::whole_day(t.date()), t.hour(), t.minute()),
-        };
-        let first = name(start);
-        match (start, &self.end) {
-            // The last day is the one after
-            (Time::Day(a), Some(Time::Day(b))) => match b.yesterday() {
-                Ok(b) if b > *a => format!("{first} – {}", when::whole_day(b)),
-                _ => first,
-            },
-            (Time::At(a), Some(Time::At(b))) if b > a => {
-                let last = when::with_day(*b);
-                let (day, clock) = last.rsplit_once(' ').unwrap_or(("", &last));
-                if first.starts_with(day) { format!("{first}–{clock}") } else { format!("{first} – {last}") }
-            }
-            _ => first,
-        }
+        self.start.as_ref().map(|s| between(s, self.end.as_ref())).unwrap_or_default()
     }
 
     /// What it is about in words, for the list and for the agent.
@@ -382,10 +365,135 @@ impl Invitation {
             time("DTSTART", &self.start);
             time("DTEND", &self.end);
         }
-        let title = self.title.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,");
-        v.extend([format!("SUMMARY:{title}"), "END:VEVENT".into(), "END:VCALENDAR".into()]);
+        v.extend([format!("SUMMARY:{}", escaped(&self.title)), "END:VEVENT".into(), "END:VCALENDAR".into()]);
         v.iter().map(|l| fold(l)).collect()
     }
+}
+
+fn between(start: &Time, end: Option<&Time>) -> String {
+    let name = |t: &Time| match t {
+        Time::Day(d) => when::whole_day(*d),
+        Time::At(t) => when::with_day(*t),
+        Time::Clock(t, zone) => format!("{} {:02}:{:02} ({zone})", when::whole_day(t.date()), t.hour(), t.minute()),
+    };
+    let first = name(start);
+    match (start, end) {
+        // The last day is the one after
+        (Time::Day(a), Some(Time::Day(b))) => match b.yesterday() {
+            Ok(b) if b > *a => format!("{first} – {}", when::whole_day(b)),
+            _ => first,
+        },
+        (Time::At(a), Some(Time::At(b))) if b > a => {
+            let last = when::with_day(*b);
+            let (day, clock) = last.rsplit_once(' ').unwrap_or(("", &last));
+            if first.starts_with(day) { format!("{first}–{clock}") } else { format!("{first} – {last}") }
+        }
+        _ => first,
+    }
+}
+
+/// Something that a letter tells of, for the user to put in the calendar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub title: String,
+    pub place: String,
+    start: Time,
+    end: Time,
+}
+
+impl Event {
+    /// Days as 2027-01-15 and times as 2027-01-15T10:00, on the user's clock.
+    pub fn new(title: &str, place: &str, start: &str, end: &str) -> Option<Self> {
+        let time = |s: &str| {
+            let s = s.trim();
+            if s.len() == 10 {
+                return Some(Time::Day(s.parse().ok()?));
+            }
+            let t: DateTime = s.parse().ok()?;
+            Some(Time::At(t.to_zoned(TimeZone::system()).ok()?.timestamp().as_second()))
+        };
+        let start = time(start)?;
+        let end = match (&start, time(end)) {
+            // The last day is told, and the one after is what is kept
+            (Time::Day(a), Some(Time::Day(b))) if b >= *a => Time::Day(b.tomorrow().ok()?),
+            (Time::Day(a), _) => Time::Day(a.tomorrow().ok()?),
+            (Time::At(a), Some(Time::At(b))) if b > *a => Time::At(b),
+            (Time::At(a), _) => Time::At(a + 3600),
+            (Time::Clock(..), _) => return None,
+        };
+        let short = |s: &str| clean(s).trim().chars().take(200).collect::<String>();
+        let title = short(title);
+        (!title.is_empty()).then(|| Self { title, place: short(place), start, end })
+    }
+
+    pub fn when(&self) -> String {
+        between(&self.start, Some(&self.end))
+    }
+
+    /// Where the user's own calendar has it filled in, to look at and save.
+    pub fn link(&self, provider: Provider, email: &str) -> Option<Url> {
+        let (a, b) = (stamp(&self.start)?, stamp(&self.end)?);
+        let whole = matches!(self.start, Time::Day(_));
+        let u = match provider {
+            Provider::Google => Url::parse_with_params(
+                "https://calendar.google.com/calendar/render",
+                [
+                    ("action", "TEMPLATE"),
+                    ("text", &self.title),
+                    ("dates", &format!("{a}/{b}")),
+                    ("location", &self.place),
+                    ("authuser", email),
+                ],
+            ),
+            Provider::Microsoft => {
+                let iso = |t: &Time| match t {
+                    Time::Day(d) => d.to_string(),
+                    Time::At(t) => Timestamp::from_second(*t).unwrap_or_default().to_string(),
+                    Time::Clock(t, _) => t.to_string(),
+                };
+                Url::parse_with_params(
+                    "https://outlook.live.com/calendar/0/deeplink/compose",
+                    [
+                        ("path", "/calendar/action/compose"),
+                        ("rru", "addevent"),
+                        ("subject", &self.title),
+                        ("startdt", &iso(&self.start)),
+                        ("enddt", &iso(&self.end)),
+                        ("allday", if whole { "true" } else { "false" }),
+                        ("location", &self.place),
+                    ],
+                )
+            }
+        };
+        u.ok()
+    }
+
+    /// For any other calendar.
+    pub fn file(&self) -> Result<String, String> {
+        let line = |name: &str, t: &Time| match t {
+            Time::Day(_) => format!("{name};VALUE=DATE:{}", stamp(t).unwrap_or_default()),
+            _ => format!("{name}:{}", stamp(t).unwrap_or_default()),
+        };
+        let v = [
+            "BEGIN:VCALENDAR".into(),
+            "PRODID:-//Kuvert//Kuvert//EN".into(),
+            "VERSION:2.0".into(),
+            "BEGIN:VEVENT".into(),
+            format!("UID:{}@kuvert", crate::secrets::hex(&crate::secrets::random::<16>()?)),
+            format!("DTSTAMP:{}", utc(when::now())),
+            line("DTSTART", &self.start),
+            line("DTEND", &self.end),
+            format!("SUMMARY:{}", escaped(&self.title)),
+            format!("LOCATION:{}", escaped(&self.place)),
+            "END:VEVENT".into(),
+            "END:VCALENDAR".into(),
+        ];
+        Ok(v.iter().map(|l| fold(l)).collect())
+    }
+}
+
+fn escaped(s: &str) -> String {
+    clean(s).replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,")
 }
 
 fn cn(a: &Address) -> String {
@@ -461,5 +569,29 @@ mod tests {
         // Nobody writes lines of their own into the answer
         let evil = e("ORGANIZER;CN=x\\nATTENDEE:mailto:a@example.org\nSUMMARY:a\\nATTENDEE:b");
         assert!(!evil.reply(&Address::new("a\r\nX:1", "a@b.se"), Answer::Yes).contains("\r\nX:") && !evil.title.contains('\n'));
+    }
+
+    #[test]
+    fn events_for_the_calendar() {
+        let e = Event::new("Test, med kunden", "Studio; 4", "2027-01-15", "").unwrap();
+        let u = e.link(Provider::Google, "a@b.example").unwrap().to_string();
+        assert!(
+            u.contains("dates=20270115%2F20270116") && u.contains("text=Test%2C+med+kunden") && u.contains("authuser=a%40b.example"),
+            "{u}"
+        );
+        let ics = e.file().unwrap();
+        assert!(ics.contains("DTSTART;VALUE=DATE:20270115\r\n") && ics.contains("SUMMARY:Test\\, med kunden\r\n"), "{ics}");
+        let back = read(&ics).unwrap();
+        assert_eq!((back.title.as_str(), back.place.as_str(), back.when()), ("Test, med kunden", "Studio; 4", e.when()));
+        // An hour, when no end is told or it is before the start
+        for end in ["", "2027-01-15T09:00", "nej"] {
+            let e = Event::new("x", "", "2027-01-15T10:00", end).unwrap();
+            assert!(e.when().ends_with("10:00–11:00"), "{}", e.when());
+            assert!(e.link(Provider::Microsoft, "").unwrap().as_str().contains("allday=false"));
+        }
+        assert!(Event::new("x", "", "2027-01-15", "2027-01-17").unwrap().file().unwrap().contains("DTEND;VALUE=DATE:20270118"));
+        for (title, start) in [("", "2027-01-15"), ("x", ""), ("x", "på tisdag"), ("x", "2027-02-30")] {
+            assert!(Event::new(title, "", start, "").is_none());
+        }
     }
 }

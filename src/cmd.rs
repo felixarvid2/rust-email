@@ -36,6 +36,7 @@ pub enum Cmd {
     Replies,
     Translate,
     Check,
+    Events,
     Brief,
     Tidy,
     Sync,
@@ -57,7 +58,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -87,6 +88,7 @@ impl Cmd {
         Self::Replies,
         Self::Translate,
         Self::Check,
+        Self::Events,
         Self::Brief,
         Self::Tidy,
         Self::Sync,
@@ -138,6 +140,7 @@ impl Cmd {
             Self::Replies => tr("Föreslå svar", "Suggest replies"),
             Self::Translate => tr("Översätt", "Translate"),
             Self::Check => tr("Är det äkta?", "Is it genuine?"),
+            Self::Events => tr("Till kalendern", "To the calendar"),
             Self::Brief => tr("Dagens post i korthet", "The day's mail in short"),
             Self::Tidy => tr("Städa inkorgen", "Tidy the inbox"),
             Self::Sync => tr("Hämta mejl", "Get mail"),
@@ -157,6 +160,13 @@ impl Cmd {
             Self::Keys => tr("Kortkommandon", "Keyboard shortcuts"),
             Self::Quit => tr("Avsluta", "Quit"),
         }
+    }
+
+    pub fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Self::Agent | Self::Summary | Self::Replies | Self::Translate | Self::Check | Self::Events | Self::Brief | Self::Tidy
+        )
     }
 
     pub fn icon(self) -> &'static str {
@@ -187,6 +197,7 @@ impl Cmd {
             Self::Agent | Self::Summary | Self::Replies | Self::Brief | Self::Tidy => "kuvert:agent",
             Self::Translate => "kuvert:translate",
             Self::Check => "kuvert:shield",
+            Self::Events => "kuvert:calendar",
             Self::Sync => "view-refresh-symbolic",
             Self::Sidebar => "kuvert:sidebar",
             Self::Sent => "kuvert:sent",

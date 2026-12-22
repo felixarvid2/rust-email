@@ -30,8 +30,32 @@ const LETTERS: [&str; 5] = [
 ];
 
 const BITS: [&str; 26] = [
-    "<", ">", "\"", "&", "\r\n", "\r\n\r\n", "--X\r\n", ";", ":", "=", "\0", "å", "\u{202e}", "😀", "<div>", "</div>", "<table>", "<a href=", "&#", "=?utf-8?B?",
-    "%", "\\", "<!--", "<style>", "BEGIN:VEVENT\r\n", "99999999999999999999",
+    "<",
+    ">",
+    "\"",
+    "&",
+    "\r\n",
+    "\r\n\r\n",
+    "--X\r\n",
+    ";",
+    ":",
+    "=",
+    "\0",
+    "å",
+    "\u{202e}",
+    "😀",
+    "<div>",
+    "</div>",
+    "<table>",
+    "<a href=",
+    "&#",
+    "=?utf-8?B?",
+    "%",
+    "\\",
+    "<!--",
+    "<style>",
+    "BEGIN:VEVENT\r\n",
+    "99999999999999999999",
 ];
 
 fn broken(d: &mut Dice) -> Vec<u8> {
@@ -131,7 +155,8 @@ fn made_to_be_slow() {
         format!("Subject: {}\r\n\r\nx", "=?utf-8?B?w6U=?= ".repeat(100_000)),
         format!("Content-Type: text/calendar\r\n\r\nBEGIN:VEVENT\r\n{}", "ATTENDEE;CN=\"x\":mailto:a@b.example\r\n".repeat(12_000)),
         format!("Content-Type: text/calendar\r\n\r\nBEGIN:VEVENT\r\nSUMMARY:{}", ";=\":".repeat(100_000)),
-        "Content-Type: multipart/mixed; boundary=X\r\n\r\n".to_string() + &"--X\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n".repeat(20_000),
+        "Content-Type: multipart/mixed; boundary=X\r\n\r\n".to_string()
+            + &"--X\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n".repeat(20_000),
         "Content-Type: message/rfc822\r\n\r\n".repeat(20_000),
     ];
     // At the same time, as they stand in no one's way

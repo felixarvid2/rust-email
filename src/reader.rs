@@ -972,11 +972,7 @@ fn invitation<'a>(look: Look, l: &'a Letter, i: &'a Invitation, coming: Option<c
         let yes = i.people.iter().filter(|(_, a)| *a == Some(A::Yes)).count();
         let mut s = format!("{} {}", tr("Från", "From"), i.organizer.full());
         if n > 1 {
-            s.push_str(&if sv() {
-                format!(" · {n} bjudna, {yes} har tackat ja")
-            } else {
-                format!(" · {n} invited, {yes} accepted")
-            });
+            s.push_str(&if sv() { format!(" · {n} bjudna, {yes} har tackat ja") } else { format!(" · {n} invited, {yes} accepted") });
         }
         c = c.push(small(s).class(color(look.dim)).wrapping(Wrapping::WordOrGlyph));
     }

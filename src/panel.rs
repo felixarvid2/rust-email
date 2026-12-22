@@ -12,8 +12,10 @@ use cosmic::widget::{Id, button, checkbox, column, container, row, text, text_in
 use futures::SinkExt as _;
 use kuvert_core::agent::{self, Setup};
 use kuvert_core::ask::{self, Deed, Letter, Reply, Task as Ask};
-use kuvert_core::store::{Op, Role, Row, View};
-use kuvert_core::{acp, mails, store, sv, tr, when};
+use kuvert_core::calendar::Event;
+use kuvert_core::provider::Provider;
+use kuvert_core::store::{Account, Op, Role, Row, View};
+use kuvert_core::{acp, files, mails, store, sv, tr, when};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{App, Message, Task};
@@ -44,6 +46,8 @@ pub enum PanelMessage {
     Tick(usize, usize, bool),
     Carry(usize),
     Copy(String),
+    /// To the calendar that goes with the account, or to a file.
+    Calendar(usize, usize, bool),
     Link,
 }
 
@@ -52,6 +56,8 @@ pub enum Said {
     Answer(String, markdown::Content),
     Replies(Vec<Reply>),
     Plan(Vec<Planned>, bool),
+    /// And the account that the letter came to.
+    Events(Vec<Event>, Option<Account>),
     Note(String),
     Problem(String),
 }
@@ -124,6 +130,20 @@ impl Panel {
         }
     }
 
+    /// What has been asked and answered, to be able to ask more about it.
+    fn before(&self) -> Vec<(String, String)> {
+        let mut v = vec![];
+        let mut asked = None;
+        for s in &self.said {
+            match s {
+                Said::You(q) => asked = Some(q),
+                Said::Answer(a, _) => v.extend(asked.take().map(|q| (q.clone(), a.clone()))),
+                _ => {}
+            }
+        }
+        v
+    }
+
     pub fn stop_draft(&mut self) {
         if self.running.as_ref().is_some_and(|r| r.place == For::Draft) {
             self.running = None;
@@ -154,6 +174,7 @@ impl App {
             Cmd::Replies => Ask::Replies,
             Cmd::Translate => Ask::Translate,
             Cmd::Check => Ask::Check,
+            Cmd::Events => Ask::Events,
             Cmd::Brief => Ask::Brief,
             _ => Ask::Sort,
         };
@@ -180,7 +201,8 @@ impl App {
                     return Task::none();
                 }
                 self.panel.input.clear();
-                self.begin(Ask::Ask(q), For::Panel)
+                let before = self.panel.before();
+                self.begin(Ask::Ask(q, before), For::Panel)
             }
             PanelMessage::Ask(t) => {
                 self.panel.open = true;
@@ -191,6 +213,12 @@ impl App {
             PanelMessage::Agree => {
                 let Some((task, place, reader)) = self.panel.waiting.take() else { return Task::none() };
                 self.config.agent_reader = Some(reader);
+                // What was said to the last one is not for this one
+                let task = match task {
+                    Ask::Ask(q, _) => Ask::Ask(q, vec![]),
+                    t => t,
+                };
+                self.panel.said.clear();
                 let t = self.save_config();
                 Task::batch([t, self.begin(task, place)])
             }
@@ -203,7 +231,7 @@ impl App {
                 if let Some(r) = self.panel.running.as_mut().filter(|r| r.turn == turn) {
                     r.text.push_str(&s);
                     // Lists for the program are shown when they are whole
-                    if r.place == For::Panel && !matches!(r.task, Ask::Replies | Ask::Sort) {
+                    if r.place == For::Panel && !matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events) {
                         let page = markdown::Content::parse(&r.text);
                         match self.panel.said.last_mut() {
                             Some(Said::Answer(t, p)) => (*t, *p) = (r.text.clone(), page),
@@ -247,6 +275,20 @@ impl App {
             PanelMessage::Copy(s) => {
                 let t = self.say(tr("Kopierat", "Copied"));
                 Task::batch([cosmic::iced::clipboard::write(s), t])
+            }
+            PanelMessage::Calendar(i, n, file) => {
+                let Some(Said::Events(v, account)) = self.panel.said.get(i) else { return Task::none() };
+                let Some(e) = v.get(n) else { return Task::none() };
+                if !file && let Some(link) = account.as_ref().and_then(|a| e.link(a.provider, &a.email)) {
+                    return match crate::app::launch(link.as_str()) {
+                        Ok(()) => self.say(tr("Spara händelsen i webbläsaren.", "Save the event in the browser.")),
+                        Err(e) => self.say(e),
+                    };
+                }
+                match e.file().and_then(|s| files::save(&format!("{}.ics", e.title), s.as_bytes())) {
+                    Ok(p) => self.say(format!("{} {}", tr("Sparad:", "Saved:"), p.display())),
+                    Err(e) => self.say(e),
+                }
             }
             PanelMessage::Link => self.say(tr(
                 "Länkar i agentens svar öppnas inte: de kan komma från mejlet.",
@@ -304,7 +346,7 @@ impl App {
         };
         if place == For::Panel {
             self.panel.said.push(Said::You(match &task {
-                Ask::Ask(q) => q.clone(),
+                Ask::Ask(q, _) => q.clone(),
                 t => t.title().into(),
             }));
             let to = who(setup.provider.as_deref());
@@ -372,7 +414,7 @@ impl App {
         }
         if matches!(task, Ask::Brief | Ask::Sort) || self.open.is_none() {
             let store = &self.post.as_ref().ok_or("…")?.store;
-            let rows: Vec<Row> = if matches!(task, Ask::Ask(_)) {
+            let rows: Vec<Row> = if matches!(task, Ask::Ask(..)) {
                 self.rows.iter().take(TIDY).cloned().collect()
             } else {
                 let mut f = kuvert_core::store::Filter::new(View::Role(Role::Inbox));
@@ -457,6 +499,19 @@ impl App {
             (For::Panel, Ask::Replies) => match ask::replies(&answer) {
                 Some(v) => {
                     self.panel.said.push(Said::Replies(v));
+                    Task::none()
+                }
+                None => self.trouble(For::Panel, odd()),
+            },
+            (For::Panel, Ask::Events) => match ask::events(&answer) {
+                Some(v) if v.is_empty() => {
+                    self.panel.said.push(Said::Note(tr("Det finns inget datum att spara.", "There is no date to keep.").into()));
+                    Task::none()
+                }
+                Some(v) => {
+                    let to = self.open.as_ref().and_then(|c| c.letters.last()).map(|l| l.m.account);
+                    let account = self.accounts.iter().find(|a| Some(a.id) == to).cloned();
+                    self.panel.said.push(Said::Events(v, account));
                     Task::none()
                 }
                 None => self.trouble(For::Panel, odd()),
@@ -559,7 +614,10 @@ impl App {
         if let Some((_, _, reader)) = &p.waiting {
             c = c.push(consent(look, reader));
         }
-        if p.running.as_ref().is_some_and(|r| r.place == For::Panel && (r.text.is_empty() || matches!(r.task, Ask::Replies | Ask::Sort))) {
+        if p.running
+            .as_ref()
+            .is_some_and(|r| r.place == For::Panel && (r.text.is_empty() || matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events)))
+        {
             c = c.push(quiet(look, tr("Agenten tänker …", "The agent is thinking …")));
         }
         let field = text_input::text_input(
@@ -585,18 +643,24 @@ impl App {
                 (!p.input.trim().is_empty()).then(|| say(PanelMessage::Submit)),
             )
         };
-        let mut foot = column::with_capacity(2).spacing(6);
-        // What else there is to ask, once the first answer has taken its place
+        // What else there is to ask, once the first answer has taken its place.
+        // The row is always there: if the field changed its place it would lose
+        // the focus, and what is being written would be taken for commands
+        let mut more = row::with_capacity(5).spacing(2);
         if !p.said.is_empty() && p.running.is_none() && p.waiting.is_none() {
-            let mut more = row::with_capacity(4).spacing(2);
-            let all: &[Cmd] =
-                if self.open.is_some() { &[Cmd::Summary, Cmd::Replies, Cmd::Translate, Cmd::Check] } else { &[Cmd::Brief, Cmd::Tidy] };
+            let all: &[Cmd] = if self.open.is_some() {
+                &[Cmd::Summary, Cmd::Replies, Cmd::Events, Cmd::Translate, Cmd::Check]
+            } else {
+                &[Cmd::Brief, Cmd::Tidy]
+            };
             for c in all {
                 more = more.push(choice(look, c.title(), false, Message::Do(*c)));
             }
-            foot = foot.push(more.wrap());
         }
-        let foot = foot.push(row::with_capacity(2).push(field).push(go).spacing(6).align_y(Vertical::Center));
+        let foot = column::with_capacity(2)
+            .push(more.wrap())
+            .push(row::with_capacity(2).push(field).push(go).spacing(6).align_y(Vertical::Center))
+            .spacing(6);
         column::with_capacity(3)
             .push(container(top).padding([10, 10, 8, 16]))
             .push(scroll(container(c).padding([4, 16, 12, 16])).anchor_bottom().height(Length::Fill).width(Length::Fill))
@@ -611,6 +675,7 @@ impl App {
             &[
                 (Cmd::Summary, tr("Vad handlar det om, vad ska jag göra och när?", "What is it about, what do I have to do, and when?")),
                 (Cmd::Replies, tr("Tre svar att välja mellan och ändra i.", "Three answers to choose from and change.")),
+                (Cmd::Events, tr("Datum i mejlet, ifyllda i din kalender.", "Dates in the message, filled in in your calendar.")),
                 (Cmd::Translate, tr("Hela mejlet, på ditt språk.", "The whole message, in your language.")),
                 (Cmd::Check, tr("Vad som talar för och emot att det är bedrägeri.", "What speaks for and against it being a fraud.")),
             ]
@@ -731,6 +796,42 @@ fn said(look: Look, i: usize, s: &Said) -> Element<'_, Message> {
             }
             c.push(quiet(look, tr("Tryck på ett för att ändra och skicka det själv.", "Press one to change it and send it yourself.")))
                 .into()
+        }
+        Said::Events(v, account) => {
+            let label = match account.as_ref().map(|a| a.provider) {
+                Some(Provider::Google) => tr("Öppna i Google Kalender", "Open in Google Calendar"),
+                Some(Provider::Microsoft) => tr("Öppna i Outlook-kalendern", "Open in the Outlook calendar"),
+                None => "",
+            };
+            let mut c = column::with_capacity(v.len() + 1).spacing(8);
+            for (n, e) in v.iter().enumerate() {
+                let mut words = column::with_capacity(4)
+                    .push(text::body(e.title.as_str()).font(cosmic::font::semibold()).wrapping(Wrapping::WordOrGlyph))
+                    .push(text::body(e.when()))
+                    .spacing(3);
+                if !e.place.is_empty() {
+                    words = words.push(quiet(look, e.place.as_str()));
+                }
+                let mut r = row::with_capacity(2).spacing(6).align_y(Vertical::Center);
+                if !label.is_empty() {
+                    r = r.push(act(look, None, label, true, Some(say(PanelMessage::Calendar(i, n, false)))));
+                }
+                let r = r.push(icon_button(
+                    look,
+                    "folder-download-symbolic",
+                    tr("Spara som fil", "Save as a file").into(),
+                    false,
+                    Some(say(PanelMessage::Calendar(i, n, true))),
+                ));
+                let one = words.push(container(r).padding([6, 0, 0, 0]));
+                c = c.push(container(one).padding(14).width(Length::Fill).class(look.framed(
+                    look.raised()[0],
+                    look.m + 2.0,
+                    look.line,
+                    1.0,
+                )));
+            }
+            c.push(quiet(look, tr("Agenten kan läsa fel. Jämför med mejlet.", "The agent can be wrong. Compare with the message."))).into()
         }
         Said::Plan(v, done) => plan(look, i, v, *done),
     }

@@ -50,6 +50,10 @@ REPLIES = [
     {"title": "Hellre senare", "text": "Hej Nora!\n\nJag vill gärna ses, men nästa vecka är full. Går det bra veckan efter?\n\nHälsningar\nSam"},
     {"title": "Fråga om tid", "text": "Hej Nora!\n\nGärna! Vilken tid passar dig bäst på onsdag eller torsdag?\n\nHälsningar\nSam"},
 ]
+EVENTS = [
+    {"title": "Test av sajten med Lina", "place": "Studio Norr", "start": "2027-01-12T13:00", "end": ""},
+    {"title": "Lansering av nya sajten", "place": "", "start": "2027-01-14", "end": ""},
+]
 DRAFT = "Hej Lina!\n\nTack, vad skönt att det är bestämt. Tisdag den 12 januari kl. 13 passar bra, så räkna med mig.\n\nStartsidan är klar till den 9:e som vi sa.\n\nHälsningar\nSam"
 
 
@@ -72,6 +76,8 @@ def answer(text):
                     deeds.append({"id": i, "do": deed, "why": why})
                     break
         return "```json\n" + json.dumps(deeds, ensure_ascii=False) + "\n```"
+    if "user's calendar" in task:
+        return json.dumps(EVENTS, ensure_ascii=False)
     if "three different replies" in task:
         return json.dumps(REPLIES, ensure_ascii=False)
     if "into a search" in task:

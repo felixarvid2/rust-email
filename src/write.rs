@@ -672,16 +672,22 @@ impl App {
         if !w.more {
             to = to.push(choice(look, tr("Kopia", "Cc"), false, say(WriteMessage::MoreFields)));
         }
-        c = c.push(labelled(look, tr("Till", "To"), to.into()));
+        // The suggestions go with their field, so that no other field changes
+        // its place and loses the focus
+        let mut first = column::with_capacity(2).push(labelled(look, tr("Till", "To"), to.into())).spacing(8);
         if w.field == Field::To {
-            c = c.push(suggested(look, w));
+            first = first.push(suggested(look, w));
         }
+        c = c.push(first);
         if w.more {
-            c = c.push(labelled(look, tr("Kopia", "Cc"), who_field(look, w, Field::Cc)));
-            c = c.push(labelled(look, tr("Dold kopia", "Bcc"), who_field(look, w, Field::Bcc)));
+            let mut rest = column::with_capacity(3)
+                .push(labelled(look, tr("Kopia", "Cc"), who_field(look, w, Field::Cc)))
+                .push(labelled(look, tr("Dold kopia", "Bcc"), who_field(look, w, Field::Bcc)))
+                .spacing(8);
             if w.field != Field::To {
-                c = c.push(suggested(look, w));
+                rest = rest.push(suggested(look, w));
             }
+            c = c.push(rest);
         }
         let subject = text_input::text_input("", w.draft.subject.as_str())
             .id(subject_id())
