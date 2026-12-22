@@ -19,6 +19,8 @@ pub enum Cmd {
     Read,
     Unread,
     Snooze,
+    Mute,
+    Block,
     MoveTo,
     Undo,
     Next,
@@ -55,7 +57,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 47] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -68,6 +70,8 @@ impl Cmd {
         Self::Read,
         Self::Unread,
         Self::Snooze,
+        Self::Mute,
+        Self::Block,
         Self::MoveTo,
         Self::Undo,
         Self::Next,
@@ -117,6 +121,8 @@ impl Cmd {
             Self::Read => tr("Markera som läst", "Mark as read"),
             Self::Unread => tr("Markera som oläst", "Mark as unread"),
             Self::Snooze => tr("Snooza", "Snooze"),
+            Self::Mute => tr("Tysta samtalet", "Mute the conversation"),
+            Self::Block => tr("Blockera avsändaren", "Block the sender"),
             Self::MoveTo => tr("Flytta till mapp", "Move to folder"),
             Self::Undo => tr("Ångra", "Undo"),
             Self::Next => tr("Nästa", "Next"),
@@ -167,6 +173,8 @@ impl Cmd {
             Self::Read => "kuvert:mail-open",
             Self::Unread | Self::OnlyUnread => "kuvert:mail",
             Self::Snooze | Self::Snoozed => "kuvert:snooze",
+            Self::Mute => "kuvert:mute",
+            Self::Block => "kuvert:block",
             Self::MoveTo => "folder-symbolic",
             Self::Undo => "edit-undo-symbolic",
             Self::Next => "pan-down-symbolic",
@@ -203,6 +211,7 @@ impl Cmd {
             Self::Read => ("", "Shift+I"),
             Self::Unread => ("Ctrl+U", "Shift+U"),
             Self::Snooze => ("Ctrl+B", "b"),
+            Self::Mute => ("", "m"),
             Self::MoveTo => ("Ctrl+Shift+V", "v"),
             Self::Undo => ("Ctrl+Z", "z"),
             Self::Next => ("↓", "j"),

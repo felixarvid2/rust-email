@@ -54,7 +54,8 @@ async fn questions() {
     let (_keep, stop) = oneshot::channel();
     assert!(acp::ask(&url, "test", &prompt, mpsc::unbounded_channel().0, stop).await.is_err());
     let said = std::fs::read_to_string(&log).unwrap();
-assert!(said.contains(r#""permission": null"#) && said.contains("session/cancel") && !said.contains("selected"), "{said}");
+    assert!(said.contains(r#""permission": null"#) && !said.contains("selected"), "{said}");
+    assert_eq!(said.matches("session/delete").count(), 2, "{said}");
 
     // The wrong key, and nobody there
     let (_keep, stop) = oneshot::channel();

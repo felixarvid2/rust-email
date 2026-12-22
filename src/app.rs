@@ -123,6 +123,9 @@ pub enum Message {
     SnoozeUntil(i64),
     MoveInto(i64),
     Teach(Category),
+    /// An address, and the conversations that go to the spam with it.
+    Block(String, Vec<i64>),
+    Blocked(String, Result<Vec<(i64, Op)>, String>),
     HideToast(u64),
     UndoToast,
     Tick,
@@ -153,6 +156,9 @@ pub enum Menu {
     Later,
     /// Which account to send from.
     From,
+    /// When to tell that nobody has answered.
+    Remind,
+    Templates,
 }
 
 pub enum Overlay {
@@ -173,6 +179,7 @@ pub enum Undo {
     Move(Vec<(i64, Op)>),
     Send(i64),
     Snooze(Vec<i64>),
+    Block(String, Vec<(i64, Op)>),
     Tidied(crate::panel::Tidied),
     /// The text of the draft before the agent changed it.
     Draft(String),
@@ -231,7 +238,10 @@ pub struct App {
     /// A g was pressed, and a place is to follow.
     after_g: bool,
     focused: bool,
-    quitting: bool,
+    /// Those that are to go before the end.
+    quitting: Option<Vec<i64>>,
+    pub blocked: Vec<kuvert_core::address::Address>,
+    pub templates: Vec<store::Template>,
     pub autostart: bool,
     /// When the clocks were last looked at, to notice that the computer has slept.
     clocks: (i64, std::time::Instant),
@@ -331,7 +341,9 @@ impl Application for App {
             sidebar: true,
             after_g: false,
             focused: true,
-            quitting: false,
+            quitting: None,
+            blocked: vec![],
+            templates: vec![],
             autostart: kuvert_core::config::autostart(),
             clocks: (when::now(), std::time::Instant::now()),
             mailto: flags.args.into_iter().next(),
@@ -906,6 +918,11 @@ impl App {
                     Err(e) => Task::batch([t, self.say(e)]),
                 }
             }
+            Message::Menu(m) if m == Some(Menu::Templates) => {
+                self.look_up();
+                self.menu = m;
+                Task::none()
+            }
             Message::Menu(m) => {
                 self.menu = if self.menu == m { None } else { m };
                 Task::none()
@@ -935,6 +952,34 @@ impl App {
                     format!("Mail from {} now goes to {}", from.short(), k.words())
                 };
                 Task::batch([self.write_down(move || post.store.teach(&from.email, k)), self.say(words)])
+            }
+            Message::Block(email, threads) => {
+                self.menu = None;
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let ids = self.messages_of(&threads);
+                let accounts = self.accounts_of(&threads);
+                let shown = self.take_out(&threads);
+                let who = email.clone();
+                let work = move || {
+                    post.store.block(&who, true)?;
+                    let v = post.store.move_to(&ids, Role::Junk, PATIENCE)?;
+                    post.work(accounts);
+                    Ok(v)
+                };
+                Task::batch([shown, blocking(work, move |r| Message::Blocked(email, r))])
+            }
+            Message::Blocked(email, r) => {
+                let moves = match r {
+                    Ok(v) => v,
+                    Err(e) => return self.say(e),
+                };
+                let words = if sv() {
+                    format!("{email} är blockerad. Det som kommer därifrån hamnar i skräpposten.")
+                } else {
+                    format!("{email} is blocked. What comes from there goes to the spam.")
+                };
+                let t = self.refresh();
+                Task::batch([t, self.toast(words, Some(Undo::Block(email, moves)), 8)])
             }
             Message::HideToast(id) => {
                 self.toast = self.toast.take().filter(|t| t.id != id);
@@ -988,15 +1033,18 @@ impl App {
                 }
                 Task::none()
             }
-            Event::Sent(_) => {
-                if self.quitting {
-                    return cosmic::iced::exit();
+            Event::Sent(id) => {
+                if let Some(left) = &mut self.quitting {
+                    left.retain(|l| *l != id);
+                    if left.is_empty() {
+                        return cosmic::iced::exit();
+                    }
                 }
                 let t = self.refresh();
                 Task::batch([t, self.say(tr("Skickat", "Sent"))])
             }
             Event::NotSent(_, e) => {
-                self.quitting = false;
+                self.quitting = None;
                 let t = self.refresh();
                 let words = tr("Mejlet skickades inte och ligger i utkorgen.", "The message was not sent, and is in the outbox.");
                 Task::batch([t, self.toast(format!("{words} {e}"), None, 12)])
@@ -1028,7 +1076,15 @@ impl App {
             let title = if sv() { format!("{} nya mejl", all.len()) } else { format!("{} new messages", all.len()) };
             return notify_of(all[0].thread, title, from.join(", "));
         }
-        Task::batch(all.into_iter().map(|m| notify_of(m.thread, m.head.from.short().to_string(), m.head.title().to_string())))
+        Task::batch(all.into_iter().map(|m| {
+            // One of the user's own, that nobody has answered
+            let who = match m.head.to.first() {
+                Some(a) if m.role == Role::Sent && sv() => format!("Inget svar från {}", a.short()),
+                Some(a) if m.role == Role::Sent => format!("No answer from {}", a.short()),
+                _ => m.head.from.short().to_string(),
+            };
+            notify_of(m.thread, who, m.head.title().to_string())
+        }))
     }
 
     fn tick(&mut self) -> Task {
@@ -1068,6 +1124,16 @@ impl App {
             Undo::Snooze(ids) => {
                 let Some(post) = self.post.clone() else { return Task::none() };
                 self.write_down(move || post.store.snooze(&ids, None))
+            }
+            Undo::Block(email, moves) => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
+                self.write_down(move || {
+                    post.store.block(&email, false)?;
+                    post.store.undo(&moves)?;
+                    post.work(accounts);
+                    Ok(())
+                })
             }
             Undo::Tidied(d) => {
                 let Some(post) = self.post.clone() else { return Task::none() };
@@ -1160,7 +1226,7 @@ impl App {
     /// The window goes away, but the mail goes on coming if the user wants.
     fn close(&mut self) -> Task {
         // Without mail to look after there is nothing to go on with
-        if !self.config.background || self.accounts.is_empty() || self.quitting {
+        if !self.config.background || self.accounts.is_empty() || self.quitting.is_some() {
             return self.quit();
         }
         let Some(id) = self.core.main_window_id() else { return Task::none() };
@@ -1214,7 +1280,7 @@ impl App {
     }
 
     fn quit(&mut self) -> Task {
-        if self.quitting {
+        if self.quitting.is_some() {
             return cosmic::iced::exit();
         }
         let _ = self.save_now();
@@ -1232,7 +1298,7 @@ impl App {
         if soon.is_empty() {
             return cosmic::iced::exit();
         }
-        self.quitting = true;
+        self.quitting = Some(soon.iter().map(|(id, _)| *id).collect());
         for (id, _) in &soon {
             let _ = post.store.send_again(*id, now);
         }
@@ -1358,6 +1424,12 @@ impl App {
             Cmd::Sync => {
                 if let Some(p) = &self.post {
                     p.job(Job::All(Command::Sync));
+                    // The one that is looked at does not wait for its turn
+                    if let Place::Mail(View::Folder(id)) = self.place
+                        && let Some(f) = self.folders.iter().find(|f| f.id == id)
+                    {
+                        p.job(Job::Tell(f.account, Command::Folder(id)));
+                    }
                 }
                 self.refresh()
             }
@@ -1386,11 +1458,30 @@ impl App {
                 self.login = Some(LoginPage::default());
                 self.ask(Dialog::Login)
             }
-            Cmd::Settings => self.ask(Dialog::settings()),
+            Cmd::Settings => {
+                self.look_up();
+                self.ask(Dialog::settings())
+            }
             Cmd::Keys => self.ask(Dialog::Keys),
             Cmd::Quit => self.quit(),
             _ => self.run_on(c, &target),
         }
+    }
+
+    /// What only the settings and the templates' menu show.
+    pub fn look_up(&mut self) {
+        if let Some(p) = &self.post {
+            self.blocked = p.store.blocked().unwrap_or_default();
+            self.templates = p.store.templates().unwrap_or_default();
+        }
+    }
+
+    /// The one who has written last in the conversation, and is not the user.
+    fn sender_of(&self, thread: i64) -> Option<String> {
+        let own = self.own();
+        let open = self.open.as_ref().filter(|c| c.thread == thread).and_then(|c| c.answered(&own)).map(|l| l.m.head.from.email.clone());
+        open.or_else(|| self.rows.iter().find(|r| r.thread == thread).map(|r| r.from.email.clone()))
+            .filter(|e| kuvert_core::address::valid(e) && !own.iter().any(|o| o.eq_ignore_ascii_case(e)))
     }
 
     /// What is done with conversations.
@@ -1425,6 +1516,24 @@ impl App {
             Cmd::Delete => self.move_to(target, Role::Trash),
             Cmd::Spam if here == Some(Role::Junk) => self.move_to(target, Role::Inbox),
             Cmd::Spam => self.move_to(target, Role::Junk),
+            Cmd::Mute => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let on = !self.rows.iter().filter(|r| target.contains(&r.thread)).all(|r| r.muted);
+                let ids = self.messages_of(target);
+                let words = if on { tr("Tystat", "Muted") } else { tr("Inte tystat längre", "No longer muted") };
+                if on && here == Some(Role::Inbox) {
+                    return self.moving(target, words.into(), move |s, ids| {
+                        s.mute(ids, true)?;
+                        s.move_to(ids, Role::Archive, PATIENCE)
+                    });
+                }
+                let t = self.write_down(move || post.store.mute(&ids, on));
+                Task::batch([t, self.say(words)])
+            }
+            Cmd::Block => match self.sender_of(target[0]) {
+                Some(e) => self.handle(Message::Block(e, target[..1].to_vec())),
+                None => Task::none(),
+            },
             Cmd::Star => {
                 let on = !self.rows.iter().filter(|r| target.contains(&r.thread)).all(|r| r.starred);
                 self.mark(target, true, on)

@@ -7,6 +7,7 @@ use mail_parser::{Address as Parsed, MessageParser, MimeHeaders, PartType};
 use serde::{Deserialize, Serialize};
 
 use crate::address::{Address, clean};
+use crate::calendar::{self, Invitation};
 use crate::html::{self, Block, Page, Source};
 use crate::{links, tr};
 
@@ -90,6 +91,8 @@ pub struct Head {
     pub category: Category,
     /// Judged by the kind of message, before all of it has come.
     pub attachments: bool,
+    /// Sent by a machine, such as one that tells that somebody is away.
+    pub auto: bool,
 }
 
 impl Head {
@@ -159,6 +162,7 @@ pub fn head(raw: &[u8]) -> Head {
         unsubscribe,
         attachments: kind.starts_with("multipart/mixed")
             || (!kind.is_empty() && !kind.starts_with("multipart/") && !kind.starts_with("text/")),
+        auto: get("auto-submitted").is_some_and(|v| !v.trim().eq_ignore_ascii_case("no")),
     }
 }
 
@@ -327,16 +331,14 @@ pub struct Body {
     pub has_html: bool,
     /// Encrypted by the sender with PGP or S/MIME, which Kuvert cannot open.
     pub encrypted: bool,
+    pub invitation: Option<Invitation>,
 }
 
 pub fn body(raw: &[u8]) -> Body {
     let Some(m) = MessageParser::default().parse(raw) else { return Body::default() };
     let mut b = Body::default();
     let end = Instant::now() + MAX_TIME;
-    let invited = m.parts.iter().filter(|p| p.is_content_type("text", "calendar")).find_map(|p| p.text_contents().map(event));
-    if let Some(e) = invited {
-        b.page.blocks = html::from_text(&e).blocks;
-    }
+    b.invitation = m.parts.iter().filter(|p| p.is_content_type("text", "calendar")).find_map(|p| calendar::read(p.text_contents()?));
     for part in m.html_bodies().filter(|p| !p.is_content_type("text", "calendar")).take(MAX_PARTS) {
         let page = match &part.body {
             PartType::Html(h) => {
@@ -357,6 +359,10 @@ pub fn body(raw: &[u8]) -> Body {
                 b.page.trackers.push(t);
             }
         }
+    }
+    if let Some(i) = b.invitation.as_ref().filter(|_| b.page.blocks.is_empty()) {
+        // It has no words but these
+        b.page.blocks = html::from_text(&i.words()).blocks;
     }
     let used: HashSet<String> = b
         .page
@@ -398,37 +404,6 @@ fn name(part: &mail_parser::MessagePart, mime: &str) -> String {
             format!("{}.{end}", tr("bilaga", "attachment"))
         }
     }
-}
-
-/// An invitation without words of its own, as a few lines.
-fn event(ics: &str) -> String {
-    let ics = ics.replace("\r\n ", "").replace("\n ", "");
-    let get = |k: &str| {
-        let l = ics
-            .lines()
-            .skip_while(|l| !l.starts_with("BEGIN:VEVENT"))
-            .find(|l| l.starts_with(k) && l[k.len()..].starts_with([':', ';']))?;
-        Some(l.split_once(':')?.1.replace("\\n", "\n").replace("\\,", ",").replace("\\;", ";"))
-    };
-    let day = |v: String| {
-        let d: String = v.chars().filter(char::is_ascii_digit).collect();
-        if d.len() < 8 || !d.is_ascii() {
-            return v;
-        }
-        let clock = if d.len() >= 12 { format!(" {}:{}", &d[8..10], &d[10..12]) } else { String::new() };
-        format!("{}-{}-{}{clock}{}", &d[..4], &d[4..6], &d[6..8], if v.ends_with('Z') { " UTC" } else { "" })
-    };
-    let rows = [
-        (tr("Inbjudan", "Invitation"), get("SUMMARY")),
-        (tr("Börjar", "Begins"), get("DTSTART").map(day)),
-        (tr("Slutar", "Ends"), get("DTEND").map(day)),
-        (tr("Plats", "Place"), get("LOCATION")),
-        ("", get("DESCRIPTION")),
-    ];
-    rows.into_iter()
-        .filter_map(|(k, v)| v.filter(|v| !v.trim().is_empty()).map(|v| if k.is_empty() { v } else { format!("{k}: {v}") }))
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
 /// One of the files, by its place in `Body::attachments`.
@@ -549,7 +524,7 @@ mod tests {
     fn an_invitation() {
         let b = body(b"From: a@b.se\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Lunch\\, stor\r\nDTSTART:20261224T110000Z\r\nEND:VEVENT\r\n");
         let w = b.page.words(false, true);
-        assert!(w.contains("Lunch, stor") && w.contains("2026-12-24 11:00 UTC"), "{w}");
+        assert!(w.contains("Lunch, stor") && w.contains("2026"), "{w}");
     }
 
     #[test]

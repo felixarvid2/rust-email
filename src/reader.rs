@@ -12,13 +12,14 @@ use cosmic::iced::widget::{image, rich_text, span};
 use cosmic::iced::{Color, ContentFit, Font, Length, font};
 use cosmic::widget::{Id, button, column, container, mouse_area, popover, row, text, text_editor};
 use kuvert_core::address::Address;
+use kuvert_core::calendar::Invitation;
 use kuvert_core::compose::{self, Draft};
 use kuvert_core::engine::Command;
 use kuvert_core::html::{self, Block, Kind, Source, Span};
 use kuvert_core::message::{self, Attachment, Auth, Body, Category};
 use kuvert_core::store::{self, Role, Store};
 use kuvert_core::trust::{Level, Note};
-use kuvert_core::{files, links, remote, size, sv, tr, trust, when};
+use kuvert_core::{calendar, files, links, remote, size, sv, tr, trust, when};
 
 use crate::app::{App, Menu, Message, Place, Task, blocking, future, launch, message};
 use crate::art;
@@ -76,6 +77,8 @@ pub struct Letter {
     details: bool,
     remote: Remote,
     fetched: HashMap<String, Picture>,
+    /// What the user has just answered to the invitation in it.
+    coming: Option<calendar::Answer>,
     /// Its words, to mark and copy.
     select: Option<text_editor::Content<cosmic::Renderer>>,
 }
@@ -87,6 +90,8 @@ pub struct Read {
     pub notes: Vec<Note>,
     /// Its first words, for when it is folded.
     preview: String,
+    /// What the user has answered to the invitation in it.
+    coming: Option<calendar::Answer>,
     /// Those that came with it, by the number of their block.
     pictures: HashMap<usize, Picture>,
 }
@@ -130,6 +135,9 @@ pub enum ReaderMessage {
     Unsubscribe(i64),
     Unsubscribed(Result<(), String>),
     Answer(compose::Kind, i64),
+    /// To an invitation.
+    Coming(i64, calendar::Answer),
+    Came(i64, calendar::Answer, Result<(), String>),
     Star(i64),
     WriteTo(String),
 }
@@ -165,7 +173,8 @@ fn read_one(store: &Store, m: &store::Message, room: &mut usize) -> Option<Read>
         }
     }
     let preview = message::preview(&body.page);
-    Some(Read { body, notes, preview, pictures })
+    let coming = body.invitation.as_ref().and_then(|i| store.replied(&i.key()).ok().flatten()).and_then(calendar::Answer::from_number);
+    Some(Read { body, notes, preview, coming, pictures })
 }
 
 impl App {
@@ -174,6 +183,9 @@ impl App {
         let Some(post) = self.post.clone() else { return Task::none() };
         let here = self.open.as_ref().filter(|c| c.thread == thread);
         let have: Vec<i64> = here.iter().flat_map(|c| &c.letters).filter(|l| l.read.is_some()).map(|l| l.m.id).collect();
+        // Those that the server has said no to are asked for when the
+        // conversation is opened again
+        let failed: Vec<i64> = here.iter().flat_map(|c| &c.letters).filter(|l| l.trouble.is_some()).map(|l| l.m.id).collect();
         let work = move || {
             let mut all = post.store.thread(thread)?;
             all.drain(..all.len().saturating_sub(MOST));
@@ -182,7 +194,7 @@ impl App {
             // The newest first, if there is not room for all
             for m in all.into_iter().rev() {
                 let read = if have.contains(&m.id) { None } else { read_one(&post.store, &m, &mut room).map(Arc::new) };
-                if read.is_none() && !have.contains(&m.id) {
+                if read.is_none() && !have.contains(&m.id) && !failed.contains(&m.id) {
                     post.job(Job::Tell(m.account, Command::Body(m.id)));
                 }
                 v.push(ReadLetter { m, read });
@@ -216,6 +228,7 @@ impl App {
                 details: false,
                 remote: Remote::Not,
                 fetched: HashMap::new(),
+                coming: None,
                 select: None,
             });
             n.m = l.m;
@@ -388,6 +401,43 @@ impl App {
                 Err(e) => self.say(e),
             },
             ReaderMessage::Answer(kind, id) => self.answer_letter(kind, id),
+            ReaderMessage::Coming(id, a) => {
+                let Some((m, Some(r))) = find(self, id) else { return Task::none() };
+                let (Some(i), Some(account)) = (r.body.invitation.clone(), self.account_of(m.account).cloned()) else {
+                    return Task::none();
+                };
+                blocking(
+                    move || {
+                        let me = account.address();
+                        let d = Draft {
+                            to: i.organizer.full(),
+                            subject: format!("{}: {}", a.title(), i.title),
+                            body: format!("{}: {}\n{}", a.title(), i.title, i.when()),
+                            calendar: i.reply(&me, a),
+                            answers: m.head.message_id.clone(),
+                            refs: m.head.refs.clone(),
+                            robot: true,
+                            ..Draft::default()
+                        };
+                        post.store.send(m.account, &d, &d.build(&me)?, when::now())?;
+                        post.store.set_reply(&i.key(), a as i64)?;
+                        post.work([m.account]);
+                        Ok(())
+                    },
+                    move |r| say(ReaderMessage::Came(id, a, r)),
+                )
+            }
+            ReaderMessage::Came(id, a, r) => match r {
+                Ok(()) => {
+                    if let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) {
+                        l.coming = Some(a);
+                    }
+                    let t = self.refresh();
+                    let words = tr("Svaret skickas", "The answer is on its way");
+                    Task::batch([t, self.say(words)])
+                }
+                Err(e) => self.say(e),
+            },
             ReaderMessage::Star(id) => {
                 let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) else { return Task::none() };
                 l.m.flags.starred = !l.m.flags.starred;
@@ -576,6 +626,10 @@ impl App {
             items.push((category_icon(k), words, Message::Teach(k)));
         }
         items.push((Cmd::Star.icon(), Cmd::Star.title().into(), Message::Do(Cmd::Star)));
+        let muted = self.rows.iter().any(|r| r.muted && self.open.as_ref().is_some_and(|c| c.thread == r.thread));
+        let mute = if muted { tr("Sluta tysta samtalet", "Unmute the conversation") } else { Cmd::Mute.title() };
+        items.push((Cmd::Mute.icon(), mute.into(), Message::Do(Cmd::Mute)));
+        items.push((Cmd::Block.icon(), Cmd::Block.title().into(), Message::Do(Cmd::Block)));
         menu(look, items)
     }
 
@@ -642,6 +696,9 @@ impl App {
         };
         if let Some(n) = self.notes(look, l, r) {
             c = c.push(n);
+        }
+        if let Some(i) = &r.body.invitation {
+            c = c.push(invitation(look, l, i, l.coming.or(r.coming)));
         }
         if r.body.encrypted {
             c = c.push(plate(
@@ -881,6 +938,72 @@ fn letter_menu(look: Look, l: &Letter) -> Element<'_, Message> {
         }
     }
     menu(look, v)
+}
+
+/// What it is about and when, and the ways to answer.
+fn invitation<'a>(look: Look, l: &'a Letter, i: &'a Invitation, coming: Option<calendar::Answer>) -> Element<'a, Message> {
+    use calendar::{Answer as A, Kind as K};
+    let id = l.m.id;
+    let gone = i.kind == K::Cancel;
+    let ink = if gone { look.danger } else { look.accent_text };
+    let mut c = column::with_capacity(8).spacing(5).width(Length::Fill);
+    if gone {
+        c = c.push(small(tr("Inställt", "Cancelled")).font(cosmic::font::semibold()).class(color(ink)));
+    }
+    let title = if i.title.is_empty() { tr("Utan namn", "Without a name") } else { i.title.as_str() };
+    c = c.push(text::body(title).size(16).font(cosmic::font::semibold()).wrapping(Wrapping::WordOrGlyph));
+    let when = [i.when(), i.again.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+    for s in [when, i.place.clone()].into_iter().filter(|s| !s.is_empty()) {
+        c = c.push(text::body(s).wrapping(Wrapping::WordOrGlyph));
+    }
+    let said = |a: Option<A>| match a {
+        Some(A::Yes) => tr("kommer", "is coming"),
+        Some(A::Maybe) => tr("kommer kanske", "may come"),
+        Some(A::No) => tr("kommer inte", "is not coming"),
+        None => tr("har inte svarat", "has not answered"),
+    };
+    if i.kind == K::Reply {
+        for (who, a) in i.people.iter().take(5) {
+            c = c.push(text::body(format!("{} {}", who.short(), said(*a))));
+        }
+    } else if !i.organizer.email.is_empty() {
+        let n = i.people.len();
+        let yes = i.people.iter().filter(|(_, a)| *a == Some(A::Yes)).count();
+        let mut s = format!("{} {}", tr("Från", "From"), i.organizer.full());
+        if n > 1 {
+            s.push_str(&if sv() {
+                format!(" · {n} bjudna, {yes} har tackat ja")
+            } else {
+                format!(" · {n} invited, {yes} have accepted")
+            });
+        }
+        c = c.push(small(s).class(color(look.dim)).wrapping(Wrapping::WordOrGlyph));
+    }
+    if i.can_answer() && l.m.role != Role::Junk && l.m.role != Role::Sent {
+        if i.is_over() {
+            c = c.push(quiet(look, tr("Det har redan varit.", "It is already over.")));
+        } else {
+            let b = |a: A, words: &'static str| act(look, None, words, coming == Some(a), Some(say(ReaderMessage::Coming(id, a))));
+            c = c.push(gap(1.0, 3.0)).push(
+                row::with_capacity(3)
+                    .push(b(A::Yes, tr("Ja", "Yes")))
+                    .push(b(A::Maybe, tr("Kanske", "Maybe")))
+                    .push(b(A::No, tr("Nej", "No")))
+                    .spacing(8),
+            );
+            // The answer goes to who the invitation says, not to who sent it
+            if !i.organizer.is(&l.m.head.from.email) {
+                let to = &i.organizer.email;
+                c = c.push(quiet(look, if sv() { format!("Svaret går till {to}.") } else { format!("The answer goes to {to}.") }));
+            }
+        }
+    }
+    let r = row::with_capacity(2).push(tinted("kuvert:calendar", 26, ink)).push(c).spacing(14);
+    container(r)
+        .padding(14)
+        .width(Length::Fill)
+        .class(look.plate(alpha(if gone { look.danger } else { look.accent }, 0.10), look.m + 2.0))
+        .into()
 }
 
 fn answers<'a>(look: Look, l: &'a Letter, own: &[String]) -> Element<'a, Message> {

@@ -51,6 +51,10 @@ pub struct Draft {
     /// Written by Kuvert to get the user off a list. Whom it goes to does not
     /// become somebody that the user knows.
     pub robot: bool,
+    /// Days until the user wants to know if nobody has answered.
+    pub remind: Option<u32>,
+    /// The answer to an invitation, for the calendar that sent it.
+    pub calendar: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,7 +261,11 @@ impl Draft {
         // Without this lettre refuses a message with only hidden recipients
         let envelope = envelope(&from.email, &recipients)?;
         m = m.envelope(envelope);
-        let words = MultiPart::alternative().singlepart(SinglePart::plain(self.plain())).singlepart(SinglePart::html(self.html()));
+        let mut words = MultiPart::alternative().singlepart(SinglePart::plain(self.plain())).singlepart(SinglePart::html(self.html()));
+        if !self.calendar.is_empty() {
+            let kind = ContentType::parse("text/calendar; charset=utf-8; method=REPLY").map_err(|e| e.to_string())?;
+            words = words.singlepart(SinglePart::builder().header(kind).body(self.calendar.clone()));
+        }
         let mut size = 0;
         let mut attached = vec![];
         for p in &self.files {

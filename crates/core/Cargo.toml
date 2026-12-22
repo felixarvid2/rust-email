@@ -52,3 +52,7 @@ test-server = []
 [[test]]
 name = "engine"
 required-features = ["test-server"]
+
+[[test]]
+name = "imap"
+required-features = ["test-server"]

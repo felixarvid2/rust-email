@@ -429,7 +429,7 @@ impl Reader {
                     lost(f)
                 }
             },
-            Command::Folder(id) => self.sync(c, id).await,
+            Command::Folder(id) => self.sync(c, id).await.or_else(lost),
             Command::Older(id) => self.older(c, id).await.or_else(lost),
             Command::Search(q) => {
                 let r = self.search(c, &q).await;
@@ -468,6 +468,11 @@ impl Reader {
 
     async fn sync_role(&mut self, c: &mut Conn, r: Role) -> Result<(), Fail> {
         match self.store.folder_of(self.account, r)? {
+            // Without the inbox there is nothing to wait for: from the start
+            Some(f) if r == Role::Inbox => self.sync(c, f).await.map_err(|e| match e {
+                Fail::No(s) => Fail::Net(s),
+                e => e,
+            }),
             Some(f) => self.sync(c, f).await.or_else(lost),
             None => Ok(()),
         }

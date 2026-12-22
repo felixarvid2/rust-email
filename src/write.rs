@@ -59,6 +59,10 @@ pub enum WriteMessage {
     /// The user has seen what there is to doubt.
     SendAnyway(Option<i64>),
     Queued(u64, Result<i64, String>, Option<i64>),
+    /// Days until the user wants to know that nobody has answered.
+    Remind(Option<u32>),
+    Template(i64),
+    KeepTemplate,
     Close,
     Discard,
     Ready(Box<Draft>, i64),
@@ -491,6 +495,26 @@ impl App {
                 self.overlay = None;
                 self.send(at)
             }
+            WriteMessage::Remind(d) => {
+                w.draft.remind = d;
+                self.menu = None;
+                self.changed()
+            }
+            WriteMessage::Template(id) => {
+                self.menu = None;
+                match self.templates.iter().find(|t| t.id == id).map(|t| t.body.clone()) {
+                    Some(b) => self.paste(b),
+                    None => Task::none(),
+                }
+            }
+            WriteMessage::KeepTemplate => {
+                self.menu = None;
+                let name = w.draft.subject.trim().chars().take(60).collect();
+                if w.body.text().trim().is_empty() {
+                    return self.say(tr("Skriv något först.", "Write something first."));
+                }
+                self.ask(Dialog::Template(name))
+            }
             WriteMessage::Close => self.put_away(),
             WriteMessage::Discard => {
                 let saved = w.saved;
@@ -560,6 +584,17 @@ impl App {
             return t;
         }
         Task::batch([t, self.toast(words, Some(Undo::Send(id)), seconds)])
+    }
+
+    pub fn save_template(&mut self, name: &str) -> Task {
+        let (Some(w), Some(post)) = (&self.writing, &self.post) else { return Task::none() };
+        let words = w.body.text();
+        let signature = self.signature(w.account);
+        let words = words.trim_end().strip_suffix(signature.trim_end()).unwrap_or(&words).trim_end();
+        match post.store.save_template(name, words) {
+            Ok(()) => self.say(tr("Mallen är sparad", "The template is saved")),
+            Err(e) => self.say(e),
+        }
     }
 
     fn paste(&mut self, s: String) -> Task {
@@ -768,12 +803,50 @@ impl App {
             let items = when::later().into_iter().map(|(s, t)| ("kuvert:snooze", s, say(WriteMessage::Send(Some(t))))).collect();
             later = later.popup(menu(look, items));
         }
+        let days = |n: u32| match (n, sv()) {
+            (1, true) => "Om ingen har svarat i morgon".to_string(),
+            (1, false) => "If nobody has answered tomorrow".into(),
+            (7, true) => "Om ingen har svarat på en vecka".into(),
+            (7, false) => "If nobody has answered in a week".into(),
+            (n, true) => format!("Om ingen har svarat på {n} dagar"),
+            (n, false) => format!("If nobody has answered in {n} days"),
+        };
+        let tip = w.draft.remind.map_or_else(|| tr("Påminn mig", "Remind me").into(), days);
+        let open = self.menu == Some(Menu::Remind) || w.draft.remind.is_some();
+        let remind = icon_button(look, "kuvert:bell", tip, open, Some(Message::Menu(Some(Menu::Remind))));
+        let mut remind = popover(remind).on_close(Message::Menu(None)).position(popover::Position::Top);
+        if self.menu == Some(Menu::Remind) {
+            let mut items: Vec<_> = [1, 3, 7, 14].map(|n| ("kuvert:bell", days(n), say(WriteMessage::Remind(Some(n))))).into();
+            if w.draft.remind.is_some() {
+                items.push(("window-close-symbolic", tr("Ingen påminnelse", "No reminder").into(), say(WriteMessage::Remind(None))));
+            }
+            remind = remind.popup(menu(look, items));
+        }
+        let templates = icon_button(
+            look,
+            "kuvert:template",
+            tr("Mallar", "Templates").into(),
+            self.menu == Some(Menu::Templates),
+            Some(Message::Menu(Some(Menu::Templates))),
+        );
+        let mut templates = popover(templates).on_close(Message::Menu(None)).position(popover::Position::Top);
+        if self.menu == Some(Menu::Templates) {
+            let mut items: Vec<_> =
+                self.templates.iter().take(12).map(|t| ("kuvert:template", t.name.clone(), say(WriteMessage::Template(t.id)))).collect();
+            items.push((
+                "list-add-symbolic",
+                tr("Spara mejlet som mall …", "Save this as a template …").into(),
+                say(WriteMessage::KeepTemplate),
+            ));
+            templates = templates.popup(menu(look, items));
+        }
         let b = |icon, tip: &'static str, m| icon_button(look, icon, tip.into(), false, Some(say(m)));
-        let mut r = row::with_capacity(9).push(send).push(later).push(gap(8.0, 1.0)).spacing(4).align_y(Vertical::Center);
+        let mut r = row::with_capacity(12).push(send).push(later).push(remind).push(gap(8.0, 1.0)).spacing(4).align_y(Vertical::Center);
         r = r.push(b("kuvert:clip", tr("Bifoga filer", "Attach files"), WriteMessage::AddFiles));
         r = r.push(letter_button(look, "B", tr("Fet", "Bold"), true, WriteMessage::Bold));
         r = r.push(letter_button(look, "I", tr("Kursiv", "Italic"), false, WriteMessage::Italic));
         r = r.push(b("open-menu-symbolic", tr("Lista", "List"), WriteMessage::List));
+        r = r.push(templates);
         r = r.push(fill());
         if self.panel.installed {
             let m = say(WriteMessage::Agent);

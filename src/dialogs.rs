@@ -36,6 +36,8 @@ pub enum Dialog {
     Unsubscribe(Box<store::Message>),
     SendAnyway(Vec<String>, Option<i64>),
     LogOut(Account),
+    /// What a template is to be called.
+    Template(String),
 }
 
 /// An account whose name and signature are being changed.
@@ -59,6 +61,8 @@ pub enum DialogMessage {
     Signature(cosmic::widget::text_editor::Action),
     LogOut(i64),
     ForgetPictures(String),
+    Unblock(String),
+    DropTemplate(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -88,7 +92,7 @@ impl Dialog {
 
     pub fn start(&self) -> Task {
         match self {
-            Self::Folders(_) => text_input::focus(field()),
+            Self::Folders(_) | Self::Template(_) => text_input::focus(field()),
             _ => crate::app::unfocus(),
         }
     }
@@ -132,7 +136,7 @@ impl App {
             }
             DialogMessage::Submit => self.submit(),
             DialogMessage::Input(s) => {
-                if let Some(Dialog::Folders(q)) = self.dialog() {
+                if let Some(Dialog::Folders(q) | Dialog::Template(q)) = self.dialog() {
                     *q = s;
                 }
                 Task::none()
@@ -210,6 +214,16 @@ impl App {
                 self.config.pictures_from.retain(|p| *p != s);
                 self.save_config()
             }
+            DialogMessage::Unblock(s) => {
+                let r = self.post.as_ref().map_or(Ok(()), |p| p.store.block(&s, false));
+                self.look_up();
+                r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
+            DialogMessage::DropTemplate(id) => {
+                let r = self.post.as_ref().map_or(Ok(()), |p| p.store.drop_template(id));
+                self.look_up();
+                r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
         }
     }
 
@@ -223,6 +237,14 @@ impl App {
             let first = self.suited(&q).first().map(|f| f.id);
             self.overlay = None;
             return first.map_or_else(Task::none, |id| crate::app::message(Message::MoveInto(id)));
+        }
+        if let Some(Dialog::Template(name)) = self.dialog() {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Task::none();
+            }
+            self.overlay = None;
+            return self.save_template(&name);
         }
         let Some(Overlay::Dialog(d)) = self.overlay.take_if(|o| {
             matches!(o, Overlay::Dialog(d) if matches!(**d, Dialog::DeleteForever(..) | Dialog::Unsubscribe(_) | Dialog::LogOut(_) | Dialog::RiskyFile(..)))
@@ -463,6 +485,32 @@ impl App {
                     .spacing(8);
                 (c.push(r).into(), 460.0)
             }
+            Dialog::Template(name) => {
+                let f = text_input::text_input(tr("Namn", "Name"), name.as_str())
+                    .id(field())
+                    .on_input(|s| say(DialogMessage::Input(s)))
+                    .on_submit(|_| say(DialogMessage::Submit))
+                    .width(Length::Fill);
+                let ok = (!name.trim().is_empty()).then(|| say(DialogMessage::Submit));
+                let r = row::with_capacity(3)
+                    .push(fill())
+                    .push(act(look, None, tr("Avbryt", "Cancel"), false, Some(say(DialogMessage::Close))))
+                    .push(act(look, None, tr("Spara", "Save"), true, ok))
+                    .spacing(8);
+                let c = column::with_capacity(4)
+                    .push(title(tr("Spara som mall", "Save as a template")))
+                    .push(quiet(
+                        look,
+                        tr(
+                            "Orden i mejlet sparas, utan signatur. En mall med samma namn byts ut.",
+                            "The words of the message are kept, without the signature. A template with the same name is replaced.",
+                        ),
+                    ))
+                    .push(f)
+                    .push(r)
+                    .spacing(12);
+                (c.into(), 420.0)
+            }
             Dialog::LogOut(a) => {
                 let words = if sv() {
                     format!(
@@ -598,6 +646,24 @@ impl App {
             }
         }
 
+        let x = |m| icon_button(look, "window-close-symbolic", tr("Ta bort", "Remove").into(), false, Some(say(m)));
+        if !self.templates.is_empty() {
+            all = all.push(part(look, tr("Mallar", "Templates")));
+            for t in &self.templates {
+                let names = column::with_capacity(2)
+                    .push(line(t.name.as_str()))
+                    .push(small(t.body.lines().next().unwrap_or_default()).wrapping(Wrapping::None).class(color(look.dim)))
+                    .width(Length::Fill);
+                all = all.push(row::with_capacity(2).push(names).push(x(DialogMessage::DropTemplate(t.id))).align_y(Vertical::Center));
+            }
+        }
+        if !self.blocked.is_empty() {
+            all = all.push(part(look, tr("Blockerade avsändare", "Blocked senders")));
+            for a in &self.blocked {
+                let who = line(a.full()).width(Length::Fill);
+                all = all.push(row::with_capacity(2).push(who).push(x(DialogMessage::Unblock(a.email.clone()))).align_y(Vertical::Center));
+            }
+        }
         if !c.pictures_from.is_empty() {
             all = all.push(part(look, tr("Bilder hämtas alltid från", "Pictures are always fetched from")));
             for p in &c.pictures_from {

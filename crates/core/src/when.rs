@@ -72,6 +72,17 @@ pub fn full(t: i64) -> String {
     format!("{} {} {} {}", d.day(), month(d), d.year(), clock(&z))
 }
 
+/// "fre 15 jan 2027".
+pub fn whole_day(d: Date) -> String {
+    format!("{} {} {} {}", day_name(d), d.day(), month(d), d.year())
+}
+
+/// "fre 15 jan 2027 10:00".
+pub fn with_day(t: i64) -> String {
+    let z = local(t);
+    format!("{} {}", whole_day(z.date()), clock(&z))
+}
+
 /// For a heading in the list.
 pub fn group(t: i64) -> &'static str {
     let (d, today) = (local(t).date(), Zoned::now().date());

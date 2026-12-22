@@ -474,6 +474,12 @@ impl App {
             first = first.push(date.width(Length::Shrink));
         }
         let mut second = row::with_capacity(4).spacing(6).align_y(Vertical::Center);
+        if r.muted {
+            second = second.push(tinted("kuvert:mute", 13, look.dim));
+        }
+        if r.unanswered {
+            second = second.push(small(tr("Inget svar än", "No answer yet")).width(Length::Shrink).class(color(look.warn)));
+        }
         if r.answered {
             second = second.push(tinted("kuvert:reply", 13, look.dim));
         }
@@ -656,6 +662,8 @@ mod tests {
             answered: false,
             category: Category::Main,
             snoozed: None,
+            unanswered: false,
+            muted: false,
         };
         let now = when::now();
         let rows = [row(1, now), row(2, now), row(3, now - 400 * 86400)];
