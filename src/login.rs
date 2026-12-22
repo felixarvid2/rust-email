@@ -64,9 +64,11 @@ fn say(m: LoginMessage) -> Message {
 }
 
 /// Where the program is given its name.
+const GMAIL_API: &str = "https://console.cloud.google.com/apis/library/gmail.googleapis.com";
+
 fn console(p: Provider) -> &'static str {
     match p {
-        Provider::Google => "https://console.cloud.google.com/auth/clients",
+        Provider::Google => "https://console.cloud.google.com/auth/overview/personal",
         Provider::Microsoft => "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
     }
 }
@@ -74,14 +76,16 @@ fn console(p: Provider) -> &'static str {
 fn steps(p: Provider) -> &'static [&'static str] {
     match (p, sv()) {
         (Provider::Google, true) => &[
-            "Skapa ett projekt, slå på Gmail API och fyll i samtyckesskärmen (External). Lägg till din egen adress som testanvändare.",
-            "Välj Create client och typen Desktop app.",
-            "Klistra in klient-id och klienthemlighet här.",
+            "Öppna Googles sida för eget bruk, med samma Google-konto som du ska läsa här. Bara det kontot kan logga in med id:t.",
+            "Välj typen Desktop app, godkänn villkoren och tryck Continue.",
+            "Klistra in Client ID och Client secret nedan innan du stänger Googles ruta. Hemligheten visas bara en gång.",
+            "Slå på Gmail API i samma projekt.",
         ],
         (Provider::Google, false) => &[
-            "Create a project, turn on the Gmail API and fill in the consent screen (External). Add your own address as a test user.",
-            "Choose Create client, and the type Desktop app.",
-            "Paste the client ID and client secret here.",
+            "Open Google's page for personal use, with the Google account you are going to read here. Only that account can log in with the ID.",
+            "Choose the type Desktop app, agree to the terms and press Continue.",
+            "Paste the client ID and client secret below before you close Google's dialog. The secret is shown only once.",
+            "Turn on the Gmail API in the same project.",
         ],
         (Provider::Microsoft, true) => &[
             "Välj New registration, och konton av alla slag (även personliga).",
@@ -302,13 +306,13 @@ impl App {
                         .class(look.plate(alpha(look.accent, 0.2), 11.0));
                     v = v.push(row::with_capacity(2).push(n).push(text::body(*s).width(Length::Fill)).spacing(11));
                 }
-                c = c.push(v).push(act(
-                    look,
-                    Some("window-pop-out-symbolic"),
-                    tr("Öppna sidan", "Open the page"),
-                    false,
-                    Some(say(LoginMessage::Page(console(*p).into()))),
-                ));
+                let page =
+                    |words, url: &str| act(look, Some("window-pop-out-symbolic"), words, false, Some(say(LoginMessage::Page(url.into()))));
+                let mut pages = row::with_capacity(2).spacing(8).push(page(tr("Öppna sidan", "Open the page"), console(*p)));
+                if *p == Provider::Google {
+                    pages = pages.push(page(tr("Slå på Gmail API", "Turn on the Gmail API"), GMAIL_API));
+                }
+                c = c.push(v).push(pages);
                 let id = text_input::text_input(tr("Klient-id", "Client ID"), l.id.as_str())
                     .on_input(|s| say(LoginMessage::Id(s)))
                     .on_submit(|_| say(LoginMessage::Keep))

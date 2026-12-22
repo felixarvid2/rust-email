@@ -56,7 +56,7 @@ index 0000000..6ae4e84
 +
 +[[source]]
 +git = "https://github.com/felixarvid2/rust-email"
-+commit = "d3eb179a03b88ca5cb71e68a6928b423244de705"
++commit = "5247ef9800bd98a657abac148c5e8f292b2a8d79"
 +
 +[depends]
 +# Wayland, Vulkan and OpenGL are opened at run time (phase 4).
