@@ -11,23 +11,49 @@ id*, och sparas i `~/.config/kuvert/config.toml`.
 
 ## Google (Gmail)
 
-1. Öppna [Google Cloud Console](https://console.cloud.google.com/) och skapa ett
-   projekt, till exempel *Kuvert*.
-2. Slå på **Gmail API** under *APIs & Services > Library*.
-3. Öppna [Google Auth Platform](https://console.cloud.google.com/auth/overview).
-   Välj **External** som målgrupp, och lägg till din egen adress under *Audience >
-   Test users*.
-4. Skapa en klient under [Clients](https://console.cloud.google.com/auth/clients),
-   av typen **Desktop app**.
-5. Klistra in *Client ID* och *Client secret* i Kuvert. Hemligheten är för
-   skrivbordsprogram ingen riktig hemlighet, men Google kräver att den skickas med.
+Google har ett läge för eget bruk, *Personal*. Det ger id:t i ett steg, utan
+granskning, varningar eller testanvändare, och inloggningen går inte ut efter
+sju dagar. Det gäller **ett** konto. Har du flera Gmail-konton, se
+[Flera Gmail-konton](#flera-gmail-konton) innan du börjar.
+
+1. Logga in hos Google med **samma konto som du ska läsa i Kuvert**. Bara kontot
+   som skapar id:t kan logga in med det.
+2. Öppna [sidan för Personal-läget](https://console.cloud.google.com/auth/overview/personal)
+   och låt den skapa ett nytt projekt.
+3. Välj **Desktop app** som *Application type*. Lämna rutan *Use this client for
+   an AI-powered agent* tom.
+4. Godkänn villkoren och tryck **Continue**.
+5. Klistra in *Client ID* och *Client secret* i Kuvert **innan du stänger Googles
+   ruta**. Hemligheten visas bara den gången. *Download JSON* sparar en kopia.
+6. Öppna [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com),
+   kontrollera högst upp att det nya projektet är valt och tryck **Enable**.
+7. Tryck *Spara och logga in* i Kuvert.
+
+Visar Google felet `client_user_mismatch` loggade du in med ett annat konto än
+det som skapade id:t. Med ett jobb- eller skolkonto kan administratören behöva
+godkänna appen.
+
+Googles egen beskrivning: [Quick setup for personal use](https://support.google.com/cloud/answer/15544987#personal-mode-onboarding).
+
+### Flera Gmail-konton
+
+Då behövs läget *External*. Ett projekt i Personal-läget går inte att ändra i
+efterhand, så skapa ett nytt.
+
+1. Skapa ett projekt i [Google Cloud Console](https://console.cloud.google.com/)
+   och slå på [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com).
+2. Öppna [Google Auth Platform](https://console.cloud.google.com/auth/overview) och
+   tryck **Get started**. Välj **External** under *Audience*.
+3. Lägg till alla dina adresser under *Audience > Test users > Add users*.
+4. Tryck **Create client** under [Clients](https://console.cloud.google.com/auth/clients)
+   och välj **Desktop app**.
+5. Klistra in *Client ID* och *Client secret* i Kuvert. Har du redan ett id där
+   byter du det under *Inställningar > Programmets id*.
 
 > **Sju dagar i testläge.** Så länge projektet står som *Testing* går
 > inloggningen ut efter sju dagar, och Kuvert ber dig logga in igen. Trycker du
-> på *Publish app* försvinner gränsen. Google visar då en varning om att appen
-> inte är granskad när du loggar in. För eget bruk går du förbi den via
-> *Advanced*. Ska andra använda samma id behöver appen granskas, eftersom full
-> tillgång till Gmail räknas som begränsad behörighet.
+> på *Publish app* försvinner gränsen, men Google varnar då för att appen inte är
+> granskad när du loggar in. För eget bruk går du förbi varningen via *Advanced*.
 
 ## Microsoft (Hotmail, Outlook.com, Live)
 
@@ -60,3 +86,7 @@ Id:n kan byggas in, så att den som installerar slipper stegen ovan:
 ```bash
 KUVERT_GOOGLE_CLIENT_ID=… KUVERT_GOOGLE_CLIENT_SECRET=… KUVERT_MICROSOFT_CLIENT_ID=… cargo build --release --locked
 ```
+
+Googles id måste då vara av typen *External* och granskat av Google, eftersom full
+tillgång till Gmail räknas som begränsad behörighet. Ett id i Personal-läget
+fungerar bara för den som skapade det.
