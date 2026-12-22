@@ -23,6 +23,9 @@ use crate::secrets::{Secret, Secrets, login_name};
 use crate::store::{Account, Op, Outgoing, Role, Store, Waiting};
 use crate::{compose, tr, when};
 
+const FOLDERS: usize = 40;
+/// To connect and log in, and for each of the last words of a connection.
+const SMTP_PATIENCE: Duration = Duration::from_secs(90);
 /// How many are fetched the first time, and when older ones are asked for.
 const PAGE: u32 = 300;
 /// Those that are larger wait until they are opened.
@@ -146,6 +149,9 @@ impl Engine {
 
     fn begin(&mut self, account: Account, client: Client, tokens: Option<Tokens>) {
         self.stop(account.id);
+        if let Err(e) = self.store.interrupted(account.id, &look_in_sent()) {
+            let _ = self.events.send(Event::Refused(e));
+        }
         let (commands, rx) = unbounded_channel();
         let post = Arc::new(Notify::new());
         let login = Arc::new(Login {
@@ -162,6 +168,8 @@ impl Engine {
             events: self.events.clone(),
             commands: rx,
             known: false,
+            held: None,
+            folders: HashMap::new(),
         };
         let sender = Sender {
             account: account.id,
@@ -199,11 +207,13 @@ impl Engine {
     pub async fn remove(&mut self, account: &Account) -> Result<(), String> {
         self.stop(account.id);
         let name = login_name(&account.email);
-        if let Some(refresh) = self.secrets.get(&name).await? {
+        // Whatever goes wrong with the keyring, the mail goes from here
+        if let Ok(Some(refresh)) = self.secrets.get(&name).await {
             oauth::revoke(account.provider, &refresh).await;
         }
-        self.secrets.remove(&name).await?;
-        self.store.remove_account(account.id)
+        let forgotten = self.secrets.remove(&name).await;
+        self.store.remove_account(account.id)?;
+        forgotten
     }
 }
 
@@ -225,6 +235,10 @@ struct Reader {
     commands: UnboundedReceiver<Command>,
     /// The inbox has been looked at before, so what comes now is new.
     known: bool,
+    /// What the user asked for when the connection turned out to be dead.
+    held: Option<Command>,
+    /// How the user's own folders looked when they were last looked through.
+    folders: HashMap<i64, Vec<u32>>,
 }
 
 impl Reader {
@@ -237,7 +251,18 @@ impl Reader {
         loop {
             self.say(Event::State(self.account, State::Connecting));
             let start = Instant::now();
+            let again = self.held.is_some();
             let Err(f) = self.connected().await else { return };
+            match self.held.take() {
+                // The connection had died while nobody looked: at once with
+                // a new one
+                Some(c) if !again => {
+                    self.held = Some(c);
+                    continue;
+                }
+                Some(c) => self.no_answer(c, &f),
+                None => {}
+            }
             if start.elapsed() > Duration::from_secs(120) {
                 tries = 0;
             }
@@ -261,12 +286,18 @@ impl Reader {
                     c = self.commands.recv() => match c {
                         None => return,
                         Some(Command::Sync) => { tries = 0; break }
-                        Some(Command::Body(id)) => self.say(Event::NoBody(id, f.words().into())),
-                        Some(Command::Search(_)) => self.say(Event::Searched(self.account, Err(f.words().into()))),
-                        Some(_) => {}
+                        Some(c) => self.no_answer(c, &f),
                     }
                 }
             }
+        }
+    }
+
+    fn no_answer(&self, c: Command, f: &Fail) {
+        match c {
+            Command::Body(id) => self.say(Event::NoBody(id, f.words().into())),
+            Command::Search(_) => self.say(Event::Searched(self.account, Err(f.words().into()))),
+            _ => {}
         }
     }
 
@@ -278,16 +309,11 @@ impl Reader {
                 // It may have been taken back since it was made
                 let token = self.login.token(Some(&token)).await?;
                 Conn::open(&server, &self.login.email, &token).await.map_err(|f| match (f, self.login.provider) {
-                    (Fail::Login(s), Provider::Microsoft) => Fail::Login(format!(
+                    (Fail::Login(s), Provider::Microsoft) => Fail::Login(format!("{} ({s})", turned_off())),
+                    (Fail::Login(s), Provider::Google) => Fail::Login(format!(
                         "{} ({s})",
-                        tr(
-                            "Outlook släpper inte in e-postprogram. Slå på det på outlook.com: Inställningar > E-post > Vidarebefordran och IMAP > ”Låt enheter och appar använda IMAP”.",
-                            "Outlook does not let mail programs in. Turn it on at outlook.com: Settings > Mail > Forwarding and IMAP > “Let devices and apps use IMAP”.",
-                        )
+                        tr("Gmail godtog inte inloggningen. Logga in igen.", "Gmail did not accept the login. Log in again.")
                     )),
-                    (Fail::Login(s), Provider::Google) => {
-                        Fail::Login(format!("{} ({s})", tr("Gmail godtog inte inloggningen. Logga in igen.", "Gmail did not accept the login. Log in again.")))
-                    }
                     (f, _) => f,
                 })
             }
@@ -299,7 +325,15 @@ impl Reader {
     async fn connected(&mut self) -> Result<(), Fail> {
         let mut c = self.open().await?;
         self.say(Event::State(self.account, State::Busy));
-        let folders = c.folders().await?;
+        self.store.begin_again(self.account)?;
+        let folders = c.folders(self.login.provider).await.map_err(|f| match f {
+            // Outlook.com takes the login and then says no to all else, both
+            // when IMAP is off and when it has troubles of its own
+            Fail::No(s) if self.login.provider == Provider::Microsoft && s.to_lowercase().contains("not connected") => {
+                Fail::Net(format!("{} ({s})", turned_off()))
+            }
+            f => f,
+        })?;
         self.store.set_folders(self.account, &folders)?;
         self.say(Event::Changed);
         let mut round: Option<Instant> = None;
@@ -308,7 +342,7 @@ impl Reader {
         let mut skip: HashSet<i64> = HashSet::new();
         loop {
             // What the user waits for goes first
-            while let Ok(cmd) = self.commands.try_recv() {
+            while let Some(cmd) = self.held.take().or_else(|| self.commands.try_recv().ok()) {
                 inbox |= cmd == Command::Sync;
                 if cmd == Command::Sync {
                     round = None;
@@ -335,6 +369,9 @@ impl Reader {
                         break;
                     }
                 }
+                if self.commands.is_empty() {
+                    self.own_folders(&mut c).await?;
+                }
                 continue;
             }
             if self.some_bodies(&mut c, &mut skip).await? {
@@ -343,16 +380,24 @@ impl Reader {
             self.say(Event::State(self.account, State::Online));
             if let Some(f) = self.store.folder_of(self.account, Role::Inbox)?
                 && let Some((name, _)) = self.store.folder(f)?
-                && c.selected() != Some(&name)
+                && c.selected().is_none_or(|s| s.name != name)
             {
                 // Something may have come while the others were looked at
                 self.sync_role(&mut c, Role::Inbox).await?;
+            }
+            if c.has_news() {
+                inbox = true;
+                continue;
             }
             let next = self
                 .store
                 .next_op(self.account)?
                 .map_or(AROUND, |t| Duration::from_secs(u64::try_from(t - when::now()).unwrap_or(0).max(1)));
-            match c.wait(next.min(AROUND), self.commands.recv()).await? {
+            let woken = c.wait(next.min(AROUND), self.commands.recv()).await.map_err(|(f, cmd)| {
+                self.held = cmd.flatten();
+                f
+            })?;
+            match woken {
                 Wake::Mail => inbox = true,
                 Wake::Time => {}
                 Wake::Asked(None) => {
@@ -394,6 +439,33 @@ impl Reader {
         }
     }
 
+    /// The user's own folders, where rules on the server may put things. Only
+    /// those where something has happened are looked through.
+    async fn own_folders(&mut self, c: &mut Conn) -> Result<(), Fail> {
+        let all = self.store.folders()?.into_iter().filter(|f| f.account == self.account && f.role == Role::Other);
+        for f in all.take(FOLDERS).collect::<Vec<_>>() {
+            // Gmail's labels show what is among all the mail already
+            if self.login.provider == Provider::Google && self.store.floor(f.id)? == 0 {
+                continue;
+            }
+            let now = match c.status(&f.name).await {
+                Ok(s) => s,
+                Err(e) => {
+                    lost(e)?;
+                    continue;
+                }
+            };
+            if self.folders.get(&f.id) != Some(&now) {
+                self.sync(c, f.id).await.or_else(lost)?;
+                self.folders.insert(f.id, now);
+            }
+            if !self.commands.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     async fn sync_role(&mut self, c: &mut Conn, r: Role) -> Result<(), Fail> {
         match self.store.folder_of(self.account, r)? {
             Some(f) => self.sync(c, f).await.or_else(lost),
@@ -405,12 +477,28 @@ impl Reader {
     async fn sync(&mut self, c: &mut Conn, folder: i64) -> Result<(), Fail> {
         let Some((name, role)) = self.store.folder(folder)? else { return Ok(()) };
         let (exists, validity) = c.select(&name).await?;
+        c.looks();
         self.store.validity(folder, validity)?;
+        self.look_through(c, folder, role, exists).await?;
+        // What was moved here should have been among those
+        for (id, message_id) in self.store.unsettled(folder)? {
+            let uid = c.find(&message_id).await?;
+            self.store.settle(id, uid)?;
+            self.say(Event::Changed);
+        }
+        Ok(())
+    }
+
+    async fn look_through(&mut self, c: &mut Conn, folder: i64, role: Role, exists: u32) -> Result<(), Fail> {
         let known: HashMap<u32, _> = self.store.uids(folder)?.into_iter().collect();
         if exists == 0 {
             if !known.is_empty() {
                 self.store.gone(folder, &known.keys().copied().collect::<Vec<_>>())?;
                 self.say(Event::Changed);
+            }
+            if self.store.floor(folder)? == 0 {
+                // All of it is known, and the first that comes is new
+                self.store.set_floor(folder, 1)?;
             }
             return Ok(());
         }
@@ -431,10 +519,19 @@ impl Reader {
                 }
                 to = from - 1;
             }
+            if lowest == u32::MAX {
+                // They went away meanwhile, or the server is confused
+                return Ok(());
+            }
             self.store.set_floor(folder, if first == 1 { 1 } else { lowest })?;
             return Ok(());
         }
         let mut now = c.marks(&format!("{floor}:*")).await?;
+        if now.is_empty() {
+            // There are some, but the server shows none: it is not to be
+            // taken to mean that all are gone
+            return Ok(());
+        }
         // "n:*" always gives the last one, though it be below
         now.retain(|(uid, _)| *uid >= floor);
         let below: Vec<u32> = known.keys().copied().filter(|u| *u < floor).collect();
@@ -490,7 +587,7 @@ impl Reader {
         if self.store.validity(folder, validity)? {
             return Ok(());
         }
-        let all = c.search(&format!("UID 1:{}", floor - 1)).await?;
+        let all = c.search(&[format!("UID 1:{}", floor - 1)]).await?;
         let some = &all[..all.len().min(PAGE as usize)];
         for part in some.chunks(75) {
             self.store.arrived(folder, &c.heads(&imap::set(part), true).await?)?;
@@ -502,7 +599,7 @@ impl Reader {
     }
 
     async fn search(&mut self, c: &mut Conn, q: &Query) -> Result<usize, Fail> {
-        let what = q.imap();
+        let mut what = q.imap();
         let mut folders: Vec<i64> = vec![];
         // Gmail has everything in one place
         let roles: &[Role] =
@@ -527,7 +624,24 @@ impl Reader {
                 self.sync(c, f).await?;
             }
             let known: HashSet<u32> = self.store.uids(f)?.into_iter().map(|(u, _)| u).collect();
-            let hits: Vec<u32> = c.search(&what).await?.into_iter().take(80).filter(|u| !known.contains(u)).collect();
+            let hits = match c.search(&what).await {
+                // Outlook looks for no other letters than those of ASCII
+                Err(Fail::No(_)) if what.len() > 1 => {
+                    let plain = q.plain().ok_or_else(|| {
+                        Fail::No(
+                            tr(
+                                "Servern kan inte söka på ord med å, ä och ö. Prova ett längre ord.",
+                                "The server cannot search for such letters. Try a longer word.",
+                            )
+                            .into(),
+                        )
+                    })?;
+                    what = plain.imap();
+                    c.search(&what).await?
+                }
+                r => r?,
+            };
+            let hits: Vec<u32> = hits.into_iter().take(80).filter(|u| !known.contains(u)).collect();
             if !hits.is_empty() {
                 self.store.arrived(f, &c.heads(&imap::set(&hits), true).await?)?;
                 found += hits.len();
@@ -576,7 +690,7 @@ impl Reader {
             }
         }
         let Some((name, _)) = self.store.folder(folder)? else { return Ok(false) };
-        if c.selected() != Some(&name) {
+        if c.selected().is_none_or(|s| s.name != name) {
             let (_, validity) = c.select(&name).await?;
             if self.store.validity(folder, validity)? {
                 return Ok(true);
@@ -620,6 +734,9 @@ impl Reader {
         let any = !v.is_empty();
         let mut look: HashSet<i64> = HashSet::new();
         for w in v {
+            if !self.store.begin(w.id)? {
+                continue;
+            }
             match self.one(c, &w).await {
                 Ok(to) => {
                     self.store.done(w.id)?;
@@ -648,17 +765,24 @@ impl Reader {
     }
 
     async fn one(&mut self, c: &mut Conn, w: &Waiting) -> Result<Option<i64>, Fail> {
-        let (folder, uid, message_id) = match &w.op {
+        let (folder, uid, message_id, then) = match &w.op {
             Op::Flag { message, .. } => match self.store.message(*message)? {
-                Some(m) => (m.folder, m.uid, m.head.message_id),
+                Some(m) => (m.folder, m.uid, m.head.message_id, 0),
                 // It is gone, and so is what was to be done
                 None => return Ok(None),
             },
-            Op::Move { from, uid, message_id, .. } | Op::Delete { from, uid, message_id } => (*from, *uid, message_id.clone()),
+            Op::Move { from, uid, message_id, validity, .. } | Op::Delete { from, uid, message_id, validity } => {
+                (*from, *uid, message_id.clone(), *validity)
+            }
         };
         let Some((name, _)) = self.store.folder(folder)? else { return Ok(None) };
-        let (_, validity) = c.select(&name).await?;
-        let anew = self.store.validity(folder, validity)?;
+        let validity = match c.selected().filter(|s| s.name == name) {
+            Some(s) => s.validity,
+            None => c.select(&name).await?.1,
+        };
+        // A number from before the server began to count again is that of
+        // another message now
+        let anew = self.store.validity(folder, validity)? || (then != 0 && then != validity);
         let uid = match uid.filter(|_| !anew) {
             Some(u) => u,
             None => c
@@ -675,6 +799,13 @@ impl Reader {
             Op::Delete { .. } => c.delete(uid).await.map(|()| None),
         }
     }
+}
+
+fn turned_off() -> &'static str {
+    tr(
+        "Outlook släpper inte in e-postprogram. Slå på det på outlook.com: Inställningar > E-post > Vidarebefordran och IMAP > ”Låt enheter och appar använda IMAP”.",
+        "Outlook does not let mail programs in. Turn it on at outlook.com: Settings > Mail > Forwarding and IMAP > “Let devices and apps use IMAP”.",
+    )
 }
 
 /// A no is not the end of the connection.
@@ -697,9 +828,12 @@ struct Sender {
     reader: UnboundedSender<Command>,
 }
 
+/// After this many times the user is told.
+const TOLD: u32 = 5;
+
 enum NotSent {
     /// It has not gone, and is tried again.
-    Later,
+    Later(String),
     /// The user has to do something, or to look.
     Stop(String),
 }
@@ -734,9 +868,18 @@ impl Sender {
                 let _ = self.reader.send(Command::Sync);
                 r
             }
-            Err(NotSent::Later) => self.store.not_sent(o.id, None),
+            Err(NotSent::Later(s)) => self.store.not_sent(o.id, None).map(|n| {
+                if n == TOLD {
+                    let to = o.built.recipients.first().cloned().unwrap_or_default();
+                    let words = tr(
+                        "Mejlet har inte gått iväg än. Kuvert fortsätter att försöka.",
+                        "The message has not gone yet. Kuvert keeps trying.",
+                    );
+                    let _ = self.events.send(Event::Refused(format!("{to}: {words} ({s})")));
+                }
+            }),
             Err(NotSent::Stop(s)) => {
-                let r = self.store.not_sent(o.id, Some(&s));
+                let r = self.store.not_sent(o.id, Some(&s)).map(|_| ());
                 let _ = self.events.send(Event::NotSent(o.id, s));
                 r
             }
@@ -755,34 +898,39 @@ impl Sender {
             Err(NotSent::Stop(_)) => self.smtp(&self.token(Some(&token)).await?).await?,
             r => r?,
         };
-        let r = smtp.send(&envelope, &o.built.raw).await;
-        smtp.abort().await;
+        // Nothing in there gives up by itself. From 20 kB a second.
+        let long = Duration::from_secs(180 + o.built.raw.len() as u64 / 20_000);
+        let Ok(r) = tokio::time::timeout(long, smtp.send(&envelope, &o.built.raw)).await else {
+            return Err(NotSent::Stop(look_in_sent()));
+        };
+        // It has gone, or not. What comes after does not change that.
+        tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(5), smtp.abort()).await });
         match r {
             Ok(_) => Ok(()),
             Err(e) if e.is_permanent() || e.is_client() => Err(NotSent::Stop(explain(&e))),
-            Err(e) if e.is_transient() => Err(NotSent::Later),
+            Err(e) if e.is_transient() => Err(NotSent::Later(explain(&e))),
             // Lost on the way: it may have come all the same
-            Err(_) => Err(NotSent::Stop(
-                tr(
-                    "Förbindelsen bröts medan mejlet skickades. Titta i Skickat innan du försöker igen.",
-                    "The connection was lost while this was being sent. Look in Sent before you try again.",
-                )
-                .into(),
-            )),
+            Err(_) => Err(NotSent::Stop(look_in_sent())),
         }
     }
 
     async fn token(&self, not: Option<&Secret>) -> Result<Secret, NotSent> {
         self.login.token(not).await.map_err(|f| match f {
-            Fail::Net(_) => NotSent::Later,
+            Fail::Net(s) => NotSent::Later(s),
             f => NotSent::Stop(f.words().into()),
         })
     }
 
-    /// Connected and logged in, or `Stop` when the server does not want it.
     async fn smtp(&self, token: &Secret) -> Result<AsyncSmtpConnection, NotSent> {
+        tokio::time::timeout(SMTP_PATIENCE, self.smtp_in(token))
+            .await
+            .unwrap_or_else(|_| Err(NotSent::Later(tr("Servern svarar inte", "The server does not answer").into())))
+    }
+
+    /// Connected and logged in, or `Stop` when the server does not want it.
+    async fn smtp_in(&self, token: &Secret) -> Result<AsyncSmtpConnection, NotSent> {
         let s = self.login.provider.endpoints().smtp;
-        let why = |e: SmtpError| if e.is_permanent() || e.is_client() { NotSent::Stop(explain(&e)) } else { NotSent::Later };
+        let why = |e: SmtpError| if e.is_permanent() || e.is_client() { NotSent::Stop(explain(&e)) } else { NotSent::Later(explain(&e)) };
         // An address without a name: what the computer is called is its own
         let me = ClientId::Ipv4(std::net::Ipv4Addr::LOCALHOST);
         let tls = TlsParameters::new(s.host.clone()).map_err(why)?;
@@ -801,6 +949,14 @@ impl Sender {
         c.auth(&[Mechanism::Xoauth2], &me).await.map_err(why)?;
         Ok(c)
     }
+}
+
+fn look_in_sent() -> String {
+    tr(
+        "Förbindelsen bröts medan mejlet skickades. Titta i Skickat innan du försöker igen.",
+        "The connection was lost while this was being sent. Look in Sent before you try again.",
+    )
+    .into()
 }
 
 fn explain(e: &SmtpError) -> String {

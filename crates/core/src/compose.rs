@@ -45,6 +45,12 @@ pub struct Draft {
     /// The message that is answered: its id, and those before it.
     pub answers: String,
     pub refs: Vec<String>,
+    /// Files of a message that is sent on: where the copy is, and in which
+    /// message and place it can be found again when the copy is gone.
+    pub carried: Vec<(PathBuf, i64, usize)>,
+    /// Written by Kuvert to get the user off a list. Whom it goes to does not
+    /// become somebody that the user knows.
+    pub robot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +151,19 @@ impl Draft {
             }
         }
         Some(d)
+    }
+
+    /// To leave a list, as the list has asked for it: to one address, with a
+    /// line that says from what. The rest of what the link may ask for could
+    /// be words in the user's mouth.
+    pub fn leave(link: &str) -> Option<Self> {
+        let d = Self::from_mailto(link)?;
+        let to = parse_list(&d.to).into_iter().map(|a| a.email).find(|a| valid(a))?;
+        let short = |s: &str| s.trim().chars().take(120).collect::<String>();
+        let subject = Some(short(&d.subject)).filter(|s| !s.is_empty()).unwrap_or_else(|| "unsubscribe".into());
+        // Some old lists only read the text: "signoff the-list"
+        let body = short(d.body.trim().lines().next().unwrap_or_default());
+        Some(Self { to, subject, body, robot: true, ..Self::default() })
     }
 
     fn people(&self) -> [Vec<Address>; 3] {
@@ -413,6 +432,16 @@ mod tests {
         assert_eq!((d.to.as_str(), d.subject.as_str(), d.cc.as_str()), ("svar@b.se", "SV: Möte", ""));
         let d = Draft::answer(Kind::Forward, &h, "text", &own);
         assert!(d.to.is_empty() && d.subject == "Fwd: SV: Möte" && d.quote_head.contains("anna@b.se") && d.answers.is_empty());
+    }
+
+    #[test]
+    fn leaving_a_list() {
+        let d = Draft::leave("mailto:bort@lista.se,b@c.se?cc=chef@d.se&bcc=x@y.se&subject=Jag%20slutar&body=signoff%20x%0D%0AMer%20text")
+            .unwrap();
+        assert_eq!((d.to.as_str(), d.cc.as_str(), d.bcc.as_str()), ("bort@lista.se", "", ""));
+        assert_eq!((d.subject.as_str(), d.body.as_str(), d.robot), ("Jag slutar", "signoff x", true));
+        assert_eq!(Draft::leave("mailto:bort@lista.se").unwrap().subject, "unsubscribe");
+        assert!(Draft::leave("mailto:?to=x").is_none());
     }
 
     #[test]

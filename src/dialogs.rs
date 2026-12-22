@@ -9,6 +9,7 @@ use cosmic::widget::{Id, button, column, container, row, text, text_input, toggl
 use kuvert_core::agent::Setup;
 use kuvert_core::compose::Draft;
 use kuvert_core::links::Doubt;
+use kuvert_core::message::Auth;
 use kuvert_core::provider::Provider;
 use kuvert_core::store::{self, Account, Role};
 use kuvert_core::{files, fuzzy, remote, sv, tr, when};
@@ -249,14 +250,16 @@ impl App {
     /// that there is. The first two only when it is certain who sent it.
     fn unsubscribe(&mut self, m: &store::Message) -> Task {
         let u = &m.head.unsubscribe;
-        if let Some(url) = u.one_click.clone() {
+        let sure = m.head.auth == Auth::Pass;
+        if let Some(url) = u.one_click.clone().filter(|_| sure) {
             return future(async move { Message::Reader(ReaderMessage::Unsubscribed(remote::unsubscribe(&url).await)) });
         }
-        if let Some(mail) = &u.mail
-            && let (Some(mut d), Some(a), Some(post)) = (Draft::from_mailto(mail), self.account_of(m.account).cloned(), self.post.clone())
+        if let (Some(d), Some(a), Some(post)) =
+            (u.mail.as_deref().and_then(Draft::leave), self.account_of(m.account).cloned(), self.post.clone())
         {
-            if d.subject.trim().is_empty() {
-                d.subject = "unsubscribe".into();
+            if !sure {
+                // The user sees it first, and sends it or not
+                return self.edit(a.id, d, None);
             }
             return blocking(
                 move || {
@@ -268,7 +271,7 @@ impl App {
                 |r| Message::Reader(ReaderMessage::Unsubscribed(r)),
             );
         }
-        match &u.web {
+        match u.web.as_ref().or(u.one_click.as_ref()) {
             Some(w) => crate::app::message(Message::Reader(ReaderMessage::Link(w.clone(), String::new()))),
             None => Task::none(),
         }
@@ -381,18 +384,31 @@ impl App {
                 (c.push(r).into(), 560.0)
             }
             Dialog::RiskyFile(_, _, name) => {
-                let kind = files::mime(name);
-                let words = if sv() {
-                    format!(
-                        "{name} ({kind}) är ett program eller kan starta ett. Kuvert öppnar inte sådana. Du kan spara filen, men öppna den bara om du väntade dig den och vet vem den kommer från."
-                    )
-                } else {
-                    format!(
-                        "{name} ({kind}) is a program or can start one. Kuvert does not open such files. You can save it, but only open it if you expected it and know who it is from."
-                    )
+                let risky = files::risky(name);
+                let words = match (risky, sv()) {
+                    (true, true) => format!(
+                        "{name} är ett program eller kan starta ett. Kuvert öppnar inte sådana. Du kan spara filen, men öppna den bara om du väntade dig den och vet vem den kommer från."
+                    ),
+                    (true, false) => format!(
+                        "{name} is a program or can start one. Kuvert does not open such files. You can save it, but only open it if you expected it and know who it is from."
+                    ),
+                    (false, true) => format!("Kuvert känner inte igen filer som {name} och öppnar dem inte härifrån. Du kan spara filen."),
+                    (false, false) => {
+                        format!("Kuvert does not know files like {name}, and does not open them from here. You can save the file.")
+                    }
                 };
                 (
-                    question(look, tr("Filen kan vara farlig", "The file may be dangerous"), words, tr("Spara ändå", "Save anyway"), true),
+                    if risky {
+                        question(
+                            look,
+                            tr("Filen kan vara farlig", "The file may be dangerous"),
+                            words,
+                            tr("Spara ändå", "Save anyway"),
+                            true,
+                        )
+                    } else {
+                        question(look, tr("Okänd sorts fil", "Unknown kind of file"), words, tr("Spara", "Save"), false)
+                    },
                     480.0,
                 )
             }
@@ -408,24 +424,32 @@ impl App {
             Dialog::Unsubscribe(m) => {
                 let u = &m.head.unsubscribe;
                 let from = m.head.from.short();
-                let how = if u.one_click.is_some() {
-                    tr(
+                let sure = m.head.auth == Auth::Pass;
+                let how = match u.mail.as_deref().and_then(Draft::leave) {
+                    _ if sure && u.one_click.is_some() => tr(
                         "Kuvert ber avsändarens server att sluta. Avsändaren får veta att adressen används.",
                         "Kuvert asks the sender's server to stop. The sender gets to know that the address is in use.",
                     )
-                } else if u.mail.is_some() {
-                    tr(
-                        "Kuvert skickar ett mejl från dig som ber avsändaren att sluta.",
-                        "Kuvert sends a message from you that asks the sender to stop.",
+                    .to_string(),
+                    Some(d) if sure && sv() => {
+                        format!("Kuvert skickar ett mejl från dig till {} med ämnet ”{}”, som ber avsändaren att sluta.", d.to, d.subject)
+                    }
+                    Some(d) if sure => {
+                        format!("Kuvert sends a message from you to {} with the subject “{}”, that asks the sender to stop.", d.to, d.subject)
+                    }
+                    Some(_) => tr(
+                        "Det är inte säkert vem som har skickat mejlet. Du får se svaret innan det skickas. Är det skräppost är det bättre att markera det som skräp: då får avsändaren inte veta att adressen används.",
+                        "It is not certain who sent the message. You get to see the answer before it is sent. If it is spam, it is better to mark it as such: then the sender does not get to know that the address is in use.",
                     )
-                } else {
-                    tr(
+                    .into(),
+                    None => tr(
                         "Avsändaren har en sida för det, som öppnas i webbläsaren.",
                         "The sender has a page for it, which opens in the browser.",
                     )
+                    .into(),
                 };
                 let head = if sv() { format!("Avanmäla från {from}?") } else { format!("Unsubscribe from {from}?") };
-                (question(look, &head, how.into(), tr("Avanmäl", "Unsubscribe"), false), 460.0)
+                (question(look, &head, how, tr("Avanmäl", "Unsubscribe"), false), 460.0)
             }
             Dialog::SendAnyway(doubts, at) => {
                 let mut c = column::with_capacity(4).push(title(tr("Skicka ändå?", "Send anyway?"))).spacing(12);

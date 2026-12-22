@@ -140,6 +140,11 @@ pub fn imap_day(t: i64) -> String {
     format!("{}-{}-{}", d.day(), EN[d.month() as usize - 1], d.year())
 }
 
+/// "17-Jul-1996 02:44:25 -0700", as a mail server writes it.
+pub fn from_imap(s: &str) -> Option<i64> {
+    jiff::fmt::strtime::parse("%d-%b-%Y %H:%M:%S %z", s.trim()).ok()?.to_timestamp().ok().map(|t| t.as_second())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +170,13 @@ mod tests {
             let v = later_from(&now);
             assert!(v.len() >= 3 && v.iter().all(|(_, t)| *t > now.timestamp().as_second()), "{s}");
         }
+    }
+
+    #[test]
+    fn from_the_server() {
+        assert_eq!(from_imap("17-Jul-1996 02:44:25 -0700"), Some(837_596_665));
+        assert_eq!(from_imap(" 1-Jan-1970 01:00:00 +0100"), Some(0));
+        assert_eq!(from_imap("x"), None);
     }
 
     #[test]

@@ -65,15 +65,27 @@ pub fn http() -> Result<reqwest::Client, String> {
 impl Login {
     pub async fn start(provider: Provider, client: Client, hint: Option<&str>) -> Result<Self, String> {
         let ends = provider.endpoints();
-        let first = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| e.to_string())?;
-        let port = first.local_addr().map_err(|e| e.to_string())?.port();
-        let mut listeners = vec![first];
-        // "localhost" may be either of them, and the browser chooses
-        if ends.redirect_host == "localhost"
-            && let Ok(l) = TcpListener::bind(("::1", port)).await
-        {
-            listeners.push(l);
+        let mut listeners = vec![];
+        for _ in 0..10 {
+            let first = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| e.to_string())?;
+            let port = first.local_addr().map_err(|e| e.to_string())?.port();
+            listeners = vec![first];
+            if ends.redirect_host != "localhost" {
+                break;
+            }
+            // "localhost" may be either of them, and the browser chooses. If
+            // somebody else has the other one, another number is taken.
+            match TcpListener::bind(("::1", port)).await {
+                Ok(l) => listeners.push(l),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    listeners.clear();
+                    continue;
+                }
+                Err(_) => {}
+            }
+            break;
         }
+        let port = listeners.first().ok_or("localhost")?.local_addr().map_err(|e| e.to_string())?.port();
         let redirect = format!("http://{}:{port}", ends.redirect_host);
         let verifier = Zeroizing::new(B64.encode(random::<48>()?));
         let (state, nonce) = (B64.encode(random::<24>()?), B64.encode(random::<24>()?));

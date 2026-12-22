@@ -13,7 +13,8 @@ use url::{Host, Url};
 use crate::{links, tr};
 
 const MAX_PICTURE: usize = 12_000_000;
-const MAX_ALL: usize = 60_000_000;
+/// Of pictures as they lie in the memory, for one letter.
+pub const MAX_ALL: usize = 200_000_000;
 const MAX_SIDE: u32 = 1600;
 const MAX_REDIRECTS: usize = 5;
 
@@ -57,6 +58,8 @@ fn client() -> Result<reqwest::Client, String> {
         .dns_resolver(Arc::new(Public))
         .redirect(follow)
         .referer(false)
+        // One would look up the names itself, and `Public` would not be asked
+        .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(25))
         // The same for everybody: neither the program nor its version
@@ -106,15 +109,14 @@ pub async fn pictures(urls: Vec<String>) -> Result<Vec<(String, Picture)>, Strin
             let http = http.clone();
             async move {
                 let data = picture(&http, &u).await?;
-                let size = data.len();
                 let p = tokio::task::spawn_blocking(move || decode(&data)).await.ok()??;
-                Some((u, p, size))
+                Some((u, p))
             }
         })
         .buffered(6);
     while let Some(p) = all.next().await {
-        if let Some((u, p, size)) = p {
-            let Some(l) = left.checked_sub(size) else { break };
+        if let Some((u, p)) = p {
+            let Some(l) = left.checked_sub(p.rgba.len()) else { break };
             left = l;
             got.push((u, p));
         }

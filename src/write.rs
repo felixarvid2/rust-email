@@ -58,7 +58,7 @@ pub enum WriteMessage {
     Send(Option<i64>),
     /// The user has seen what there is to doubt.
     SendAnyway(Option<i64>),
-    Queued(Result<i64, String>, Option<i64>),
+    Queued(u64, Result<i64, String>, Option<i64>),
     Close,
     Discard,
     Ready(Box<Draft>, i64),
@@ -70,6 +70,7 @@ pub enum WriteMessage {
 }
 
 pub struct Writing {
+    id: u64,
     pub account: i64,
     pub draft: Draft,
     pub body: text_editor::Content<cosmic::Renderer>,
@@ -88,6 +89,20 @@ pub struct Writing {
     pub wish: String,
     /// The agent is writing.
     pub busy: bool,
+}
+
+/// The files of a message that is sent on are copies that are gone when the
+/// session ends, but the message is still there.
+fn again(store: &kuvert_core::store::Store, d: &mut Draft) {
+    for (path, id, index) in &mut d.carried {
+        let Some(old) = d.files.iter_mut().find(|p| *p == path && !p.exists()) else { continue };
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let raw = store.body(*id).ok().flatten().unwrap_or_default();
+        if let Some(p) = kuvert_core::message::attachment(&raw, *index).and_then(|b| files::temporary(&name, &b).ok()) {
+            old.clone_from(&p);
+            *path = p;
+        }
+    }
 }
 
 impl Writing {
@@ -216,8 +231,12 @@ impl App {
     }
 
     /// Opens a draft, and puts away the one that is open.
-    pub fn edit(&mut self, account: i64, draft: Draft, saved: Option<i64>) -> Task {
+    pub fn edit(&mut self, account: i64, mut draft: Draft, saved: Option<i64>) -> Task {
         let away = self.put_away();
+        if let Some(post) = &self.post {
+            again(&post.store, &mut draft);
+        }
+        let id = self.id();
         self.overlay = None;
         self.menu = None;
         let focus = if draft.to.trim().is_empty() {
@@ -229,6 +248,7 @@ impl App {
         };
         let more = !draft.cc.trim().is_empty() || !draft.bcc.trim().is_empty();
         self.writing = Some(Writing {
+            id,
             account,
             body: text_editor::Content::with_text(&draft.body),
             draft,
@@ -277,6 +297,7 @@ impl App {
                 let raw = post.store.body(id).ok().flatten().unwrap_or_default();
                 for a in all {
                     if let Some(p) = kuvert_core::message::attachment(&raw, a.index).and_then(|b| files::temporary(&a.name, &b).ok()) {
+                        d.carried.push((p.clone(), id, a.index));
                         d.files.push(p);
                     }
                 }
@@ -330,6 +351,9 @@ impl App {
     pub fn write_update(&mut self, m: WriteMessage) -> Task {
         if let WriteMessage::Ready(d, a) = m {
             return self.edit(a, *d, None);
+        }
+        if let WriteMessage::Queued(which, r, at) = m {
+            return self.queued(which, r, at);
         }
         let Some(w) = &mut self.writing else { return Task::none() };
         match m {
@@ -467,25 +491,6 @@ impl App {
                 self.overlay = None;
                 self.send(at)
             }
-            WriteMessage::Queued(r, at) => {
-                w.sending = false;
-                let id = match r {
-                    Ok(id) => id,
-                    Err(e) => return self.toast(e, None, 10),
-                };
-                self.writing = None;
-                let words = match at {
-                    Some(t) if sv() => format!("Skickas {}", when::long(t)),
-                    Some(t) => format!("Will be sent {}", when::long(t)),
-                    None => tr("Skickar …", "Sending …").into(),
-                };
-                let seconds = if at.is_some() { 6 } else { u64::from(self.config.undo_seconds) };
-                let t = self.refresh();
-                if seconds == 0 {
-                    return t;
-                }
-                Task::batch([t, self.toast(words, Some(Undo::Send(id)), seconds)])
-            }
             WriteMessage::Close => self.put_away(),
             WriteMessage::Discard => {
                 let saved = w.saved;
@@ -519,8 +524,42 @@ impl App {
                 }
                 self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Rewrite(t, words)))
             }
-            WriteMessage::Ready(..) => Task::none(),
+            WriteMessage::Ready(..) | WriteMessage::Queued(..) => Task::none(),
         }
+    }
+
+    /// A message has been made ready to go, or could not be. The user may have
+    /// left it by then, and begun with another.
+    fn queued(&mut self, which: u64, r: Result<i64, String>, at: Option<i64>) -> Task {
+        let here = self.writing.as_mut().filter(|w| w.id == which);
+        let id = match (r, here) {
+            (Ok(id), here) => {
+                if here.is_some() {
+                    self.writing = None;
+                }
+                id
+            }
+            (Err(e), Some(w)) => {
+                w.sending = false;
+                return self.toast(e, None, 10);
+            }
+            (Err(e), None) => {
+                let kept = tr("Mejlet skickades inte. Det ligger bland utkasten.", "The message was not sent. It is among the drafts.");
+                let t = self.refresh();
+                return Task::batch([t, self.toast(format!("{kept} {e}"), None, 15)]);
+            }
+        };
+        let words = match at {
+            Some(t) if sv() => format!("Skickas {}", when::long(t)),
+            Some(t) => format!("Will be sent {}", when::long(t)),
+            None => tr("Skickar …", "Sending …").into(),
+        };
+        let seconds = if at.is_some() { 6 } else { u64::from(self.config.undo_seconds) };
+        let t = self.refresh();
+        if seconds == 0 {
+            return t;
+        }
+        Task::batch([t, self.toast(words, Some(Undo::Send(id)), seconds)])
     }
 
     fn paste(&mut self, s: String) -> Task {
@@ -541,6 +580,13 @@ impl App {
         if w.sending {
             return Task::none();
         }
+        // First to the disk: something may go wrong on the way
+        w.turn += 1;
+        if let Err(e) = self.keep() {
+            return self.say(e);
+        }
+        let Some(w) = &mut self.writing else { return Task::none() };
+        let which = w.id;
         w.sending = true;
         let (draft, account, saved) = (w.now(), w.account, w.saved);
         let wait = i64::from(self.config.undo_seconds);
@@ -554,7 +600,7 @@ impl App {
                 post.work([account]);
                 Ok(id)
             },
-            move |r| say(WriteMessage::Queued(r, at)),
+            move |r| say(WriteMessage::Queued(which, r, at)),
         )
     }
 

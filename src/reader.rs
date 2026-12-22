@@ -14,7 +14,7 @@ use cosmic::widget::{Id, button, column, container, mouse_area, popover, row, te
 use kuvert_core::address::Address;
 use kuvert_core::compose::{self, Draft};
 use kuvert_core::engine::Command;
-use kuvert_core::html::{Block, Kind, Source, Span};
+use kuvert_core::html::{self, Block, Kind, Source, Span};
 use kuvert_core::message::{self, Attachment, Auth, Body, Category};
 use kuvert_core::store::{self, Role, Store};
 use kuvert_core::trust::{Level, Note};
@@ -85,6 +85,8 @@ pub struct Letter {
 pub struct Read {
     pub body: Body,
     pub notes: Vec<Note>,
+    /// Its first words, for when it is folded.
+    preview: String,
     /// Those that came with it, by the number of their block.
     pictures: HashMap<usize, Picture>,
 }
@@ -136,23 +138,34 @@ fn say(m: ReaderMessage) -> Message {
     Message::Reader(m)
 }
 
-fn read_one(store: &Store, m: &store::Message) -> Option<Read> {
+/// `room`: how much of the memory the pictures of the conversation may take.
+fn read_one(store: &Store, m: &store::Message, room: &mut usize) -> Option<Read> {
     let raw = store.body(m.id).ok().flatten()?;
     let body = message::body(&raw);
     let known = store.known(m).unwrap_or_default();
     let notes = trust::notes(&m.head, &known, &body.page.links(), &body.attachments);
-    let mut pictures = HashMap::new();
+    let mut pictures: HashMap<usize, Picture> = HashMap::new();
+    // One picture can stand in many places, and is only made ready once
+    let mut named: HashMap<&str, Option<Picture>> = HashMap::new();
+    let mut decode = |d: &[u8]| {
+        let p = Some(d).filter(|_| *room > 0).and_then(remote::decode)?;
+        *room = room.checked_sub(p.rgba.len())?;
+        Some(Picture::from(p))
+    };
     for (i, b) in body.page.blocks.iter().enumerate() {
-        let data = match b {
-            Block::Image { source: Source::Data(d), .. } => Some(d),
-            Block::Image { source: Source::Cid(c), .. } => body.pictures.iter().find(|(n, _)| n == c).map(|(_, d)| d),
+        let p = match b {
+            Block::Image { source: Source::Data(d), .. } => decode(d),
+            Block::Image { source: Source::Cid(c), .. } => {
+                named.entry(c).or_insert_with(|| body.pictures.iter().find(|(n, _)| n == c).and_then(|(_, d)| decode(d))).clone()
+            }
             _ => None,
         };
-        if let Some(p) = data.filter(|_| pictures.len() < 40).and_then(|d| remote::decode(d)) {
-            pictures.insert(i, p.into());
+        if let Some(p) = p {
+            pictures.insert(i, p);
         }
     }
-    Some(Read { body, notes, pictures })
+    let preview = message::preview(&body.page);
+    Some(Read { body, notes, preview, pictures })
 }
 
 impl App {
@@ -165,13 +178,16 @@ impl App {
             let mut all = post.store.thread(thread)?;
             all.drain(..all.len().saturating_sub(MOST));
             let mut v = Vec::with_capacity(all.len());
-            for m in all {
-                let read = if have.contains(&m.id) { None } else { read_one(&post.store, &m).map(Arc::new) };
+            let mut room = remote::MAX_ALL;
+            // The newest first, if there is not room for all
+            for m in all.into_iter().rev() {
+                let read = if have.contains(&m.id) { None } else { read_one(&post.store, &m, &mut room).map(Arc::new) };
                 if read.is_none() && !have.contains(&m.id) {
                     post.job(Job::Tell(m.account, Command::Body(m.id)));
                 }
                 v.push(ReadLetter { m, read });
             }
+            v.reverse();
             Ok(v)
         };
         blocking(work, move |r| Message::Read(thread, r))
@@ -308,8 +324,8 @@ impl App {
             ReaderMessage::OpenFile(id, i) => {
                 let Some((_, Some(r))) = find(self, id) else { return Task::none() };
                 let Some(a) = r.body.attachments.iter().find(|a| a.index == i).cloned() else { return Task::none() };
-                if files::risky(&a.name) {
-                    return self.ask(Dialog::RiskyFile(id, i, a.name));
+                if !files::opens(&a.name) {
+                    return self.ask(Dialog::RiskyFile(id, i, files::safe_name(&a.name)));
                 }
                 blocking(
                     move || {
@@ -400,11 +416,11 @@ impl App {
         }
         let to = links::without_tracking(&links::unwrapped(&u).unwrap_or(u));
         let doubts = links::doubts(&to, words);
-        let suspect = self.open.as_ref().is_some_and(|c| {
-            c.letters
-                .iter()
-                .any(|l| l.m.role == Role::Junk || l.read.as_ref().is_some_and(|r| r.notes.iter().any(|n| n.level == Level::Danger)))
-        });
+        let odd = |n: &trust::Note| n.level == Level::Danger || n.link;
+        let suspect = self
+            .open
+            .as_ref()
+            .is_some_and(|c| c.letters.iter().any(|l| l.m.role == Role::Junk || l.read.as_ref().is_some_and(|r| r.notes.iter().any(odd))));
         if doubts.is_empty() && !suspect {
             return match launch(to.as_str()) {
                 Ok(()) => Task::none(),
@@ -567,6 +583,8 @@ impl App {
         let (h, id) = (&l.m.head, l.m.id);
         // Who, to whom and when
         let name = line(h.from.short()).font(cosmic::font::semibold()).size(15.0).width(Length::Shrink);
+        // However long it is, the address is seen beside it
+        let name = container(name).max_width(340.0);
         let address = small(if h.from.name.is_empty() { "" } else { h.from.email.as_str() }).class(color(look.dim)).width(Length::Fill);
         let who = row::with_capacity(2).push(name).push(address).spacing(8).align_y(Vertical::Center);
         let own = self.own();
@@ -767,7 +785,7 @@ fn card<'a>(look: Look, c: cosmic::widget::Column<'a, Message, cosmic::Theme>) -
 /// A message of which only a line is shown.
 fn closed(look: Look, l: &Letter) -> Element<'_, Message> {
     let h = &l.m.head;
-    let words = l.read.as_ref().map(|r| message::preview(&r.body.page)).unwrap_or_default();
+    let words = l.read.as_ref().map_or("", |r| r.preview.as_str());
     let r = row::with_capacity(4)
         .push(art::face(look, &h.from.name, &h.from.email, 28.0))
         .push(line(h.from.short()).font(cosmic::font::semibold()).width(150.0))
@@ -984,7 +1002,7 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize) -> Element<'a, Me
                 Kind::Pre => (13.0, false),
                 _ => (15.0, false),
             };
-            let made: Vec<_> = spans.iter().map(|s| piece(look, s, heavy, *kind == Kind::Pre)).collect();
+            let made: Vec<_> = (0..spans.len()).map(|i| piece(look, spans, i, heavy, *kind == Kind::Pre)).collect();
             let t = rich_text(made)
                 .size(size)
                 .line_height(1.5)
@@ -1005,7 +1023,8 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize) -> Element<'a, Me
     }
 }
 
-fn piece(look: Look, s: &Span, heavy: bool, pre: bool) -> cosmic::iced::advanced::text::Span<'_, Link, Font> {
+fn piece(look: Look, all: &[Span], i: usize, heavy: bool, pre: bool) -> cosmic::iced::advanced::text::Span<'_, Link, Font> {
+    let s = &all[i];
     let mut f = if pre || s.code { cosmic::font::mono() } else { cosmic::font::default() };
     if s.bold || heavy {
         f.weight = font::Weight::Semibold;
@@ -1015,7 +1034,7 @@ fn piece(look: Look, s: &Span, heavy: bool, pre: bool) -> cosmic::iced::advanced
     }
     let mut p = span(s.text.as_str()).font(f).strikethrough(s.strike).color_maybe(s.link.as_ref().map(|_| look.accent_text));
     if let Some(u) = &s.link {
-        p = p.link((u.clone(), s.text.clone())).underline(true);
+        p = p.link((u.clone(), html::link_words(all, i))).underline(true);
     }
     p
 }

@@ -29,18 +29,39 @@ pub fn safe_name(name: &str) -> String {
     if end.is_empty() { stem[..n].into() } else { format!("{}.{end}", &stem[..n]) }
 }
 
+/// By the name that it is given on the disk, which is what other programs
+/// go by.
+fn ending(name: &str) -> String {
+    let name = safe_name(name).to_lowercase();
+    name.rsplit_once('.').map(|(_, e)| e.trim().to_string()).unwrap_or_default()
+}
+
+/// What can be opened from here. Anything else is only saved: another
+/// program may look inside it, and find that it is something to run.
+pub fn opens(name: &str) -> bool {
+    const ENDS: [&str; 55] = [
+        "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "txt", "log", "md", "csv", "tsv", "ics",
+        "vcf", "eml", "odt", "ods", "odp", "odg", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "zip", "7z", "tar", "gz",
+        "tgz", "bz2", "xz", "rar", "zst", "mp3", "m4a", "ogg", "opus", "flac", "wav", "aac", "mp4", "m4v", "mov", "mkv", "webm", "avi",
+        "gpx",
+    ];
+    ENDS.contains(&ending(name).as_str())
+}
+
 /// Programs, and files that can start one.
 pub fn risky(name: &str) -> bool {
-    const ENDS: [&str; 62] = [
+    const ENDS: [&str; 88] = [
         "appimage",
         "apk",
         "app",
         "bash",
         "bat",
+        "bin",
         "chm",
         "cmd",
         "com",
         "cpl",
+        "csh",
         "deb",
         "desktop",
         "dll",
@@ -48,7 +69,10 @@ pub fn risky(name: &str) -> bool {
         "docm",
         "dotm",
         "exe",
+        "fish",
+        "flatpak",
         "flatpakref",
+        "flatpakrepo",
         "gadget",
         "hta",
         "htm",
@@ -60,20 +84,30 @@ pub fn risky(name: &str) -> bool {
         "jnlp",
         "js",
         "jse",
+        "ksh",
         "lnk",
+        "lua",
+        "mht",
         "mhtml",
+        "mjs",
         "msc",
         "msi",
         "msix",
         "msp",
         "one",
+        "php",
         "pif",
         "pl",
         "potm",
         "ppam",
+        "ppsm",
         "pptm",
         "ps1",
+        "psm1",
         "py",
+        "pyc",
+        "pyw",
+        "pyz",
         "rb",
         "reg",
         "rpm",
@@ -83,20 +117,30 @@ pub fn risky(name: &str) -> bool {
         "service",
         "sh",
         "shtml",
+        "sldm",
+        "snap",
         "so",
         "svg",
+        "svgz",
         "url",
+        "vb",
         "vbe",
         "vbs",
         "vhd",
         "vhdx",
         "wsf",
+        "wsh",
+        "xht",
         "xhtml",
+        "xla",
         "xlam",
+        "xll",
+        "xlsb",
         "xlsm",
+        "xltm",
+        "zsh",
     ];
-    let name = clean(name).to_lowercase();
-    name.trim_end_matches(['.', ' ']).rsplit_once('.').is_some_and(|(_, e)| ENDS.contains(&e))
+    ENDS.contains(&ending(name).as_str())
 }
 
 fn downloads() -> PathBuf {
@@ -148,7 +192,8 @@ pub fn temporary(name: &str, data: &[u8]) -> Result<PathBuf, String> {
 
 /// What is left of the copies.
 pub fn sweep() {
-    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()) {
+    let session = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir());
+    for d in session.into_iter().chain([crate::config::data_dir()]) {
         let _ = std::fs::remove_dir_all(d.join("kuvert"));
     }
 }
@@ -194,12 +239,16 @@ mod tests {
 
     #[test]
     fn what_can_start_something() {
-        for bad in ["a.exe", "faktura.pdf.js", "X.DESKTOP", "a.sh ", "rapport.docm", "a.html"] {
+        for bad in ["a.exe", "faktura.pdf.js", "X.DESKTOP", "a.sh ", "rapport.docm", "a.html", "a.html_", "a.jar?", "x.desktop/", "a.mht"] {
             assert!(risky(bad), "{bad}");
         }
         for good in ["a.pdf", "bild.png", "a", "exe", "a.docx"] {
             assert!(!risky(good), "{good}");
         }
+        // Cut in the middle, the name ends in something else
+        let long = format!("{}.html{}", "a".repeat(155), "x".repeat(40));
+        assert!(safe_name(&long).ends_with(".html") && risky(&long));
+        assert!(opens("Räkning.PDF") && opens("a.docx") && !opens("Faktura") && !opens("a.pdf.exe") && !opens("a.okänd"));
     }
 
     #[test]

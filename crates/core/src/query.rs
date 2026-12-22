@@ -87,34 +87,60 @@ impl Query {
         (!v.is_empty()).then(|| v.join(" AND "))
     }
 
-    /// The same for the mail server.
-    pub fn imap(&self) -> String {
-        let quote = |s: &str| {
-            format!("\"{}\"", s.chars().filter(|c| !c.is_control()).collect::<String>().replace('\\', "\\\\").replace('"', "\\\""))
+    /// The same for the mail server. Each word with other letters than ASCII
+    /// ends one part with how long it is, and begins the next.
+    pub fn imap(&self) -> Vec<String> {
+        let mut parts = vec![String::new()];
+        let mut add = |s: &str, word: Option<&str>| {
+            let last = parts.last_mut().expect("never empty");
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(s);
+            let Some(w) = word else { return };
+            let w: String = w.chars().filter(|c| !c.is_control()).collect();
+            if w.is_ascii() {
+                last.push_str(&format!(" \"{}\"", w.replace('\\', "\\\\").replace('"', "\\\"")));
+            } else {
+                last.push_str(&format!(" {{{}}}", w.len()));
+                parts.push(w);
+            }
         };
-        let mut v: Vec<String> = vec![];
         for (k, words) in [("TEXT", &self.words), ("FROM", &self.from), ("TO", &self.to), ("SUBJECT", &self.subject)] {
-            v.extend(words.iter().map(|w| format!("{k} {}", quote(w))));
+            words.iter().for_each(|w| add(k, Some(w)));
         }
         match self.unread {
-            Some(true) => v.push("UNSEEN".into()),
-            Some(false) => v.push("SEEN".into()),
+            Some(true) => add("UNSEEN", None),
+            Some(false) => add("SEEN", None),
             None => {}
         }
         if self.starred {
-            v.push("FLAGGED".into());
+            add("FLAGGED", None);
         }
         if let Some(t) = self.after {
-            v.push(format!("SINCE {}", when::imap_day(t)));
+            add(&format!("SINCE {}", when::imap_day(t)), None);
         }
         if let Some(t) = self.before {
-            v.push(format!("BEFORE {}", when::imap_day(t)));
+            add(&format!("BEFORE {}", when::imap_day(t)), None);
         }
-        if v.is_empty() {
-            v.push("ALL".into());
+        if parts == [""] {
+            parts[0].push_str("ALL");
         }
-        let s = v.join(" ");
-        if s.is_ascii() { s } else { format!("CHARSET UTF-8 {s}") }
+        parts
+    }
+
+    /// For a server that only knows ASCII, as Outlook's: the longest piece of
+    /// each word that it can look for. That finds more than what was asked
+    /// for, and the rest is told apart here. None when nothing is left.
+    pub fn plain(&self) -> Option<Self> {
+        let less = |words: &[String]| -> Vec<String> {
+            words
+                .iter()
+                .filter_map(|w| w.split(|c: char| !c.is_ascii()).max_by_key(|p| p.len()).filter(|p| p.trim().len() > 2).map(String::from))
+                .collect()
+        };
+        let q = Self { words: less(&self.words), from: less(&self.from), to: less(&self.to), subject: less(&self.subject), ..self.clone() };
+        [&q.words, &q.from, &q.to, &q.subject].iter().any(|v| !v.is_empty()).then_some(q)
     }
 }
 
@@ -137,8 +163,11 @@ mod tests {
         assert_eq!(q.fts().unwrap(), "\"ab OR NEAR från x ämne hej då\"*");
         assert_eq!(Query::parse("ämne:hej-då").fts().unwrap(), "subject:\"hej då\"*");
         assert!(Query::parse("***").fts().is_none());
-        assert_eq!(Query::parse("a\\ är:oläst").imap(), "TEXT \"a\\\\\" UNSEEN");
-        assert!(Query::parse("möte").imap().starts_with("CHARSET UTF-8 TEXT"));
-        assert!(!Query::parse("a\r\nb:x").imap().contains('\n'));
+        assert_eq!(Query::parse("a\\ är:oläst").imap(), ["TEXT \"a\\\\\" UNSEEN"]);
+        assert_eq!(Query::parse("möte ab från:åsa är:läst").imap(), ["TEXT {5}", "möte TEXT \"ab\" FROM {4}", "åsa SEEN"]);
+        assert_eq!(Query::parse("har:bilaga").imap(), ["ALL"]);
+        assert!(!Query::parse("a\r\nb:x").imap().concat().contains('\n'));
+        assert_eq!(Query::parse("segelbåten möte").plain().unwrap().imap(), ["TEXT \"segelb\""]);
+        assert!(Query::parse("möte").plain().is_none());
     }
 }

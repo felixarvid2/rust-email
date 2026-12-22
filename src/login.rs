@@ -45,6 +45,8 @@ enum Step {
 
 #[derive(Default)]
 pub struct LoginPage {
+    /// The account that is to log in again.
+    expected: Option<String>,
     step: Step,
     turn: u64,
     id: String,
@@ -108,6 +110,7 @@ impl App {
         let id = self.id();
         let Some(l) = &mut self.login else { return Task::none() };
         l.trouble = None;
+        l.expected.clone_from(&hint);
         let Some(client) = client else {
             l.step = Step::Setup(p);
             return Task::none();
@@ -199,6 +202,21 @@ impl App {
                         return Task::none();
                     }
                 };
+                // Whoever is logged in to the browser may be somebody else
+                if let (Some(w), Some(e)) = (&who, &l.expected)
+                    && !w.email.eq_ignore_ascii_case(e)
+                {
+                    let words = if sv() {
+                        format!("Du loggade in som {}, men det var {e} som skulle logga in igen. Välj det kontot i webbläsaren.", w.email)
+                    } else {
+                        format!(
+                            "You logged in as {}, but it was {e} that was to log in again. Choose that account in the browser.",
+                            w.email
+                        )
+                    };
+                    l.failed(words);
+                    return Task::none();
+                }
                 if let (Some(who), Some(post)) = (who, &self.post)
                     && let Some(c) = who.provider.client(&self.config)
                 {

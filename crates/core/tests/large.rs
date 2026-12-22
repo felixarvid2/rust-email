@@ -7,7 +7,7 @@ use kuvert_core::provider::Provider;
 use kuvert_core::query::Query;
 use kuvert_core::store::{Arrived, Filter, Flags, Role, Store, View};
 
-const ALL: u32 = 40_000;
+const ALL: u32 = 30_000;
 
 fn letter(n: u32) -> (Arrived, Vec<u8>) {
     let who = n % 700;

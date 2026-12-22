@@ -1,22 +1,31 @@
 //! One connection to a mail server for reading. Always over TLS, and always
 //! logged in with a token (XOAUTH2), never with a password.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use async_imap::types::{Fetch, Flag, NameAttribute};
+use async_imap::imap_proto::{
+    AttributeValue, Capability, MailboxDatum, NameAttribute, Outcome, Response, ResponseCode, Status, StatusAttribute,
+};
 use async_imap::{Authenticator, Client, Session};
-use futures::{Stream, StreamExt as _};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::provider::{Security, Server};
+use crate::provider::{Provider, Security, Server};
 use crate::secrets::Secret;
 use crate::store::{Arrived, Flags, Role};
 use crate::tr;
 
 const PATIENCE: Duration = Duration::from_secs(60);
+/// To end a wait. A connection that has died while the computer slept should
+/// not take a minute to be found out.
+const SHORT: Duration = Duration::from_secs(10);
 
 /// What is needed to show a message in the list, sort it and judge it.
 /// RECEIVED carries the server's own marks, which tell messages apart.
@@ -52,11 +61,15 @@ fn away() -> Fail {
     Fail::Net(tr("Ingen kontakt med e-postservern", "No contact with the mail server").into())
 }
 
+fn short(s: &str) -> String {
+    crate::address::clean(s).chars().take(200).collect()
+}
+
 impl From<async_imap::error::Error> for Fail {
     fn from(e: async_imap::error::Error) -> Self {
         use async_imap::error::Error;
         match e {
-            Error::No(s) | Error::Bad(s) => Self::No(crate::address::clean(&s).chars().take(200).collect()),
+            Error::No(s) | Error::Bad(s) => Self::No(short(&s)),
             Error::Validate(e) => Self::No(e.to_string()),
             _ => away(),
         }
@@ -70,14 +83,53 @@ async fn within<T, E: Into<Fail>>(f: impl Future<Output = Result<T, E>>) -> Resu
     }
 }
 
-/// Everything in a stream, as long as it keeps coming.
-async fn all<T>(s: impl Stream<Item = async_imap::error::Result<T>>) -> Result<Vec<T>, Fail> {
-    let mut s = std::pin::pin!(s);
-    let mut v = vec![];
-    while let Some(r) = tokio::time::timeout(PATIENCE, s.next()).await.map_err(|_| away())? {
-        v.push(r?);
+/// For as long as something comes. A large message on a slow line can take
+/// many minutes, and is not to be begun with again and again.
+async fn while_it_comes<T>(come: &AtomicU64, patience: Duration, f: impl Future<Output = T>) -> Result<T, Fail> {
+    let mut f = std::pin::pin!(f);
+    let mut last = come.load(Ordering::Relaxed);
+    loop {
+        tokio::select! {
+            r = &mut f => return Ok(r),
+            () = tokio::time::sleep(patience) => {
+                let now = come.load(Ordering::Relaxed);
+                if now == last {
+                    return Err(away());
+                }
+                last = now;
+            }
+        }
     }
-    Ok(v)
+}
+
+/// Counts what comes.
+#[derive(Debug)]
+struct Counted {
+    inner: Wire,
+    come: Arc<AtomicU64>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(mut self: Pin<&mut Self>, c: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = b.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(c, b);
+        self.come.fetch_add((b.filled().len() - before) as u64, Ordering::Relaxed);
+        r
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(mut self: Pin<&mut Self>, c: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(c, b)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, c: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(c)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, c: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(c)
+    }
 }
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Debug + Send {}
@@ -143,126 +195,263 @@ impl Authenticator for Token<'_> {
 }
 
 pub struct Conn {
-    /// None while it is being waited on, and after a failure there.
-    session: Option<Session<Wire>>,
+    session: Session<Counted>,
+    come: Arc<AtomicU64>,
     can_move: bool,
     can_idle: bool,
     can_expunge: bool,
-    selected: Option<String>,
+    selected: Option<Selected>,
+    /// What each folder had when it was last looked through.
+    seen: HashMap<String, (u32, u32)>,
+    /// The server has told of something that has not been looked at.
+    news: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selected {
+    pub name: String,
+    pub exists: u32,
+    /// The server's mark for its numbers: with another, they are others.
+    pub validity: u32,
+    next: u32,
 }
 
 /// How a wait ended.
+#[derive(Debug, PartialEq)]
 pub enum Wake<T> {
     Mail,
     Time,
     Asked(T),
 }
 
+/// The words of a no, with those that help to tell what kind it is.
+fn no(o: &Outcome) -> Fail {
+    let words = o.information.as_deref().unwrap_or("no");
+    Fail::No(short(&match &o.code {
+        Some(ResponseCode::BadCharset(_)) => format!("BADCHARSET {words}"),
+        _ => words.to_string(),
+    }))
+}
+
 impl Conn {
     pub async fn open(server: &Server, email: &str, token: &Secret) -> Result<Self, Fail> {
-        let mut client = Client::new(wire(server).await?);
+        let come = Arc::new(AtomicU64::new(0));
+        let mut client = Client::new(Counted { inner: wire(server).await?, come: come.clone() });
         within(async { client.read_response().await.map_err(|_| away())?.ok_or_else(away) }).await?;
         let session = tokio::time::timeout(PATIENCE, client.authenticate("XOAUTH2", Token { email, token, sent: false }))
             .await
             .map_err(|_| away())?;
-        let mut session = session.map_err(|(e, _)| match Fail::from(e) {
+        let session = session.map_err(|(e, _)| match Fail::from(e) {
+            // There is nothing wrong with the login, and asking the user to
+            // do it again would be of no use
+            Fail::No(s) if is_passing(&s) => Fail::Net(s),
             Fail::No(s) => Fail::Login(s),
             f => f,
         })?;
-        let caps = within(session.capabilities()).await?;
-        let has = |c: &str| caps.iter().any(|k| matches!(k, async_imap::types::Capability::Atom(a) if a.eq_ignore_ascii_case(c)));
-        Ok(Self { can_move: has("MOVE"), can_idle: has("IDLE"), can_expunge: has("UIDPLUS"), session: Some(session), selected: None })
+        let mut c =
+            Self { session, come, can_move: false, can_idle: false, can_expunge: false, selected: None, seen: HashMap::new(), news: false };
+        let caps: Vec<String> = c
+            .ask("CAPABILITY", |r| match r {
+                Response::Capabilities(v) => Some(
+                    v.iter()
+                        .filter_map(|c| match c {
+                            Capability::Atom(a) => Some(a.to_uppercase()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .await?
+            .concat();
+        let has = |c: &str| caps.iter().any(|k| k == c);
+        (c.can_move, c.can_idle, c.can_expunge) = (has("MOVE"), has("IDLE"), has("UIDPLUS"));
+        Ok(c)
     }
 
-    fn s(&mut self) -> Result<&mut Session<Wire>, Fail> {
-        // What the server says besides is fetched when it is needed
-        let s = self.session.as_mut().ok_or_else(away)?;
-        while s.unsolicited_responses.try_recv().is_ok() {}
-        Ok(s)
+    /// One command, and what the server has to say about it, up to its answer
+    /// to just this. Nothing else is an answer: a no, or a connection that
+    /// ends in the middle, must never look like there was nothing there.
+    async fn ask<T>(&mut self, command: &str, take: impl FnMut(&Response) -> Option<T>) -> Result<Vec<T>, Fail> {
+        self.ask_in_parts(&[command.to_string()], take).await
+    }
+
+    /// After each part but the last, the server says when it wants the next.
+    async fn ask_in_parts<T>(&mut self, parts: &[String], mut take: impl FnMut(&Response) -> Option<T>) -> Result<Vec<T>, Fail> {
+        let (first, rest) = parts.split_first().ok_or_else(|| Fail::Here("imap".into()))?;
+        let id = within(self.session.run_command(first)).await?;
+        let mut rest = rest.iter();
+        let mut v = vec![];
+        loop {
+            let r = while_it_comes(&self.come, PATIENCE, self.session.read_response()).await?;
+            let r = r.map_err(|_| away())?.ok_or_else(away)?;
+            match r.parsed() {
+                Response::Done { tag, status, outcome } if *tag == id => {
+                    return match status {
+                        Status::Ok => Ok(v),
+                        Status::No | Status::Bad => Err(no(outcome)),
+                        _ => Err(away()),
+                    };
+                }
+                Response::Continue(_) => {
+                    let next = rest.next().ok_or_else(away)?;
+                    within(self.session.run_command_untagged(next)).await?;
+                }
+                r => {
+                    self.news |= is_news(r);
+                    v.extend(take(r));
+                }
+            }
+        }
+    }
+
+    async fn tell(&mut self, command: &str) -> Result<(), Fail> {
+        self.ask(command, |_| None::<()>).await.map(|_| ())
+    }
+
+    /// Whether something has come to the folder that is waited on, that has
+    /// not been looked at.
+    pub fn has_news(&self) -> bool {
+        self.news
     }
 
     /// (name, title, role)
-    pub async fn folders(&mut self) -> Result<Vec<(String, String, Role)>, Fail> {
-        let names = all(within(self.s()?.list(Some(""), Some("*"))).await?).await?;
-        let mut v: Vec<(String, String, Role)> = vec![];
-        for n in &names {
-            let attributes = n.attributes();
-            if attributes.contains(&NameAttribute::NoSelect)
-                || attributes.iter().any(|a| matches!(a, NameAttribute::Flagged | NameAttribute::Extension(_)) && is_virtual(a))
-            {
-                continue;
-            }
-            let title = decode_name(n.name());
-            let title = n.delimiter().map_or(title.clone(), |d| {
-                title
-                    .strip_prefix("[Gmail]")
-                    .or(title.strip_prefix("[Google Mail]"))
-                    .unwrap_or(&title)
-                    .trim_start_matches(d)
-                    .replace(d, " / ")
-            });
-            let mut role = attributes
-                .iter()
-                .find_map(|a| match a {
-                    NameAttribute::All | NameAttribute::Archive => Some(Role::Archive),
-                    NameAttribute::Drafts => Some(Role::Drafts),
-                    NameAttribute::Junk => Some(Role::Junk),
-                    NameAttribute::Sent => Some(Role::Sent),
-                    NameAttribute::Trash => Some(Role::Trash),
-                    _ => None,
-                })
-                .unwrap_or_else(|| by_name(&title));
-            if n.name().eq_ignore_ascii_case("INBOX") {
-                role = Role::Inbox;
-            }
-            // One of each; the others are ordinary folders
-            if role != Role::Other && v.iter().any(|(_, _, r)| *r == role) {
-                role = Role::Other;
-            }
-            v.push((n.name().to_string(), title, role));
+    pub async fn folders(&mut self, provider: Provider) -> Result<Vec<(String, String, Role)>, Fail> {
+        type Found = (String, Option<String>, Vec<NameAttribute<'static>>);
+        let names: Vec<Found> = self
+            .ask("LIST \"\" \"*\"", |r| match r {
+                Response::MailboxData(MailboxDatum::List(l)) => Some((
+                    l.name.to_string(),
+                    l.delimiter.as_ref().map(ToString::to_string),
+                    l.name_attributes.iter().map(|a| a.clone().into_owned()).collect(),
+                )),
+                _ => None,
+            })
+            .await?;
+        // Every account has one. Without it the answer is not to be believed,
+        // and what is here is not to be thrown away for its sake.
+        if !names.iter().any(|(n, ..)| n.eq_ignore_ascii_case("INBOX")) {
+            return Err(Fail::No(tr("Servern visade inga mappar.", "The server showed no folders.").into()));
         }
-        Ok(v)
+        Ok(roles(names, provider))
     }
 
     /// Returns how many there are, and the server's mark for its numbers.
     pub async fn select(&mut self, name: &str) -> Result<(u32, u32), Fail> {
+        // What comes from here on is about another folder
         self.selected = None;
-        let m = within(self.s()?.select(name)).await?;
-        self.selected = Some(name.into());
-        Ok((m.exists, m.uid_validity.unwrap_or(1)))
+        let news = self.news;
+        enum Is {
+            Exists(u32),
+            Validity(u32),
+            Next(u32),
+        }
+        let said = self
+            .ask(&format!("SELECT {}", quoted(name)?), |r| match r {
+                Response::MailboxData(MailboxDatum::Exists(n)) => Some(Is::Exists(*n)),
+                Response::Data { status: Status::Ok, outcome } => match outcome.code {
+                    Some(ResponseCode::UidValidity(n)) => Some(Is::Validity(n)),
+                    Some(ResponseCode::UidNext(n)) => Some(Is::Next(n)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .await?;
+        self.news = news;
+        let last = |f: fn(&Is) -> Option<u32>| said.iter().rev().find_map(f);
+        let exists = last(|i| if let Is::Exists(n) = i { Some(*n) } else { None });
+        let validity = last(|i| if let Is::Validity(n) = i { Some(*n) } else { None });
+        let next = last(|i| if let Is::Next(n) = i { Some(*n) } else { None }).unwrap_or(0);
+        let (Some(exists), Some(validity)) = (exists, validity) else {
+            return Err(Fail::No(format!("{name}: SELECT")));
+        };
+        if name.eq_ignore_ascii_case("INBOX") && self.seen.get(name).is_some_and(|s| *s != (exists, next)) {
+            self.news = true;
+        }
+        self.selected = Some(Selected { name: name.into(), exists, validity, next });
+        Ok((exists, validity))
+    }
+
+    /// The selected folder is about to be looked through: what comes from
+    /// here on is news.
+    pub fn looks(&mut self) {
+        if let Some(s) = &self.selected {
+            self.seen.insert(s.name.clone(), (s.exists, s.next));
+        }
+        self.news = false;
+    }
+
+    /// Something that changes when a folder does, without selecting it.
+    pub async fn status(&mut self, name: &str) -> Result<Vec<u32>, Fail> {
+        let v = self
+            .ask(&format!("STATUS {} (MESSAGES UIDNEXT UNSEEN)", quoted(name)?), |r| match r {
+                Response::MailboxData(MailboxDatum::Status { status, .. }) => Some(
+                    status
+                        .iter()
+                        .filter_map(|s| match s {
+                            StatusAttribute::Messages(n) | StatusAttribute::UidNext(n) | StatusAttribute::Unseen(n) => Some(*n),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .await?;
+        Ok(v.concat())
     }
 
     pub async fn heads(&mut self, set: &str, by_uid: bool) -> Result<Vec<Arrived>, Fail> {
-        let s = self.s()?;
-        let got = if by_uid { all(within(s.uid_fetch(set, HEAD)).await?).await? } else { all(within(s.fetch(set, HEAD)).await?).await? };
-        Ok(got
-            .iter()
-            .filter_map(|f| {
-                Some(Arrived {
-                    uid: f.uid?,
-                    flags: flags(f),
-                    header: f.header()?.to_vec(),
-                    size: u64::from(f.size.unwrap_or(0)),
-                    received: f.internal_date().map_or(0, |d| d.timestamp()),
-                })
+        let uid = if by_uid { "UID " } else { "" };
+        self.ask(&format!("{uid}FETCH {set} {HEAD}"), |r| {
+            let Response::Fetch(_, a) = r else { return None };
+            Some(Arrived {
+                uid: uid_of(a)?,
+                flags: flags(a)?,
+                header: a.iter().find_map(|x| match x {
+                    AttributeValue::BodySection { section: Some(_), data, .. } => Some(data.as_deref().unwrap_or_default().to_vec()),
+                    _ => None,
+                })?,
+                size: a.iter().find_map(|x| if let AttributeValue::Rfc822Size(n) = x { Some(u64::from(*n)) } else { None }).unwrap_or(0),
+                received: a
+                    .iter()
+                    .find_map(|x| if let AttributeValue::InternalDate(d) = x { crate::when::from_imap(d) } else { None })
+                    .unwrap_or(0),
             })
-            .collect())
+        })
+        .await
     }
 
     pub async fn marks(&mut self, set: &str) -> Result<Vec<(u32, Flags)>, Fail> {
-        let got = all(within(self.s()?.uid_fetch(set, "(UID FLAGS)")).await?).await?;
-        Ok(got.iter().filter_map(|f| Some((f.uid?, flags(f)))).collect())
+        self.ask(&format!("UID FETCH {set} (UID FLAGS)"), |r| match r {
+            Response::Fetch(_, a) => Some((uid_of(a)?, flags(a)?)),
+            _ => None,
+        })
+        .await
     }
 
     pub async fn bodies(&mut self, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, Fail> {
-        let got = all(within(self.s()?.uid_fetch(set(uids), "(UID BODY.PEEK[])")).await?).await?;
-        Ok(got.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec()))).collect())
+        self.ask(&format!("UID FETCH {} (UID BODY.PEEK[])", set(uids)), |r| {
+            let Response::Fetch(_, a) = r else { return None };
+            let raw = a.iter().find_map(|x| match x {
+                AttributeValue::BodySection { section: None, data: Some(d), .. } => Some(d.to_vec()),
+                _ => None,
+            })?;
+            Some((uid_of(a)?, raw))
+        })
+        .await
     }
 
-    /// The newest first.
-    pub async fn search(&mut self, what: &str) -> Result<Vec<u32>, Fail> {
-        let mut v: Vec<u32> = within(self.s()?.uid_search(what)).await?.into_iter().collect();
+    /// The newest first. `what`: apart where there are letters that are not
+    /// ASCII, which the server takes in pieces.
+    pub async fn search(&mut self, what: &[String]) -> Result<Vec<u32>, Fail> {
+        let mut parts = what.to_vec();
+        let charset = if parts.len() > 1 { "CHARSET UTF-8 " } else { "" };
+        parts.first_mut().ok_or_else(|| Fail::Here("search".into()))?.insert_str(0, &format!("UID SEARCH {charset}"));
+        let found =
+            self.ask_in_parts(&parts, |r| if let Response::MailboxData(MailboxDatum::Search(v)) = r { Some(v.clone()) } else { None });
+        let mut v = found.await?.concat();
         v.sort_unstable_by(|a, b| b.cmp(a));
+        v.dedup();
         Ok(v)
     }
 
@@ -270,80 +459,187 @@ impl Conn {
         if message_id.is_empty() || message_id.contains(['"', '\\', '\r', '\n']) || !message_id.is_ascii() {
             return Ok(None);
         }
-        Ok(self.search(&format!("HEADER MESSAGE-ID \"<{message_id}>\"")).await?.first().copied())
+        Ok(self.search(&[format!("HEADER MESSAGE-ID \"<{message_id}>\"")]).await?.first().copied())
     }
 
     pub async fn mark(&mut self, uid: u32, star: bool, on: bool) -> Result<(), Fail> {
-        let what = format!("{}FLAGS.SILENT ({})", if on { '+' } else { '-' }, if star { "\\Flagged" } else { "\\Seen" });
-        all(within(self.s()?.uid_store(uid.to_string(), what)).await?).await.map(|_| ())
+        let (sign, flag) = (if on { '+' } else { '-' }, if star { "\\Flagged" } else { "\\Seen" });
+        self.tell(&format!("UID STORE {uid} {sign}FLAGS.SILENT ({flag})")).await
     }
 
     pub async fn move_to(&mut self, uid: u32, folder: &str) -> Result<(), Fail> {
+        let folder = quoted(folder)?;
         if self.can_move {
-            return within(self.s()?.uid_mv(uid.to_string(), folder)).await;
+            return self.tell(&format!("UID MOVE {uid} {folder}")).await;
         }
-        within(self.s()?.uid_copy(uid.to_string(), folder)).await?;
+        self.tell(&format!("UID COPY {uid} {folder}")).await?;
         self.delete(uid).await
     }
 
     /// Only this one. Without UIDPLUS it is only marked: EXPUNGE alone would
     /// take others that some other program has marked.
     pub async fn delete(&mut self, uid: u32) -> Result<(), Fail> {
-        all(within(self.s()?.uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")).await?).await?;
+        self.tell(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)")).await?;
         if self.can_expunge {
-            all(within(self.s()?.uid_expunge(uid.to_string())).await?).await?;
+            self.tell(&format!("UID EXPUNGE {uid}")).await?;
         }
         Ok(())
     }
 
     /// Until something happens in the selected folder, the time is up, or
-    /// `asked` has something to say.
-    pub async fn wait<T>(&mut self, long: Duration, asked: impl Future<Output = T>) -> Result<Wake<T>, Fail> {
+    /// `asked` has something to say. That is given back with a failure too,
+    /// so that it is not forgotten.
+    pub async fn wait<T>(&mut self, long: Duration, asked: impl Future<Output = T>) -> Result<Wake<T>, (Fail, Option<T>)> {
         let mut asked = std::pin::pin!(asked);
         if !self.can_idle {
             return tokio::select! {
                 a = &mut asked => Ok(Wake::Asked(a)),
                 () = tokio::time::sleep(long.min(Duration::from_secs(60))) => {
-                    within(self.s()?.noop()).await?;
+                    self.tell("NOOP").await.map_err(|f| (f, None))?;
                     Ok(Wake::Mail)
                 }
             };
         }
-        self.s()?;
-        let mut idle = self.session.take().ok_or_else(away)?.idle();
-        within(idle.init()).await?;
-        let woken = {
-            let (news, stop) = idle.wait_with_timeout(long);
-            let mut news = std::pin::pin!(news);
-            // The server may say "still here" now and then, which starts the
-            // time in there again
-            let up = tokio::time::sleep(long);
-            let woken = tokio::select! {
+        let id = within(self.session.run_command("IDLE")).await.map_err(|f| (f, None))?;
+        loop {
+            let said = self.next(PATIENCE, |r| match r {
+                Response::Continue(_) => Err(true),
+                Response::Done { tag, .. } if *tag == id => Err(false),
+                r => Ok(is_news(r)),
+            });
+            match said.await.map_err(|f| (f, None))? {
+                Ok(news) => self.news |= news,
+                Err(true) => break,
+                Err(false) => {
+                    // It says that it can, but will not
+                    self.can_idle = false;
+                    return Ok(Wake::Mail);
+                }
+            }
+        }
+        let woken = if self.news {
+            Ok(Wake::Mail)
+        } else {
+            tokio::select! {
                 a = &mut asked => Ok(Wake::Asked(a)),
-                () = up => Ok(Wake::Time),
-                n = &mut news => match n {
-                    Ok(async_imap::extensions::idle::IdleResponse::NewData(_)) => Ok(Wake::Mail),
-                    Ok(async_imap::extensions::idle::IdleResponse::Timeout) => Ok(Wake::Time),
-                    Ok(async_imap::extensions::idle::IdleResponse::ManualInterrupt) => Err(away()),
-                    Err(e) => Err(e.into()),
-                },
-            };
-            drop(stop);
-            woken
+                () = tokio::time::sleep(long) => Ok(Wake::Time),
+                r = until_news(&mut self.session) => r.map(|()| Wake::Mail),
+            }
         };
-        self.session = Some(within(idle.done()).await?);
-        woken
-    }
-
-    pub async fn close(mut self) {
-        if let Some(s) = self.session.as_mut() {
-            let _ = tokio::time::timeout(Duration::from_secs(3), s.logout()).await;
+        let done = match &woken {
+            Ok(_) => self.end_idle(&id).await,
+            Err(_) => Ok(()),
+        };
+        match (woken, done) {
+            (Ok(w), Ok(())) => {
+                self.news |= matches!(w, Wake::Mail);
+                Ok(w)
+            }
+            (Ok(Wake::Asked(a)), Err(f)) => Err((f, Some(a))),
+            (Err(f), _) | (_, Err(f)) => Err((f, None)),
         }
     }
 
-    pub fn selected(&self) -> Option<&str> {
-        self.selected.as_deref()
+    async fn end_idle(&mut self, id: &async_imap::imap_proto::RequestId) -> Result<(), Fail> {
+        tokio::time::timeout(SHORT, self.session.run_command_untagged("DONE")).await.map_err(|_| away())??;
+        loop {
+            let said = self.next(SHORT, |r| match r {
+                Response::Done { tag, .. } if tag == id => None,
+                r => Some(is_news(r)),
+            });
+            match said.await? {
+                Some(news) => self.news |= news,
+                None => return Ok(()),
+            }
+        }
     }
+
+    async fn next<T>(&mut self, patience: Duration, f: impl FnOnce(&Response) -> T) -> Result<T, Fail> {
+        let r = while_it_comes(&self.come, patience, self.session.read_response()).await?;
+        Ok(f(r.map_err(|_| away())?.ok_or_else(away)?.parsed()))
+    }
+
+    pub async fn close(mut self) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.session.logout()).await;
+    }
+
+    pub fn selected(&self) -> Option<&Selected> {
+        self.selected.as_ref()
+    }
+}
+
+async fn until_news(s: &mut Session<Counted>) -> Result<(), Fail> {
+    loop {
+        let r = s.read_response().await.map_err(|_| away())?.ok_or_else(away)?;
+        if is_news(r.parsed()) || matches!(r.parsed(), Response::Fetch(..)) {
+            return Ok(());
+        }
+    }
+}
+
+fn is_news(r: &Response) -> bool {
+    matches!(r, Response::MailboxData(MailboxDatum::Exists(_)) | Response::Expunge(_) | Response::Vanished { .. })
+}
+
+/// A no to the login that is not about the login.
+fn is_passing(words: &str) -> bool {
+    let w = words.to_lowercase();
+    ["simultaneous", "too many", "unavailable", "in use", "inuse", "throttl", "try again", "temporar", "server error", "not connected"]
+        .iter()
+        .any(|p| w.contains(p))
+}
+
+/// A name for a command. What it has in it was said by the server.
+fn quoted(name: &str) -> Result<String, Fail> {
+    if name.contains(['\r', '\n', '\0']) {
+        return Err(Fail::No(short(name)));
+    }
+    Ok(format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// What each folder is for. First what the server says, and only for what is
+/// still missing by the names: a label of one's own at Gmail can be called
+/// "Archive" too.
+fn roles(names: Vec<(String, Option<String>, Vec<NameAttribute<'static>>)>, provider: Provider) -> Vec<(String, String, Role)> {
+    let mut v: Vec<(String, String, Role)> = vec![];
+    let mut taken = vec![Role::Inbox];
+    for (name, delimiter, attributes) in names {
+        if attributes.iter().any(|a| matches!(a, NameAttribute::NoSelect) || is_virtual(a)) {
+            continue;
+        }
+        let title = decode_name(&name);
+        let title = delimiter.filter(|d| !d.is_empty()).map_or(title.clone(), |d| {
+            title
+                .strip_prefix("[Gmail]")
+                .or(title.strip_prefix("[Google Mail]"))
+                .unwrap_or(&title)
+                .trim_start_matches(d.as_str())
+                .replace(d.as_str(), " / ")
+        });
+        let said = attributes.iter().find_map(|a| match a {
+            NameAttribute::All | NameAttribute::Archive => Some(Role::Archive),
+            NameAttribute::Drafts => Some(Role::Drafts),
+            NameAttribute::Junk => Some(Role::Junk),
+            NameAttribute::Sent => Some(Role::Sent),
+            NameAttribute::Trash => Some(Role::Trash),
+            _ => None,
+        });
+        // One of each; the others are ordinary folders
+        let role =
+            if name.eq_ignore_ascii_case("INBOX") { Role::Inbox } else { said.filter(|r| !taken.contains(r)).unwrap_or(Role::Other) };
+        taken.push(role);
+        v.push((name, title, role));
+    }
+    if provider != Provider::Google {
+        for (_, title, role) in v.iter_mut().filter(|(_, _, r)| *r == Role::Other) {
+            let by = by_name(title);
+            if by != Role::Other && !taken.contains(&by) {
+                *role = by;
+                taken.push(by);
+            }
+        }
+    }
+    v
 }
 
 /// Gmail's "Starred" and "Important" show what is somewhere else.
@@ -355,23 +651,20 @@ fn is_virtual(a: &NameAttribute) -> bool {
     }
 }
 
-fn flags(f: &Fetch) -> Flags {
-    let mut out = Flags::default();
-    for x in f.flags() {
-        match x {
-            Flag::Seen => out.seen = true,
-            Flag::Flagged => out.starred = true,
-            Flag::Answered => out.answered = true,
-            _ => {}
-        }
-    }
-    out
+fn uid_of(a: &[AttributeValue]) -> Option<u32> {
+    a.iter().find_map(|x| if let AttributeValue::Uid(n) = x { Some(*n) } else { None })
+}
+
+fn flags(a: &[AttributeValue]) -> Option<Flags> {
+    let f = a.iter().find_map(|x| if let AttributeValue::Flags(f) = x { Some(f) } else { None })?;
+    let has = |n: &str| f.iter().any(|x| x.eq_ignore_ascii_case(n));
+    Some(Flags { seen: has("\\Seen"), starred: has("\\Flagged"), answered: has("\\Answered") })
 }
 
 fn by_name(title: &str) -> Role {
     match title.to_lowercase().as_str() {
         "sent" | "sent items" | "sent mail" | "skickat" => Role::Sent,
-        "archive" | "arkiv" => Role::Archive,
+        "archive" | "arkiv" | "archiv" | "archives" => Role::Archive,
         "deleted" | "deleted items" | "trash" | "borttaget" => Role::Trash,
         "junk" | "junk email" | "junk e-mail" | "spam" | "skräppost" => Role::Junk,
         "drafts" | "utkast" => Role::Drafts,
@@ -432,6 +725,42 @@ mod tests {
         assert_eq!(decode_name("&U,BTFw-/&ZeVnLIqe-"), "台北/日本語");
         assert_eq!(decode_name("&trasig"), "&trasig");
         assert_eq!(decode_name("a&!!-b"), "a&!!-b");
+    }
+
+    #[test]
+    fn what_folders_are_for() {
+        let f = |n: &str, a: Option<NameAttribute<'static>>| (n.to_string(), Some("/".to_string()), a.into_iter().collect());
+        // Labels of one's own come before those that Gmail has
+        let all = vec![
+            f("Archive", None),
+            f("Trash", None),
+            f("INBOX", None),
+            f("[Gmail]", Some(NameAttribute::NoSelect)),
+            f("[Gmail]/All Mail", Some(NameAttribute::All)),
+            f("[Gmail]/Starred", Some(NameAttribute::Flagged)),
+            f("[Gmail]/Trash", Some(NameAttribute::Trash)),
+            f("Jobb/Kvitton", None),
+        ];
+        let v = roles(all, Provider::Google);
+        let v: Vec<(&str, Role)> = v.iter().map(|(_, t, r)| (t.as_str(), *r)).collect();
+        assert_eq!(
+            v,
+            [
+                ("Archive", Role::Other),
+                ("Trash", Role::Other),
+                ("INBOX", Role::Inbox),
+                ("All Mail", Role::Archive),
+                ("Trash", Role::Trash),
+                ("Jobb / Kvitton", Role::Other)
+            ]
+        );
+        let v = roles(
+            vec![f("Archive", None), f("Deleted", None), f("Sent", Some(NameAttribute::Sent)), f("Skickat", None)],
+            Provider::Microsoft,
+        );
+        assert_eq!(v.iter().map(|(.., r)| *r).collect::<Vec<_>>(), [Role::Archive, Role::Trash, Role::Sent, Role::Other]);
+        assert!(quoted("a\r\nb").is_err() && quoted("a\"b\\").unwrap() == "\"a\\\"b\\\\\"");
+        assert!(is_passing("[ALERT] Too many simultaneous connections. (Failure)") && !is_passing("Invalid credentials (Failure)"));
     }
 
     #[test]

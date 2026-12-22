@@ -404,19 +404,21 @@ impl App {
         let post = self.post.as_ref().ok_or("…")?;
         let all = if c.letters.is_empty() { post.store.thread(c.thread)? } else { c.letters.iter().map(|l| l.m.clone()).collect() };
         let alone = all.len() == 1;
+        let own = self.own();
         let mut v = vec![];
         for m in all {
             let known = c.letters.iter().find(|l| l.m.id == m.id).and_then(|l| l.read.clone());
             let (text, notes) = match known {
                 // What is quoted is there already, but for the only one
-                Some(r) => (r.body.page.words(true, alone), r.notes.iter().map(|n| n.words.clone()).collect()),
+                Some(r) => (r.body.page.words_for_agent(alone), r.notes.iter().map(|n| n.words.clone()).collect()),
                 None => match post.store.body(m.id)? {
-                    Some(raw) => (kuvert_core::message::body(&raw).page.words(true, alone), vec![]),
+                    Some(raw) => (kuvert_core::message::body(&raw).page.words_for_agent(alone), vec![]),
                     None => continue,
                 },
             };
             let to: Vec<String> = m.head.to.iter().chain(&m.head.cc).map(kuvert_core::address::Address::full).collect();
             v.push(Letter {
+                mine: own.iter().any(|o| m.head.from.is(o)),
                 from: m.head.from.full(),
                 to: to.join(", "),
                 date: when::full(m.head.date),
@@ -430,8 +432,7 @@ impl App {
         }
         if matches!(task, Ask::Translate | Ask::Check) {
             // Only the last one that somebody else has written
-            let own = self.own();
-            let last = v.iter().rposition(|l| !own.iter().any(|o| l.from.contains(o.as_str()))).unwrap_or(v.len() - 1);
+            let last = v.iter().rposition(|l| !l.mine).unwrap_or(v.len() - 1);
             v = vec![v.swap_remove(last)];
         }
         Ok((v, vec![]))

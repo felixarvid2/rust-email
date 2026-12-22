@@ -76,21 +76,13 @@ impl Talk {
                         }
                         Ok(Heard::Text(t))
                     }
-                    Some("tool_call") => Err(tr(
-                        "Agenten försökte använda ett verktyg, så Kuvert avbröt. Det kan bero på något som står i mejlet.",
-                        "The agent tried to use a tool, so Kuvert stopped it. Something in the message may be the reason.",
-                    )
-                    .into()),
+                    Some("tool_call" | "tool_call_update") => Err(tool()),
                     _ => Ok(Heard::Nothing),
                 }
             }
-            (Some("session/request_permission"), Some(id)) => {
-                Ok(Heard::Say(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}})))
-            }
-            (Some(method), Some(id)) => {
-                let error = json!({"code": -32601, "message": format!("method not supported: {method}")});
-                Ok(Heard::Say(json!({"jsonrpc": "2.0", "id": id, "error": error})))
-            }
+            // Leave to use a tool, to read a file or to run something: Kuvert
+            // has said that there is no such thing
+            (Some(_), Some(_)) => Err(tool()),
             (None, Some(id)) => {
                 if let Some(e) = m.get("error").filter(|_| id.as_u64().is_some_and(|i| i <= PROMPT)) {
                     return Err(format!("goose: {}", error_text(e)));
@@ -115,6 +107,14 @@ impl Talk {
             _ => Ok(Heard::Nothing),
         }
     }
+}
+
+fn tool() -> String {
+    tr(
+        "Agenten försökte använda ett verktyg, så Kuvert avbröt. Det kan bero på något som står i mejlet.",
+        "The agent tried to use a tool, so Kuvert stopped it. Something in the message may be the reason.",
+    )
+    .into()
 }
 
 fn error_text(e: &Value) -> String {
@@ -240,12 +240,8 @@ mod tests {
         let mut t = opened();
         let ask =
             json!({"id": 9, "method": "session/request_permission", "params": {"options": [{"optionId": "a", "kind": "allow_once"}]}});
-        let Ok(Heard::Say(no)) = t.heard(&ask, "") else { panic!() };
-        assert_eq!(no.pointer("/result/outcome/outcome"), Some(&json!("cancelled")));
-        let Ok(Heard::Say(no)) = t.heard(&json!({"id": "x", "method": "fs/read_text_file", "params": {"path": "/a"}}), "") else {
-            panic!()
-        };
-        assert_eq!(no["error"]["code"], -32601);
+        assert!(t.heard(&ask, "").is_err());
+        assert!(t.heard(&json!({"id": "x", "method": "fs/read_text_file", "params": {"path": "/a"}}), "").is_err());
         assert!(t.heard(&news(&json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "shell"})), "").is_err());
         assert!(
             t.heard(&json!({"id": 3, "error": {"message": "Internal error", "data": "no model"}}), "")
