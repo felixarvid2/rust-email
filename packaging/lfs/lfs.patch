@@ -38,7 +38,7 @@ index 0e22617..a340e87 100644
  11. **Utskrift:**
 diff --git a/recipes/kuvert/recipe.toml b/recipes/kuvert/recipe.toml
 new file mode 100644
-index 0000000..6ae4e84
+index 0000000..b908748
 --- /dev/null
 +++ b/recipes/kuvert/recipe.toml
 @@ -0,0 +1,45 @@
@@ -51,12 +51,12 @@ index 0000000..6ae4e84
 +
 +[package]
 +name = "kuvert"
-+version = "0.1.0"
++version = "0.2.0"
 +description = "E-mail with Google and Microsoft, undo send, tracker blocking and the AI agent"
 +
 +[[source]]
 +git = "https://github.com/felixarvid2/rust-email"
-+commit = "5247ef9800bd98a657abac148c5e8f292b2a8d79"
++commit = "84cf36432b87bf39ae7adecb9f76b2e25b1a468d"
 +
 +[depends]
 +# Wayland, Vulkan and OpenGL are opened at run time (phase 4).
