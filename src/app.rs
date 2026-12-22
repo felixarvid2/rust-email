@@ -156,6 +156,8 @@ pub enum Message {
     /// The window is closed.
     Close,
     Closed(window::Id),
+    /// One is asked to close.
+    Leave(window::Id),
     QuitNow,
 }
 
@@ -411,7 +413,7 @@ impl Application for App {
                 cosmic::iced::Event::Dnd(DndEvent::Offer(_, OfferEvent::Leave)) => {
                     Some(Message::Write(crate::write::WriteMessage::Over(false)))
                 }
-                cosmic::iced::Event::Window(window::Event::CloseRequested) => Some(Message::Close),
+                cosmic::iced::Event::Window(window::Event::CloseRequested) => Some(Message::Leave(id)),
                 cosmic::iced::Event::Window(window::Event::Closed) => Some(Message::Closed(id)),
                 cosmic::iced::Event::Window(window::Event::Focused) => Some(Message::Focused(true)),
                 cosmic::iced::Event::Window(window::Event::Unfocused) => Some(Message::Focused(false)),
@@ -441,8 +443,11 @@ impl Application for App {
         self.header_right()
     }
 
-    fn on_window_resize(&mut self, _: window::Id, width: f32, _: f32) {
-        self.width = width;
+    /// Menus and what is dragged are surfaces too, and tell their size here.
+    fn on_window_resize(&mut self, id: window::Id, width: f32, _: f32) {
+        if self.core.main_window_id() == Some(id) {
+            self.width = width;
+        }
     }
 
     fn on_app_exit(&mut self) -> Option<Message> {
@@ -1174,6 +1179,8 @@ impl App {
             Message::Dialog(m) => self.dialog_update(m),
             Message::Login(m) => self.login_update(m),
             Message::Close => self.close(),
+            Message::Leave(id) if self.core.main_window_id() == Some(id) => self.close(),
+            Message::Leave(_) => Task::none(),
             Message::Closed(id) => {
                 if self.core.main_window_id() == Some(id) {
                     self.core.set_main_window_id(None);

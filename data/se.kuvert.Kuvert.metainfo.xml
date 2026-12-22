@@ -18,6 +18,12 @@
   <content_rating type="oars-1.1"/>
   <provides><binary>kuvert</binary><mediatype>x-scheme-handler/mailto</mediatype></provides>
   <releases>
+    <release version="0.2.0" date="2026-12-23">
+      <description>
+        <p>Mail can be dragged to folders, always sorted from a sender, and unsubscribed from in one place. Invitations can be answered, templates kept, and Kuvert goes on when the window is closed.</p>
+        <p xml:lang="sv">Mejl går att dra till mappar, alltid lägga i en mapp efter avsändare, och säga upp på ett ställe. Kallelser går att svara på, mallar att spara, och Kuvert fortsätter när fönstret är stängt.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-22"/>
   </releases>
 </component>
