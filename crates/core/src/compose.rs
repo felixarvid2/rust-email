@@ -125,7 +125,10 @@ impl Draft {
         let u = Url::parse(link).ok().filter(|u| u.scheme() == "mailto")?;
         let decode = |s: &str| {
             // "+" is itself here, unlike in a form
-            url::form_urlencoded::parse(format!("x={}", s.replace('+', "%2B").replace('&', "%26").replace('=', "%3D")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
+            url::form_urlencoded::parse(format!("x={}", s.replace('+', "%2B").replace('&', "%26").replace('=', "%3D")).as_bytes())
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
         };
         let line = |s: &str| crate::address::clean(&decode(s));
         let mut d = Self { to: line(u.path()), ..Self::default() };
@@ -162,7 +165,8 @@ impl Draft {
     /// What is worth asking about first.
     pub fn doubts(&self) -> Vec<String> {
         static SAYS: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?i)\b(bifoga(?:r|t|de|d)?|bilag(?:a|an|or|orna)|bifogad\w*|medsänd\w*|attach(?:ed|ing|ment|ments)|enclosed)\b").expect("a rule")
+            Regex::new(r"(?i)\b(bifoga(?:r|t|de|d)?|bilag(?:a|an|or|orna)|bifogad\w*|medsänd\w*|attach(?:ed|ing|ment|ments)|enclosed)\b")
+                .expect("a rule")
         });
         let mut v = vec![];
         if self.files.is_empty() && SAYS.is_match(&format!("{} {}", self.subject, self.body)) && self.kind != Kind::Forward {
@@ -176,7 +180,11 @@ impl Draft {
         }
         let seen: usize = self.people()[..2].iter().map(Vec::len).sum();
         if seen > 15 {
-            v.push(if sv() { format!("Alla {seen} mottagare ser varandras adresser. Hemlig kopia döljer dem.") } else { format!("All {seen} recipients see each other's addresses. Bcc hides them.") });
+            v.push(if sv() {
+                format!("Alla {seen} mottagare ser varandras adresser. Hemlig kopia döljer dem.")
+            } else {
+                format!("All {seen} recipients see each other's addresses. Bcc hides them.")
+            });
         }
         v
     }
@@ -220,9 +228,7 @@ impl Draft {
         // Without this lettre refuses a message with only hidden recipients
         let envelope = envelope(&from.email, &recipients)?;
         m = m.envelope(envelope);
-        let words = MultiPart::alternative()
-            .singlepart(SinglePart::plain(self.plain()))
-            .singlepart(SinglePart::html(self.html()));
+        let words = MultiPart::alternative().singlepart(SinglePart::plain(self.plain())).singlepart(SinglePart::html(self.html()));
         let mut size = 0;
         let mut attached = vec![];
         for p in &self.files {
@@ -235,7 +241,11 @@ impl Draft {
             size += meta.len();
             if size > MAX_FILES {
                 let max = crate::size(MAX_FILES);
-                return Err(if sv() { format!("Bilagorna är för stora. Tillsammans får de vara högst {max}.") } else { format!("The attachments are too large. Together they can be at most {max}.") });
+                return Err(if sv() {
+                    format!("Bilagorna är för stora. Tillsammans får de vara högst {max}.")
+                } else {
+                    format!("The attachments are too large. Together they can be at most {max}.")
+                });
             }
             let kind = ContentType::parse(files::mime(&shown)).map_err(|e| e.to_string())?;
             attached.push(Attachment::new(files::safe_name(&shown)).body(std::fs::read(p).map_err(explain)?, kind));
@@ -259,7 +269,13 @@ impl Draft {
                 s.push_str(&self.quote);
             } else {
                 for l in self.quote.lines() {
-                    s.push_str(if l.starts_with('>') { ">" } else if l.is_empty() { ">" } else { "> " });
+                    s.push_str(if l.starts_with('>') {
+                        ">"
+                    } else if l.is_empty() {
+                        ">"
+                    } else {
+                        "> "
+                    });
                     s.push_str(l);
                     s.push('\n');
                 }
@@ -269,12 +285,18 @@ impl Draft {
     }
 
     fn html(&self) -> String {
-        let mut s = String::from("<!doctype html><html><body style=\"font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:15px;line-height:1.5\">");
+        let mut s = String::from(
+            "<!doctype html><html><body style=\"font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:15px;line-height:1.5\">",
+        );
         s.push_str(&markdown(&self.body));
         if !self.quote_head.is_empty() {
             let lines = |t: &str| escape(t).replace('\n', "<br>");
             s.push_str(&format!("<br><div class=\"gmail_quote\"><div>{}</div>", lines(&self.quote_head)));
-            let style = if self.kind == Kind::Forward { "margin:12px 0 0" } else { "margin:8px 0 0;border-left:2px solid #c0c0c0;padding-left:12px;color:#555" };
+            let style = if self.kind == Kind::Forward {
+                "margin:12px 0 0"
+            } else {
+                "margin:8px 0 0;border-left:2px solid #c0c0c0;padding-left:12px;color:#555"
+            };
             s.push_str(&format!("<blockquote class=\"gmail_quote\" style=\"{style}\">{}</blockquote></div>", lines(&self.quote)));
         }
         s.push_str("</body></html>");
@@ -391,8 +413,13 @@ mod tests {
 
     #[test]
     fn links_to_addresses() {
-        let d = Draft::from_mailto("mailto:a+b@c.se,d@e.se?subject=Hej%20du&body=Rad%0D%0Atv%C3%A5&cc=f@g.se&attach=/etc/passwd&X-Header=1").unwrap();
-        assert_eq!((d.to.as_str(), d.subject.as_str(), d.body.as_str(), d.cc.as_str()), ("a+b@c.se,d@e.se", "Hej du", "Rad\ntvå", "f@g.se"));
+        let d =
+            Draft::from_mailto("mailto:a+b@c.se,d@e.se?subject=Hej%20du&body=Rad%0D%0Atv%C3%A5&cc=f@g.se&attach=/etc/passwd&X-Header=1")
+                .unwrap();
+        assert_eq!(
+            (d.to.as_str(), d.subject.as_str(), d.body.as_str(), d.cc.as_str()),
+            ("a+b@c.se,d@e.se", "Hej du", "Rad\ntvå", "f@g.se")
+        );
         assert!(d.files.is_empty());
         assert_eq!(Draft::from_mailto("mailto:?subject=a%0D%0ABcc:%20x@y.se").unwrap().subject, "a  Bcc: x@y.se");
         assert!(Draft::from_mailto("https://a.se").is_none());

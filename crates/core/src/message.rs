@@ -94,7 +94,11 @@ impl Head {
 
 fn people(a: Option<&Parsed>) -> Vec<Address> {
     a.map_or_else(Vec::new, |a| {
-        a.iter().take(500).filter(|a| a.address.is_some()).map(|a| Address::new(a.name().unwrap_or_default(), a.address().unwrap_or_default())).collect()
+        a.iter()
+            .take(500)
+            .filter(|a| a.address.is_some())
+            .map(|a| Address::new(a.name().unwrap_or_default(), a.address().unwrap_or_default()))
+            .collect()
     })
 }
 
@@ -140,7 +144,8 @@ pub fn head(raw: &[u8]) -> Head {
         date: m.date().map_or(0, mail_parser::DateTime::to_timestamp),
         unsubscribe,
         auth: auth(&raw_headers),
-        attachments: kind.starts_with("multipart/mixed") || (!kind.is_empty() && !kind.starts_with("multipart/") && !kind.starts_with("text/")),
+        attachments: kind.starts_with("multipart/mixed")
+            || (!kind.is_empty() && !kind.starts_with("multipart/") && !kind.starts_with("text/")),
     }
 }
 
@@ -156,7 +161,10 @@ fn auth(headers: &[(String, String)]) -> Auth {
         return Auth::Unknown;
     }
     let result = |what: &str| {
-        v.split(';').map(str::trim).find_map(|p| p.strip_prefix(what)?.strip_prefix('=')).map(|r| r.split([' ', '(']).next().unwrap_or_default().to_string())
+        v.split(';')
+            .map(str::trim)
+            .find_map(|p| p.strip_prefix(what)?.strip_prefix('='))
+            .map(|r| r.split([' ', '(']).next().unwrap_or_default().to_string())
     };
     match result("dmarc").as_deref() {
         Some("pass" | "bestguesspass") => Auth::Pass,
@@ -183,10 +191,44 @@ fn unsubscribe(v: Option<&str>, post: Option<&str>) -> Unsubscribe {
 
 fn category<'a>(from: &Address, list: bool, get: &impl Fn(&str) -> Option<&'a str>) -> Category {
     const NOTICE: [&str; 38] = [
-        "alert", "alerts", "account", "accounts", "auto-confirm", "billing", "bokning", "booking", "calendar-notification", "confirm", "delivery",
-        "faktura", "invoice", "kvitto", "notification", "notifications", "notify", "notiser", "order", "orders", "payment", "payments", "receipt",
-        "receipts", "security", "security-noreply", "service", "shipping", "sparning", "status", "ticket", "tickets", "verification", "verify",
-        "account-security-noreply", "drive-shares-noreply", "orderbekraftelse", "no-reply-aws",
+        "alert",
+        "alerts",
+        "account",
+        "accounts",
+        "auto-confirm",
+        "billing",
+        "bokning",
+        "booking",
+        "calendar-notification",
+        "confirm",
+        "delivery",
+        "faktura",
+        "invoice",
+        "kvitto",
+        "notification",
+        "notifications",
+        "notify",
+        "notiser",
+        "order",
+        "orders",
+        "payment",
+        "payments",
+        "receipt",
+        "receipts",
+        "security",
+        "security-noreply",
+        "service",
+        "shipping",
+        "sparning",
+        "status",
+        "ticket",
+        "tickets",
+        "verification",
+        "verify",
+        "account-security-noreply",
+        "drive-shares-noreply",
+        "orderbekraftelse",
+        "no-reply-aws",
     ];
     let local = from.email.split('@').next().unwrap_or_default().to_lowercase();
     let base = local.split('+').next().unwrap_or_default();
@@ -298,7 +340,10 @@ fn name(part: &mail_parser::MessagePart, mime: &str) -> String {
 fn event(ics: &str) -> String {
     let ics = ics.replace("\r\n ", "").replace("\n ", "");
     let get = |k: &str| {
-        let l = ics.lines().skip_while(|l| !l.starts_with("BEGIN:VEVENT")).find(|l| l.starts_with(k) && l[k.len()..].starts_with([':', ';']))?;
+        let l = ics
+            .lines()
+            .skip_while(|l| !l.starts_with("BEGIN:VEVENT"))
+            .find(|l| l.starts_with(k) && l[k.len()..].starts_with([':', ';']))?;
         Some(l.split_once(':')?.1.replace("\\n", "\n").replace("\\,", ",").replace("\\;", ";"))
     };
     let day = |v: String| {
@@ -386,7 +431,12 @@ mod tests {
     fn whom_to_trust() {
         let a = |s: &str| head(format!("{s}\r\nFrom: a@b.se\r\n\r\n").as_bytes()).auth;
         assert_eq!(a("Authentication-Results: mx.google.com; dmarc=fail (p=REJECT) header.from=b.se"), Auth::Fail);
-        assert_eq!(a("Authentication-Results: spf=pass (sender IP is 1.2.3.4)\r\n smtp.mailfrom=b.se; dkim=pass; dmarc=pass action=none;compauth=pass"), Auth::Pass);
+        assert_eq!(
+            a(
+                "Authentication-Results: spf=pass (sender IP is 1.2.3.4)\r\n smtp.mailfrom=b.se; dkim=pass; dmarc=pass action=none;compauth=pass"
+            ),
+            Auth::Pass
+        );
         // From somebody else's server, or none at all
         assert_eq!(a("Authentication-Results: mx.evil.com; dmarc=pass"), Auth::Unknown);
         assert_eq!(a("X: y"), Auth::Unknown);
@@ -407,8 +457,13 @@ mod tests {
     #[test]
     fn ways_out() {
         let u = |s: &str| head(format!("From: a@b.se\r\n{s}\r\n\r\n").as_bytes()).unsubscribe;
-        let v = u("List-Unsubscribe: <mailto:bort@b.se?subject=x>,\r\n <https://b.se/u?id=1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click");
-        assert_eq!((v.one_click.as_deref(), v.mail.as_deref(), v.web), (Some("https://b.se/u?id=1"), Some("mailto:bort@b.se?subject=x"), None));
+        let v = u(
+            "List-Unsubscribe: <mailto:bort@b.se?subject=x>,\r\n <https://b.se/u?id=1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click",
+        );
+        assert_eq!(
+            (v.one_click.as_deref(), v.mail.as_deref(), v.web),
+            (Some("https://b.se/u?id=1"), Some("mailto:bort@b.se?subject=x"), None)
+        );
         assert!(u("List-Unsubscribe: <http://b.se/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click").one_click.is_none());
         assert!(!u("List-Unsubscribe: <javascript:x>").any());
     }
@@ -422,7 +477,13 @@ mod tests {
 
     #[test]
     fn rubbish_does_no_harm() {
-        for raw in [&b""[..], b"\0\0\0", b"From:", b"Content-Type: multipart/mixed; boundary=\"\"\r\n\r\n--\r\n--", b"Content-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\n"] {
+        for raw in [
+            &b""[..],
+            b"\0\0\0",
+            b"From:",
+            b"Content-Type: multipart/mixed; boundary=\"\"\r\n\r\n--\r\n--",
+            b"Content-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\n",
+        ] {
             head(raw);
             body(raw);
             assert!(attachment(raw, 9).is_none());

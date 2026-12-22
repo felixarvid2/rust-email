@@ -32,10 +32,68 @@ pub fn safe_name(name: &str) -> String {
 /// Programs, and files that can start one.
 pub fn risky(name: &str) -> bool {
     const ENDS: [&str; 62] = [
-        "appimage", "apk", "app", "bash", "bat", "chm", "cmd", "com", "cpl", "deb", "desktop", "dll", "dmg", "docm", "dotm", "exe", "flatpakref",
-        "gadget", "hta", "htm", "html", "img", "inf", "iso", "jar", "jnlp", "js", "jse", "lnk", "mhtml", "msc", "msi", "msix", "msp", "one", "pif",
-        "pl", "potm", "ppam", "pptm", "ps1", "py", "rb", "reg", "rpm", "run", "scr", "sct", "service", "sh", "shtml", "so", "svg", "url", "vbe", "vbs",
-        "vhd", "vhdx", "wsf", "xhtml", "xlam", "xlsm",
+        "appimage",
+        "apk",
+        "app",
+        "bash",
+        "bat",
+        "chm",
+        "cmd",
+        "com",
+        "cpl",
+        "deb",
+        "desktop",
+        "dll",
+        "dmg",
+        "docm",
+        "dotm",
+        "exe",
+        "flatpakref",
+        "gadget",
+        "hta",
+        "htm",
+        "html",
+        "img",
+        "inf",
+        "iso",
+        "jar",
+        "jnlp",
+        "js",
+        "jse",
+        "lnk",
+        "mhtml",
+        "msc",
+        "msi",
+        "msix",
+        "msp",
+        "one",
+        "pif",
+        "pl",
+        "potm",
+        "ppam",
+        "pptm",
+        "ps1",
+        "py",
+        "rb",
+        "reg",
+        "rpm",
+        "run",
+        "scr",
+        "sct",
+        "service",
+        "sh",
+        "shtml",
+        "so",
+        "svg",
+        "url",
+        "vbe",
+        "vbs",
+        "vhd",
+        "vhdx",
+        "wsf",
+        "xhtml",
+        "xlam",
+        "xlsm",
     ];
     let name = clean(name).to_lowercase();
     name.trim_end_matches(['.', ' ']).rsplit_once('.').is_some_and(|(_, e)| ENDS.contains(&e))
@@ -44,7 +102,9 @@ pub fn risky(name: &str) -> bool {
 fn downloads() -> PathBuf {
     let dirs = std::fs::read_to_string(home().join(".config/user-dirs.dirs")).unwrap_or_default();
     dirs.lines()
-        .find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR=\"")?.strip_suffix('"').map(|p| p.replace("$HOME", &home().to_string_lossy())))
+        .find_map(|l| {
+            l.trim().strip_prefix("XDG_DOWNLOAD_DIR=\"")?.strip_suffix('"').map(|p| p.replace("$HOME", &home().to_string_lossy()))
+        })
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home().join("Downloads"))

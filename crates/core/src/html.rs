@@ -147,8 +147,9 @@ impl Page {
 
 // ── Plain text ──────────────────────────────────────────────────────────
 
-static LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\b(?:https?://|www\.)[^\s<>"'`{}|\\^]{1,2000}|\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b"#).expect("a rule"));
+static LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:https?://|www\.)[^\s<>"'`{}|\\^]{1,2000}|\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b"#).expect("a rule")
+});
 
 /// "Den 1 maj 2026 skrev Anna:" before what is answered.
 static WROTE: LazyLock<Regex> = LazyLock::new(|| {
@@ -254,7 +255,8 @@ fn quoted_from(blocks: &[Block]) -> Option<usize> {
             return false;
         }
         let next = || blocks.iter().skip(*i).take(5).map(plain).collect::<Vec<_>>().join("\n");
-        (WROTE.is_match(&s) && blocks.get(i + 1).is_some_and(|b| is_quote(b) || s.contains("---"))) || (FROM.is_match(&s) && SENT.is_match(&next()))
+        (WROTE.is_match(&s) && blocks.get(i + 1).is_some_and(|b| is_quote(b) || s.contains("---")))
+            || (FROM.is_match(&s) && SENT.is_match(&next()))
     });
     let start = match (from, head) {
         (Some(a), Some(b)) => a.min(b),
@@ -295,7 +297,8 @@ pub fn from_html(html: &str) -> Page {
         at = next;
     }
     let dom = parser.finish();
-    let mut l = Layout { page: Page { cut: at < html.len(), ..Page::default() }, spans: vec![], marker: None, hidden: HashSet::new(), known: None };
+    let mut l =
+        Layout { page: Page { cut: at < html.len(), ..Page::default() }, spans: vec![], marker: None, hidden: HashSet::new(), known: None };
     l.styles(&dom.document, 0);
     l.walk(&dom.document, &Style::default(), 0);
     l.flush(&Style::default());
@@ -310,7 +313,6 @@ pub fn from_html(html: &str) -> Page {
     .filter(|i| *i < l.page.blocks.len());
     l.page
 }
-
 
 fn attr(h: &Handle, name: &str) -> Option<String> {
     let NodeData::Element { attrs, .. } = &h.data else { return None };
@@ -368,7 +370,9 @@ impl Layout {
             for r in RULE.captures_iter(&without_at_rules(&sheet)) {
                 if hides(&r[2]) {
                     for s in r[1].split(',') {
-                        if let Some(c) = s.trim().rsplit(['.', ' ']).next().filter(|_| s.trim().starts_with('.') && !s.trim().contains([' ', ':', '>'])) {
+                        if let Some(c) =
+                            s.trim().rsplit(['.', ' ']).next().filter(|_| s.trim().starts_with('.') && !s.trim().contains([' ', ':', '>']))
+                        {
                             self.hidden.insert(c.to_lowercase());
                         }
                     }
@@ -481,13 +485,19 @@ impl Layout {
         if css(&style, "font-style").is_some_and(|v| v.eq_ignore_ascii_case("italic")) {
             new.span.italic = true;
         }
-        if class.contains("gmail_quote") || id == "appendonsend" || id == "divrplyfwdmsg" || class.contains("moz-cite-prefix") || class.contains("yahoo_quoted") {
+        if class.contains("gmail_quote")
+            || id == "appendonsend"
+            || id == "divrplyfwdmsg"
+            || class.contains("moz-cite-prefix")
+            || class.contains("yahoo_quoted")
+        {
             self.flush(st);
             self.known.get_or_insert(self.page.blocks.len());
         }
         match name.as_str() {
-            "script" | "style" | "head" | "title" | "meta" | "link" | "template" | "noscript" | "iframe" | "object" | "embed" | "applet"
-            | "svg" | "math" | "canvas" | "video" | "audio" | "select" | "textarea" | "input" | "datalist" | "frame" | "frameset" => {}
+            "script" | "style" | "head" | "title" | "meta" | "link" | "template" | "noscript" | "iframe" | "object" | "embed"
+            | "applet" | "svg" | "math" | "canvas" | "video" | "audio" | "select" | "textarea" | "input" | "datalist" | "frame"
+            | "frameset" => {}
             "br" => {
                 if self.spans.is_empty() {
                     return;
@@ -574,8 +584,9 @@ impl Layout {
                 self.flush(&new);
             }
             "tr" => self.table_row(h, st, &new, depth),
-            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "nav" | "center" | "table" | "tbody" | "thead" | "tfoot"
-            | "td" | "caption" | "dl" | "dt" | "dd" | "figure" | "figcaption" | "fieldset" | "form" | "legend" | "details" | "summary" => {
+            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "nav" | "center" | "table" | "tbody"
+            | "thead" | "tfoot" | "td" | "caption" | "dl" | "dt" | "dd" | "figure" | "figcaption" | "fieldset" | "form" | "legend"
+            | "details" | "summary" => {
                 // The number of an item stands before its first paragraph
                 let marker = if self.spans.is_empty() { self.marker.take() } else { None };
                 self.flush(st);
@@ -748,7 +759,20 @@ pub fn original(html: &str, title: &str, pictures: bool) -> String {
     let clean = ammonia::Builder::default()
         .add_tags(["style", "font", "center"])
         .rm_clean_content_tags(["style"])
-        .add_generic_attributes(["style", "class", "width", "height", "align", "valign", "bgcolor", "color", "border", "cellpadding", "cellspacing", "dir"])
+        .add_generic_attributes([
+            "style",
+            "class",
+            "width",
+            "height",
+            "align",
+            "valign",
+            "bgcolor",
+            "color",
+            "border",
+            "cellpadding",
+            "cellspacing",
+            "dir",
+        ])
         .add_tag_attributes("font", ["face", "size"])
         .url_schemes(["https", "http", "mailto", "data"].into())
         .link_rel(Some("noopener noreferrer nofollow"))
@@ -781,9 +805,13 @@ mod tests {
 
     #[test]
     fn nothing_runs() {
-        let s = words("<script>alert(1)</script><style>p{}</style><iframe src=x>i</iframe><svg><script>x</script></svg><form action=x><input value=hej><p onclick=x>Kvar</p></form><object>o</object>");
+        let s = words(
+            "<script>alert(1)</script><style>p{}</style><iframe src=x>i</iframe><svg><script>x</script></svg><form action=x><input value=hej><p onclick=x>Kvar</p></form><object>o</object>",
+        );
         assert_eq!(s, "Kvar");
-        let p = from_html("<a href='javascript:alert(1)'>klicka</a> <a href=' HTTPS://A.se/x '>bra</a><img src='file:///etc/passwd'><img src='x.png'>");
+        let p = from_html(
+            "<a href='javascript:alert(1)'>klicka</a> <a href=' HTTPS://A.se/x '>bra</a><img src='file:///etc/passwd'><img src='x.png'>",
+        );
         assert_eq!(p.links(), [("https://a.se/x".to_string(), "bra".to_string())]);
         assert!(p.remote().is_empty() && p.blocks.len() == 1);
     }
@@ -823,8 +851,13 @@ mod tests {
 
     #[test]
     fn tables() {
-        assert_eq!(words("<table><tr><th>Vara</th><th>Pris</th></tr><tr><td>Kaffe</td><td><p>45 kr</p></td></tr></table>"), "Vara  ·  Pris\n\nKaffe  ·  45 kr");
-        let s = words("<table><tr><td><table><tr><td><p>Ett</p><p>Två</p></td></tr></table></td><td><img src='https://a.se/x.png'></td></tr></table>");
+        assert_eq!(
+            words("<table><tr><th>Vara</th><th>Pris</th></tr><tr><td>Kaffe</td><td><p>45 kr</p></td></tr></table>"),
+            "Vara  ·  Pris\n\nKaffe  ·  45 kr"
+        );
+        let s = words(
+            "<table><tr><td><table><tr><td><p>Ett</p><p>Två</p></td></tr></table></td><td><img src='https://a.se/x.png'></td></tr></table>",
+        );
         assert_eq!(s, "Ett\n\nTvå");
     }
 
@@ -849,7 +882,10 @@ mod tests {
         let p = from_text("Se https://a.se/x(1). Eller (www.b.se/y), eller skriv till a@c.se!");
         let l: Vec<String> = p.links().into_iter().map(|l| l.0).collect();
         assert_eq!(l, ["https://a.se/x(1)", "https://www.b.se/y", "mailto:a@c.se"]);
-        assert_eq!(from_html("<a href='https://a.se/hemlig?nyckel=1'>Återställ</a>").words(true, true), format!("Återställ [{} a.se]", crate::tr("länk:", "link:")));
+        assert_eq!(
+            from_html("<a href='https://a.se/hemlig?nyckel=1'>Återställ</a>").words(true, true),
+            format!("Återställ [{} a.se]", crate::tr("länk:", "link:"))
+        );
     }
 
     #[test]
@@ -873,7 +909,11 @@ mod tests {
 
     #[test]
     fn the_original_is_kept_in_check() {
-        let s = original("<html><head><meta http-equiv=refresh content='0;url=https://x'></head><script>x()</script><base href=//e><p style='color:red' onclick=y>Hej</p><img src=https://a.se/b.png><form><input></form>", "</title><script>", false);
+        let s = original(
+            "<html><head><meta http-equiv=refresh content='0;url=https://x'></head><script>x()</script><base href=//e><p style='color:red' onclick=y>Hej</p><img src=https://a.se/b.png><form><input></form>",
+            "</title><script>",
+            false,
+        );
         assert!(s.contains("img-src data:;") && s.contains("color:red") && s.contains("default-src 'none'"));
         for bad in ["<script", "onclick", "refresh", "<base", "<form", "<input"] {
             assert!(!s.contains(bad), "{bad}");

@@ -89,7 +89,9 @@ impl Query {
 
     /// The same for the mail server.
     pub fn imap(&self) -> String {
-        let quote = |s: &str| format!("\"{}\"", s.chars().filter(|c| !c.is_control()).collect::<String>().replace('\\', "\\\\").replace('"', "\\\""));
+        let quote = |s: &str| {
+            format!("\"{}\"", s.chars().filter(|c| !c.is_control()).collect::<String>().replace('\\', "\\\\").replace('"', "\\\""))
+        };
         let mut v: Vec<String> = vec![];
         for (k, words) in [("TEXT", &self.words), ("FROM", &self.from), ("TO", &self.to), ("SUBJECT", &self.subject)] {
             v.extend(words.iter().map(|w| format!("{k} {}", quote(w))));

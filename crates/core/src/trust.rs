@@ -122,7 +122,11 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
     match head.auth {
         Auth::Pass => v.push(note(
             Level::Good,
-            if sv() { format!("{} intygar att mejlet kommer därifrån.", links::owner(&domain)) } else { format!("{} vouches for the message.", links::owner(&domain)) },
+            if sv() {
+                format!("{} intygar att mejlet kommer därifrån.", links::owner(&domain))
+            } else {
+                format!("{} vouches for the message.", links::owner(&domain))
+            },
         )),
         Auth::Fail => v.push(note(
             Level::Danger,
@@ -139,14 +143,25 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
     if let Some(s) = said.filter(|s| !links::same_owner(s.rsplit('@').next().unwrap_or_default(), &domain)) {
         v.push(note(
             Level::Danger,
-            if sv() { format!("Namnet säger {s}, men avsändaren är {}.", head.from.email) } else { format!("The name says {s}, but the sender is {}.", head.from.email) },
+            if sv() {
+                format!("Namnet säger {s}, men avsändaren är {}.", head.from.email)
+            } else {
+                format!("The name says {s}, but the sender is {}.", head.from.email)
+            },
         ));
     }
     let name = skeleton(&head.from.name);
     let brand = BRANDS.iter().find(|(b, _)| name.contains(&skeleton(b)));
     if !known.written_to {
         if let Some(k) = looks_like(&domain, &known.domains) {
-            v.push(note(Level::Danger, if sv() { format!("{domain} liknar {k}, men är något annat.") } else { format!("{domain} looks like {k}, but is something else.") }));
+            v.push(note(
+                Level::Danger,
+                if sv() {
+                    format!("{domain} liknar {k}, men är något annat.")
+                } else {
+                    format!("{domain} looks like {k}, but is something else.")
+                },
+            ));
         } else if let Some((b, own)) = brand
             && !own.contains(&links::owner(&domain).as_str())
             && !domain.is_empty()
@@ -156,7 +171,11 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
             let real = own[0];
             v.push(note(
                 Level::Warn,
-                if sv() { format!("Avsändaren kallar sig {}, men skriver från {domain} och inte {real}.", head.from.name) } else { format!("The sender goes by {}, but writes from {domain} and not {real}.", head.from.name) },
+                if sv() {
+                    format!("Avsändaren kallar sig {}, men skriver från {domain} och inte {real}.", head.from.name)
+                } else {
+                    format!("The sender goes by {}, but writes from {domain} and not {real}.", head.from.name)
+                },
             ));
         }
     }
@@ -164,7 +183,14 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
     if let Some(r) = elsewhere
         && !head.unsubscribe.any()
     {
-        v.push(note(Level::Warn, if sv() { format!("Svar går till en annan adress: {}", r.email) } else { format!("Answers go to another address: {}", r.email) }));
+        v.push(note(
+            Level::Warn,
+            if sv() {
+                format!("Svar går till en annan adress: {}", r.email)
+            } else {
+                format!("Answers go to another address: {}", r.email)
+            },
+        ));
     }
     let mut strange: Vec<String> = found
         .iter()
@@ -179,7 +205,11 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
     if let Some(f) = files.iter().find(|f| files::risky(&f.name)) {
         v.push(note(
             Level::Danger,
-            if sv() { format!("Bilagan {} är ett program eller kan starta ett. Kuvert öppnar den inte.", f.name) } else { format!("The attachment {} is a program or can start one. Kuvert does not open it.", f.name) },
+            if sv() {
+                format!("Bilagan {} är ett program eller kan starta ett. Kuvert öppnar den inte.", f.name)
+            } else {
+                format!("The attachment {} is a program or can start one. Kuvert does not open it.", f.name)
+            },
         ));
     }
     if known.first_time && head.category == crate::message::Category::Main {

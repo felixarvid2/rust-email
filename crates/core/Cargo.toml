@@ -48,3 +48,7 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 # Servers on this computer without TLS, and secrets in memory: for the tests
 # and the demo. A release is never built with it (tools/kontroll.sh checks).
 test-server = []
+
+[[test]]
+name = "engine"
+required-features = ["test-server"]

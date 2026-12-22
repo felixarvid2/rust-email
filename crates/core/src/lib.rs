@@ -4,9 +4,11 @@
 pub mod address;
 pub mod compose;
 pub mod config;
+pub mod engine;
 pub mod files;
 pub mod html;
 pub mod i18n;
+pub mod imap;
 pub mod links;
 pub mod message;
 pub mod oauth;

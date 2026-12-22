@@ -161,12 +161,26 @@ impl Filter {
 /// What waits to be done on the server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
-    Flag { message: i64, star: bool, on: bool },
+    Flag {
+        message: i64,
+        star: bool,
+        on: bool,
+    },
     /// `from` and `uid` are where it was on the server. Without a uid it is
     /// found by its id.
-    Move { message: i64, from: i64, uid: Option<u32>, to: i64, message_id: String },
+    Move {
+        message: i64,
+        from: i64,
+        uid: Option<u32>,
+        to: i64,
+        message_id: String,
+    },
     /// For good: only from the trash.
-    Delete { from: i64, uid: Option<u32>, message_id: String },
+    Delete {
+        from: i64,
+        uid: Option<u32>,
+        message_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -215,7 +229,7 @@ fn e(e: rusqlite::Error) -> String {
 
 const TABLES: &str = "
 CREATE TABLE accounts(id INTEGER PRIMARY KEY, provider TEXT NOT NULL, email TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL, color INTEGER NOT NULL, signature TEXT NOT NULL DEFAULT '');
-CREATE TABLE folders(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, name TEXT NOT NULL, title TEXT NOT NULL, role INTEGER NOT NULL, validity INTEGER NOT NULL DEFAULT 0, UNIQUE(account, name));
+CREATE TABLE folders(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, name TEXT NOT NULL, title TEXT NOT NULL, role INTEGER NOT NULL, validity INTEGER NOT NULL DEFAULT 0, floor INTEGER NOT NULL DEFAULT 0, UNIQUE(account, name));
 CREATE TABLE messages(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, folder INTEGER NOT NULL REFERENCES folders ON DELETE CASCADE, uid INTEGER, hash TEXT NOT NULL, thread INTEGER NOT NULL, date INTEGER NOT NULL, sort INTEGER NOT NULL, seen INTEGER NOT NULL, starred INTEGER NOT NULL, answered INTEGER NOT NULL, from_email TEXT NOT NULL, category INTEGER NOT NULL, head TEXT NOT NULL, preview TEXT NOT NULL DEFAULT '', files INTEGER NOT NULL, size INTEGER NOT NULL, snoozed INTEGER, UNIQUE(folder, uid));
 CREATE INDEX by_thread ON messages(thread);
 CREATE INDEX by_hash ON messages(hash);
@@ -320,7 +334,10 @@ impl Store {
         // gone: the user has to say, rather than it being sent twice
         c.execute(
             "UPDATE outbox SET sending = 0, error = ?1 WHERE sending = 1",
-            [tr("Kuvert stängdes medan mejlet skickades. Titta i Skickat innan du försöker igen.", "Kuvert ended while this was being sent. Look in Sent before you try again.")],
+            [tr(
+                "Kuvert stängdes medan mejlet skickades. Titta i Skickat innan du försöker igen.",
+                "Kuvert ended while this was being sent. Look in Sent before you try again.",
+            )],
         )
         .map_err(e)?;
         Ok(Self(Arc::new(Mutex::new(c))))
@@ -368,7 +385,12 @@ impl Store {
     }
 
     pub fn change_account(&self, a: &Account) -> R<()> {
-        self.c().execute("UPDATE accounts SET name = ?2, color = ?3, signature = ?4 WHERE id = ?1", params![a.id, a.name, a.color as i64, a.signature]).map_err(e)?;
+        self.c()
+            .execute(
+                "UPDATE accounts SET name = ?2, color = ?3, signature = ?4 WHERE id = ?1",
+                params![a.id, a.name, a.color as i64, a.signature],
+            )
+            .map_err(e)?;
         Ok(())
     }
 
@@ -416,38 +438,66 @@ impl Store {
         let args = std::iter::once(Value::from(account)).chain(now.iter().map(|(n, ..)| Value::from(n.clone())));
         let gone = format!("account = ? AND name NOT IN ({})", marks(now.len()));
         let args: Vec<Value> = args.collect();
-        t.execute(&format!("DELETE FROM words WHERE rowid IN (SELECT id FROM messages WHERE folder IN (SELECT id FROM folders WHERE {gone}))"), params_from_iter(&args))
-            .map_err(e)?;
+        t.execute(
+            &format!("DELETE FROM words WHERE rowid IN (SELECT id FROM messages WHERE folder IN (SELECT id FROM folders WHERE {gone}))"),
+            params_from_iter(&args),
+        )
+        .map_err(e)?;
         t.execute(&format!("DELETE FROM folders WHERE {gone}"), params_from_iter(&args)).map_err(e)?;
         t.commit().map_err(e)
     }
 
     pub fn folder_of(&self, account: i64, role: Role) -> R<Option<i64>> {
-        self.c().query_row("SELECT id FROM folders WHERE account = ?1 AND role = ?2 ORDER BY id LIMIT 1", params![account, role as i64], |r| r.get(0)).optional().map_err(e)
+        self.c()
+            .query_row("SELECT id FROM folders WHERE account = ?1 AND role = ?2 ORDER BY id LIMIT 1", params![account, role as i64], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(e)
     }
 
     /// When the server has begun to count again, what is known of the folder
-    /// is worth nothing.
-    pub fn validity(&self, folder: i64, validity: u32) -> R<()> {
+    /// is worth nothing. Returns true then.
+    pub fn validity(&self, folder: i64, validity: u32) -> R<bool> {
         let mut c = self.c();
         let old: i64 = c.query_row("SELECT validity FROM folders WHERE id = ?1", [folder], |r| r.get(0)).map_err(e)?;
         if old == i64::from(validity) {
-            return Ok(());
+            return Ok(false);
         }
         let t = c.transaction().map_err(e)?;
         if old != 0 {
             t.execute("DELETE FROM words WHERE rowid IN (SELECT id FROM messages WHERE folder = ?1)", [folder]).map_err(e)?;
             t.execute("DELETE FROM messages WHERE folder = ?1", [folder]).map_err(e)?;
         }
-        t.execute("UPDATE folders SET validity = ?2 WHERE id = ?1", params![folder, validity]).map_err(e)?;
-        t.commit().map_err(e)
+        t.execute("UPDATE folders SET validity = ?2, floor = 0 WHERE id = ?1", params![folder, validity]).map_err(e)?;
+        t.commit().map_err(e)?;
+        Ok(old != 0)
+    }
+
+    /// From this number and up, all that is in the folder is known. Below it
+    /// only what has been searched for. 0: nothing has been fetched yet.
+    pub fn floor(&self, folder: i64) -> R<u32> {
+        self.c().query_row("SELECT floor FROM folders WHERE id = ?1", [folder], |r| r.get(0)).map_err(e)
+    }
+
+    pub fn set_floor(&self, folder: i64, floor: u32) -> R<()> {
+        self.c().execute("UPDATE folders SET floor = ?2 WHERE id = ?1", params![folder, floor]).map_err(e)?;
+        Ok(())
+    }
+
+    pub fn folder(&self, id: i64) -> R<Option<(String, Role)>> {
+        self.c()
+            .query_row("SELECT name, role FROM folders WHERE id = ?1", [id], |r| Ok((r.get(0)?, Role::from_number(r.get(1)?))))
+            .optional()
+            .map_err(e)
     }
 
     // ── From the server ─────────────────────────────────────────────────
 
     pub fn uids(&self, folder: i64) -> R<Vec<(u32, Flags)>> {
         let c = self.c();
-        let mut q = c.prepare("SELECT uid, seen, starred, answered FROM messages WHERE folder = ?1 AND uid IS NOT NULL ORDER BY uid").map_err(e)?;
+        let mut q =
+            c.prepare("SELECT uid, seen, starred, answered FROM messages WHERE folder = ?1 AND uid IS NOT NULL ORDER BY uid").map_err(e)?;
         let v = q.query_map([folder], |r| Ok((r.get(0)?, Flags { seen: r.get(1)?, starred: r.get(2)?, answered: r.get(3)? })));
         v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
@@ -456,7 +506,8 @@ impl Store {
     pub fn arrived(&self, folder: i64, all: &[Arrived]) -> R<Vec<i64>> {
         let mut c = self.c();
         let t = c.transaction().map_err(e)?;
-        let (account, role): (i64, i64) = t.query_row("SELECT account, role FROM folders WHERE id = ?1", [folder], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+        let (account, role): (i64, i64) =
+            t.query_row("SELECT account, role FROM folders WHERE id = ?1", [folder], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
         let role = Role::from_number(role);
         let mut new = vec![];
         for a in all {
@@ -482,7 +533,11 @@ impl Store {
             let thread = thread_for(&t, account, &head)?;
             // The words may be known from another folder
             let old: Option<(String, bool)> = t
-                .query_row("SELECT preview, files FROM messages WHERE hash = ?1 AND EXISTS(SELECT 1 FROM bodies b WHERE b.hash = ?1) LIMIT 1", [&hash], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row(
+                    "SELECT preview, files FROM messages WHERE hash = ?1 AND EXISTS(SELECT 1 FROM bodies b WHERE b.hash = ?1) LIMIT 1",
+                    [&hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .optional()
                 .map_err(e)?;
             let first = t.query_row("SELECT count(*) FROM messages WHERE hash = ?1", [&hash], |r| r.get::<_, i64>(0)).map_err(e)? == 0;
@@ -502,9 +557,14 @@ impl Store {
             }
             let thread = if thread == 0 { id } else { thread };
             for r in head.refs.iter().chain([&head.message_id]).filter(|r| !r.is_empty()) {
-                t.execute("INSERT OR REPLACE INTO refs(account, message_id, thread) VALUES(?1, ?2, ?3)", params![account, r, thread]).map_err(e)?;
+                t.execute("INSERT OR REPLACE INTO refs(account, message_id, thread) VALUES(?1, ?2, ?3)", params![account, r, thread])
+                    .map_err(e)?;
             }
-            let raw: Option<Vec<u8>> = if old.is_some() { t.query_row("SELECT raw FROM bodies WHERE hash = ?1", [&hash], |r| r.get(0)).optional().map_err(e)? } else { None };
+            let raw: Option<Vec<u8>> = if old.is_some() {
+                t.query_row("SELECT raw FROM bodies WHERE hash = ?1", [&hash], |r| r.get(0)).optional().map_err(e)?
+            } else {
+                None
+            };
             index(&t, id, &head, &raw.map_or(String::new(), |r| message::body(&r).page.words(false, true)))?;
             if first {
                 count_people(&t, role, &head)?;
@@ -536,7 +596,11 @@ impl Store {
         let mut c = self.c();
         let t = c.transaction().map_err(e)?;
         for uid in uids {
-            if let Some(id) = t.query_row("SELECT id FROM messages WHERE folder = ?1 AND uid = ?2", params![folder, uid], |r| r.get(0)).optional().map_err(e)? {
+            if let Some(id) = t
+                .query_row("SELECT id FROM messages WHERE folder = ?1 AND uid = ?2", params![folder, uid], |r| r.get(0))
+                .optional()
+                .map_err(e)?
+            {
                 drop_message(&t, id)?;
             }
         }
@@ -551,7 +615,9 @@ impl Store {
                 "SELECT m.id, m.folder, m.uid, m.size FROM messages m JOIN folders f ON f.id = m.folder WHERE m.account = ?1 AND m.uid IS NOT NULL AND m.size <= ?2 AND f.role NOT IN (3, 4) AND NOT EXISTS(SELECT 1 FROM bodies b WHERE b.hash = m.hash) GROUP BY m.hash ORDER BY m.date DESC LIMIT ?3",
             )
             .map_err(e)?;
-        let v = q.query_map(params![account, largest as i64, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.unsigned_abs())));
+        let v = q.query_map(params![account, largest as i64, limit as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.unsigned_abs()))
+        });
         v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
@@ -563,7 +629,9 @@ impl Store {
         let files = body.attachments.iter().any(|a| !a.inline);
         let mut c = self.c();
         let t = c.transaction().map_err(e)?;
-        let Some(hash) = t.query_row("SELECT hash FROM messages WHERE id = ?1", [message], |r| r.get::<_, String>(0)).optional().map_err(e)? else {
+        let Some(hash) =
+            t.query_row("SELECT hash FROM messages WHERE id = ?1", [message], |r| r.get::<_, String>(0)).optional().map_err(e)?
+        else {
             return Ok(());
         };
         t.execute("INSERT OR REPLACE INTO bodies(hash, raw) VALUES(?1, ?2)", params![hash, raw]).map_err(e)?;
@@ -580,7 +648,10 @@ impl Store {
     }
 
     pub fn body(&self, message: i64) -> R<Option<Vec<u8>>> {
-        self.c().query_row("SELECT b.raw FROM bodies b JOIN messages m ON m.hash = b.hash WHERE m.id = ?1", [message], |r| r.get(0)).optional().map_err(e)
+        self.c()
+            .query_row("SELECT b.raw FROM bodies b JOIN messages m ON m.hash = b.hash WHERE m.id = ?1", [message], |r| r.get(0))
+            .optional()
+            .map_err(e)
     }
 
     // ── To look at ──────────────────────────────────────────────────────
@@ -593,7 +664,9 @@ impl Store {
     pub fn thread(&self, thread: i64) -> R<Vec<Message>> {
         let c = self.c();
         // From the folder that says the most: the inbox before the archive
-        let mut q = c.prepare(&format!("{MESSAGE} WHERE m.thread = ?1 GROUP BY m.hash HAVING f.role = MIN(f.role) ORDER BY m.date, m.id")).map_err(e)?;
+        let mut q = c
+            .prepare(&format!("{MESSAGE} WHERE m.thread = ?1 GROUP BY m.hash HAVING f.role = MIN(f.role) ORDER BY m.date, m.id"))
+            .map_err(e)?;
         let v: Vec<Message> = q.query_map([thread], message).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
         // What is thrown away is not shown among the rest
         let kept: Vec<Message> = v.iter().filter(|m| !matches!(m.role, Role::Trash | Role::Junk | Role::Drafts)).cloned().collect();
@@ -651,13 +724,31 @@ impl Store {
         let c = self.c();
         let mut q = c.prepare(&sql).map_err(e)?;
         let rows = q.query_map(params_from_iter(&args), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, i64>(6)?, r.get::<_, Option<i64>>(7)?, r.get::<_, i64>(8)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, i64>(8)?,
+            ))
         });
         let rows: Vec<_> = rows.map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
         let mut of = c.prepare_cached("SELECT m.head, m.preview, m.account, m.answered, f.role FROM messages m JOIN folders f ON f.id = m.folder WHERE m.thread = ?1 AND (f.role NOT IN (3, 4, 5) OR m.id = ?2) GROUP BY m.hash ORDER BY m.date, m.id").map_err(e)?;
         let mut out = Vec::with_capacity(rows.len());
         for (thread, date, ids, seen, starred, files, kind, snoozed, newest) in rows {
-            let all = of.query_map([thread, newest], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?, Role::from_number(r.get(4)?))));
+            let all = of.query_map([thread, newest], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, bool>(3)?,
+                    Role::from_number(r.get(4)?),
+                ))
+            });
             let all: Vec<(Head, String, i64, bool, Role)> = all
                 .map_err(e)?
                 .map(|r| r.map(|(h, p, a, w, r)| (serde_json::from_str(&h).unwrap_or_default(), p, a, w, r)))
@@ -785,7 +876,9 @@ impl Store {
                 c.execute("DELETE FROM ops WHERE id = ?1", [id]).map_err(e)? > 0
             };
             if waiting {
-                self.c().execute("UPDATE OR REPLACE messages SET folder = ?2, uid = ?3 WHERE id = ?1", params![message, from, uid]).map_err(e)?;
+                self.c()
+                    .execute("UPDATE OR REPLACE messages SET folder = ?2, uid = ?3 WHERE id = ?1", params![message, from, uid])
+                    .map_err(e)?;
             } else {
                 self.move_to_folder(&[*message], *from, 0)?;
             }
@@ -835,14 +928,15 @@ impl Store {
         Ok(v.into_iter().filter_map(|(id, op)| Some(Waiting { id, op: serde_json::from_str(&op).ok()? })).collect())
     }
 
-    /// When the next one that waits can be done, or is to be sent.
-    pub fn next_time(&self, account: i64) -> R<Option<i64>> {
+    /// When the next one that waits can be done.
+    pub fn next_op(&self, account: i64) -> R<Option<i64>> {
+        self.c().query_row("SELECT MIN(not_before) FROM ops WHERE account = ?1", [account], |r| r.get(0)).map_err(e)
+    }
+
+    /// When the next one is to be sent.
+    pub fn next_post(&self, account: i64) -> R<Option<i64>> {
         self.c()
-            .query_row(
-                "SELECT MIN(t) FROM (SELECT MIN(not_before) t FROM ops WHERE account = ?1 UNION ALL SELECT MIN(send_at) FROM outbox WHERE account = ?1 AND error IS NULL)",
-                [account],
-                |r| r.get(0),
-            )
+            .query_row("SELECT MIN(send_at) FROM outbox WHERE account = ?1 AND error IS NULL AND sending = 0", [account], |r| r.get(0))
             .map_err(e)
     }
 
@@ -864,7 +958,9 @@ impl Store {
         }
         self.done(w.id)?;
         if let Op::Move { message, from, uid, .. } = &w.op {
-            self.c().execute("UPDATE OR REPLACE messages SET folder = ?2, uid = ?3 WHERE id = ?1 AND uid IS NULL", params![message, from, uid]).map_err(e)?;
+            self.c()
+                .execute("UPDATE OR REPLACE messages SET folder = ?2, uid = ?3 WHERE id = ?1 AND uid IS NULL", params![message, from, uid])
+                .map_err(e)?;
         }
         Ok(true)
     }
@@ -887,13 +983,19 @@ impl Store {
 
     fn outgoing(&self, which: &str, args: &[i64]) -> R<Vec<Outgoing>> {
         let c = self.c();
-        let mut q = c.prepare(&format!("SELECT id, account, draft, raw, message_id, recipients, send_at, error FROM outbox WHERE {which}")).map_err(e)?;
+        let mut q = c
+            .prepare(&format!("SELECT id, account, draft, raw, message_id, recipients, send_at, error FROM outbox WHERE {which}"))
+            .map_err(e)?;
         let v = q.query_map(params_from_iter(args), |r| {
             Ok(Outgoing {
                 id: r.get(0)?,
                 account: r.get(1)?,
                 draft: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
-                built: Built { raw: r.get(3)?, message_id: r.get(4)?, recipients: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default() },
+                built: Built {
+                    raw: r.get(3)?,
+                    message_id: r.get(4)?,
+                    recipients: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                },
                 send_at: r.get(6)?,
                 error: r.get(7)?,
             })
@@ -903,7 +1005,12 @@ impl Store {
 
     /// The next one to send now. From here on it cannot be taken back.
     pub fn take_outgoing(&self, account: i64, now: i64) -> R<Option<Outgoing>> {
-        let Some(o) = self.outgoing("account = ?1 AND send_at <= ?2 AND error IS NULL AND sending = 0 ORDER BY send_at LIMIT 1", &[account, now])?.pop() else { return Ok(None) };
+        let Some(o) = self
+            .outgoing("account = ?1 AND send_at <= ?2 AND error IS NULL AND sending = 0 ORDER BY send_at LIMIT 1", &[account, now])?
+            .pop()
+        else {
+            return Ok(None);
+        };
         let taken = self.c().execute("UPDATE outbox SET sending = 1 WHERE id = ?1 AND sending = 0", [o.id]).map_err(e)?;
         Ok((taken > 0).then_some(o))
     }
@@ -920,7 +1027,11 @@ impl Store {
         let t = c.transaction().map_err(e)?;
         t.execute("DELETE FROM outbox WHERE id = ?1", [o.id]).map_err(e)?;
         for r in &o.built.recipients {
-            t.execute("INSERT INTO senders(email, written) VALUES(?1, 1) ON CONFLICT(email) DO UPDATE SET written = written + 1", [r.to_lowercase()]).map_err(e)?;
+            t.execute(
+                "INSERT INTO senders(email, written) VALUES(?1, 1) ON CONFLICT(email) DO UPDATE SET written = written + 1",
+                [r.to_lowercase()],
+            )
+            .map_err(e)?;
         }
         if !o.draft.answers.is_empty() {
             t.execute(
@@ -934,7 +1045,12 @@ impl Store {
 
     /// `Some`: the user has to do something. `None`: it is tried again.
     pub fn not_sent(&self, id: i64, error: Option<&str>) -> R<()> {
-        self.c().execute("UPDATE outbox SET sending = 0, error = ?2, send_at = MAX(send_at, ?3) WHERE id = ?1", params![id, error, when::now() + 20]).map_err(e)?;
+        self.c()
+            .execute(
+                "UPDATE outbox SET sending = 0, error = ?2, send_at = MAX(send_at, ?3) WHERE id = ?1",
+                params![id, error, when::now() + 20],
+            )
+            .map_err(e)?;
         Ok(())
     }
 
@@ -945,14 +1061,25 @@ impl Store {
 
     pub fn save_draft(&self, id: Option<i64>, account: i64, draft: &Draft) -> R<i64> {
         let c = self.c();
-        c.execute("INSERT OR REPLACE INTO drafts(id, account, draft, changed) VALUES(?1, ?2, ?3, ?4)", params![id, account, json(draft), when::now()]).map_err(e)?;
+        c.execute(
+            "INSERT OR REPLACE INTO drafts(id, account, draft, changed) VALUES(?1, ?2, ?3, ?4)",
+            params![id, account, json(draft), when::now()],
+        )
+        .map_err(e)?;
         Ok(c.last_insert_rowid())
     }
 
     pub fn drafts(&self) -> R<Vec<Saved>> {
         let c = self.c();
         let mut q = c.prepare("SELECT id, account, draft, changed FROM drafts ORDER BY changed DESC, id DESC").map_err(e)?;
-        let v = q.query_map([], |r| Ok(Saved { id: r.get(0)?, account: r.get(1)?, draft: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(), changed: r.get(3)? }));
+        let v = q.query_map([], |r| {
+            Ok(Saved {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                draft: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                changed: r.get(3)?,
+            })
+        });
         v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
@@ -965,17 +1092,29 @@ impl Store {
 
     /// From now on, mail from there is of that kind.
     pub fn teach(&self, email: &str, k: Category) -> R<()> {
-        self.c().execute("INSERT INTO senders(email, category) VALUES(?1, ?2) ON CONFLICT(email) DO UPDATE SET category = excluded.category", params![email.to_lowercase(), k.number()]).map_err(e)?;
+        self.c()
+            .execute(
+                "INSERT INTO senders(email, category) VALUES(?1, ?2) ON CONFLICT(email) DO UPDATE SET category = excluded.category",
+                params![email.to_lowercase(), k.number()],
+            )
+            .map_err(e)?;
         Ok(())
     }
 
     pub fn known(&self, m: &Message) -> R<Known> {
         let c = self.c();
         let email = m.head.from.email.to_lowercase();
-        let written = |email: &str| -> R<i64> { Ok(c.query_row("SELECT written FROM senders WHERE email = ?1", [email], |r| r.get(0)).optional().map_err(e)?.unwrap_or(0)) };
+        let written = |email: &str| -> R<i64> {
+            Ok(c.query_row("SELECT written FROM senders WHERE email = ?1", [email], |r| r.get(0)).optional().map_err(e)?.unwrap_or(0))
+        };
         let written_to = written(&email)? > 0;
-        let before: i64 = c.query_row("SELECT count(DISTINCT hash) FROM messages WHERE from_email = ?1 AND date < ?2", params![email, m.head.date], |r| r.get(0)).map_err(e)?;
-        let mut q = c.prepare("SELECT DISTINCT substr(email, instr(email, '@') + 1) FROM senders WHERE written > 0 LIMIT 2000").map_err(e)?;
+        let before: i64 = c
+            .query_row("SELECT count(DISTINCT hash) FROM messages WHERE from_email = ?1 AND date < ?2", params![email, m.head.date], |r| {
+                r.get(0)
+            })
+            .map_err(e)?;
+        let mut q =
+            c.prepare("SELECT DISTINCT substr(email, instr(email, '@') + 1) FROM senders WHERE written > 0 LIMIT 2000").map_err(e)?;
         let domains = q.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
         Ok(Known { first_time: !written_to && before == 0, written_to, domains })
     }
@@ -995,7 +1134,11 @@ impl Store {
 }
 
 fn queue(t: &Connection, message: i64, op: &Op, not_before: i64) -> R<Option<i64>> {
-    t.execute("INSERT INTO ops(account, op, not_before) SELECT account, ?2, ?3 FROM messages WHERE id = ?1", params![message, json(op), not_before]).map_err(e)?;
+    t.execute(
+        "INSERT INTO ops(account, op, not_before) SELECT account, ?2, ?3 FROM messages WHERE id = ?1",
+        params![message, json(op), not_before],
+    )
+    .map_err(e)?;
     Ok(Some(t.last_insert_rowid()))
 }
 
@@ -1011,8 +1154,11 @@ fn index(t: &Connection, id: i64, h: &Head, words: &str) -> R<()> {
     let people = |v: &[Address]| v.iter().map(|a| format!("{} {}", a.name, a.email)).collect::<Vec<_>>().join(" ");
     let to: Vec<Address> = h.to.iter().chain(&h.cc).cloned().collect();
     t.execute("DELETE FROM words WHERE rowid = ?1", [id]).map_err(e)?;
-    t.execute("INSERT INTO words(rowid, subject, people_from, people_to, body) VALUES(?1, ?2, ?3, ?4, ?5)", params![id, h.subject, people(std::slice::from_ref(&h.from)), people(&to), words])
-        .map_err(e)?;
+    t.execute(
+        "INSERT INTO words(rowid, subject, people_from, people_to, body) VALUES(?1, ?2, ?3, ?4, ?5)",
+        params![id, h.subject, people(std::slice::from_ref(&h.from)), people(&to), words],
+    )
+    .map_err(e)?;
     Ok(())
 }
 
@@ -1021,7 +1167,10 @@ fn index(t: &Connection, id: i64, h: &Head, words: &str) -> R<()> {
 fn thread_for(t: &Connection, account: i64, h: &Head) -> R<i64> {
     let mut found: Vec<i64> = vec![];
     for r in h.refs.iter().chain([&h.message_id]).filter(|r| !r.is_empty()) {
-        if let Some(n) = t.query_row("SELECT thread FROM refs WHERE account = ?1 AND message_id = ?2", params![account, r], |r| r.get(0)).optional().map_err(e)?
+        if let Some(n) = t
+            .query_row("SELECT thread FROM refs WHERE account = ?1 AND message_id = ?2", params![account, r], |r| r.get(0))
+            .optional()
+            .map_err(e)?
             && !found.contains(&n)
         {
             found.push(n);
@@ -1127,7 +1276,9 @@ mod tests {
     #[test]
     fn conversations() {
         let (s, _, [inb, sent, all, _]) = store();
-        let new = s.arrived(inb, &[arrived(1, "Anna Ek <anna@b.se>", "Möte", "1", "", ""), arrived(2, "Bo <bo@b.se>", "Annat", "2", "", "")]).unwrap();
+        let new = s
+            .arrived(inb, &[arrived(1, "Anna Ek <anna@b.se>", "Möte", "1", "", ""), arrived(2, "Bo <bo@b.se>", "Annat", "2", "", "")])
+            .unwrap();
         assert_eq!(new.len(), 2);
         // Seen again, or in another folder: not new
         assert!(s.arrived(inb, &[arrived(1, "Anna Ek <anna@b.se>", "Möte", "1", "", "")]).unwrap().is_empty());
@@ -1159,7 +1310,7 @@ mod tests {
         // Archived and taken back
         let undo = s.move_to(&ids, Role::Archive, 10).unwrap();
         assert!(inbox(&s).is_empty() && s.waiting(a, when::now()).unwrap().is_empty());
-        assert!(s.next_time(a).unwrap().unwrap() > when::now());
+        assert!(s.next_op(a).unwrap().unwrap() > when::now());
         s.undo(&undo).unwrap();
         assert_eq!((inbox(&s).len(), s.uids(inb).unwrap()[0].0), (1, 1));
         // Archived for real: its number there comes with the next look
@@ -1195,9 +1346,17 @@ mod tests {
     #[test]
     fn words_are_found() {
         let (s, _, [inb, ..]) = store();
-        let ids = s.arrived(inb, &[arrived(1, "Anna Ek <anna@b.se>", "Räksmörgås", "1", "", ""), arrived(2, "Bo <bo@b.se>", "Annat", "2", "", "")]).unwrap();
+        let ids = s
+            .arrived(inb, &[arrived(1, "Anna Ek <anna@b.se>", "Räksmörgås", "1", "", ""), arrived(2, "Bo <bo@b.se>", "Annat", "2", "", "")])
+            .unwrap();
         s.set_body(ids[1], b"From: Bo <bo@b.se>\r\n\r\nVi ses p\xc3\xa5 stationen klockan tre.").unwrap();
-        let find = |q: &str| s.list(&Filter { query: Query::parse(q), ..Filter::new(View::Everywhere) }).unwrap().into_iter().map(|r| r.subject).collect::<Vec<_>>();
+        let find = |q: &str| {
+            s.list(&Filter { query: Query::parse(q), ..Filter::new(View::Everywhere) })
+                .unwrap()
+                .into_iter()
+                .map(|r| r.subject)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(find("räksmör"), ["Räksmörgås"]);
         assert!(find("raksmorgas").is_empty() && find("***").is_empty());
         assert_eq!(find("STATION"), ["Annat"]);
@@ -1214,7 +1373,11 @@ mod tests {
     fn kinds_can_be_taught() {
         let (s, _, [inb, sent, ..]) = store();
         let list = "List-Unsubscribe: <https://b.se/x>\r\n";
-        s.arrived(inb, &[arrived(1, "Butik <hej@butik.se>", "Rea", "1", "", list), arrived(2, "Klubb <info@klubb.se>", "Nytt", "2", "", list)]).unwrap();
+        s.arrived(
+            inb,
+            &[arrived(1, "Butik <hej@butik.se>", "Rea", "1", "", list), arrived(2, "Klubb <info@klubb.se>", "Nytt", "2", "", list)],
+        )
+        .unwrap();
         let of = |k| s.list(&Filter { category: Some(k), ..Filter::new(View::Role(Role::Inbox)) }).unwrap().len();
         assert_eq!((of(Category::Main), of(Category::News), s.counts().unwrap().categories), (0, 2, [0, 0, 2]));
         s.teach("Info@klubb.se", Category::Main).unwrap();

@@ -1,0 +1,264 @@
+//! The engine against real servers on this computer: tests/servers.py, with
+//! Dovecot for IMAP. Run with --features test-server.
+
+use std::io::{BufRead as _, BufReader};
+use std::process::{Child, Command as Process, Stdio};
+use std::time::Duration;
+
+use kuvert_core::address::Address;
+use kuvert_core::compose::Draft;
+use kuvert_core::config::Client;
+use kuvert_core::engine::{Command, Engine, Event, State};
+use kuvert_core::oauth::Login;
+use kuvert_core::provider::Provider;
+use kuvert_core::query::Query;
+use kuvert_core::secrets::{Secrets, login_name};
+use kuvert_core::store::{Filter, Role, Row, Store, View};
+use kuvert_core::{message, when};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct Servers {
+    process: Child,
+    http: u16,
+    mail: std::path::PathBuf,
+    log: tempfile::NamedTempFile,
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        // Closing its input is what it listens for
+        drop(self.process.stdin.take());
+        let _ = self.process.wait();
+    }
+}
+
+fn servers() -> Servers {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/servers.py");
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut process = Process::new("python3")
+        .arg(script)
+        .arg("--log")
+        .arg(log.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("python3");
+    let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
+    let ports = lines.next().expect("the servers did not start").unwrap().split_once('=').unwrap().1.to_string();
+    let mail = lines.next().unwrap().unwrap().split_once('=').unwrap().1.into();
+    // Safety: before any other thread has been started
+    unsafe { std::env::set_var("KUVERT_TEST_SERVER", &ports) };
+    Servers { process, http: ports.split(',').next().unwrap().parse().unwrap(), mail, log }
+}
+
+/// The browser: goes where it is sent.
+async fn browse(url: &str) {
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let page = http.get(url).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("Kuvert"), "{page}");
+}
+
+async fn log_in(p: Provider) -> (kuvert_core::oauth::LoggedIn, Client) {
+    let client = Client { client_id: p.word().into(), client_secret: String::new() };
+    let l = Login::start(p, client.clone(), None).await.unwrap();
+    let url = l.url.clone();
+    let (done, ()) = tokio::join!(l.finish(), browse(&url));
+    (done.unwrap(), client)
+}
+
+async fn until(rx: &mut UnboundedReceiver<Event>, what: &str, mut f: impl FnMut(&Event) -> bool) -> Event {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let e = rx.recv().await.expect("the engine ended");
+            if f(&e) {
+                return e;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never came: {what}"))
+}
+
+async fn online(rx: &mut UnboundedReceiver<Event>) {
+    until(rx, "online", |e| matches!(e, Event::State(_, State::Online))).await;
+}
+
+fn list(s: &Store, v: View) -> Vec<Row> {
+    s.list(&Filter::new(v)).unwrap()
+}
+
+fn find(s: &Store, v: View, subject: &str) -> Option<Row> {
+    list(s, v).into_iter().find(|r| r.subject == subject)
+}
+
+fn on_disk(s: &Servers, folder: &str) -> Vec<String> {
+    let d = s.mail.join("sam@example.com/Maildir").join(folder);
+    let mut v = vec![];
+    for p in ["new", "cur"] {
+        v.extend(std::fs::read_dir(d.join(p)).into_iter().flatten().map(|f| f.unwrap().file_name().into_string().unwrap()));
+    }
+    v
+}
+
+/// Looks until it is so.
+async fn soon(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..150 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never so: {what}");
+}
+
+const INBOX: View = View::Role(Role::Inbox);
+
+#[test]
+fn from_login_to_logout() {
+    let servers = servers();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(story(&servers));
+}
+
+async fn story(servers: &Servers) {
+    let store = Store::memory().unwrap();
+    let secrets = Secrets::open().await.unwrap();
+    let (mut engine, mut rx) = Engine::new(store.clone(), secrets.clone());
+
+    // ── The first time
+    let (l, client) = log_in(Provider::Google).await;
+    assert_eq!((l.email.as_str(), l.name.as_str()), ("sam@example.com", "Sam Ek"));
+    let me = engine.add(l, client).await.unwrap();
+    online(&mut rx).await;
+    let v = list(&store, INBOX);
+    assert_eq!(v.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), ["Middag på fredag?", "Rapporten", "Rea"]);
+    let dinner = &v[0];
+    assert_eq!((dinner.count, dinner.unread, dinner.answered), (2, true, true));
+    assert_eq!(dinner.preview, "Ja gärna!");
+    assert!(v[1].files && !v[2].unread);
+    let m = store.thread(v[1].thread).unwrap().remove(0);
+    let body = message::body(&store.body(m.id).unwrap().unwrap());
+    assert_eq!(body.attachments[0].name, "rapport.pdf");
+    assert_eq!(m.head.auth, message::Auth::Pass);
+    let folders = store.folders().unwrap();
+    assert!(folders.iter().any(|f| f.title == "Kvitton" && f.role == Role::Other) && store.folder_of(me, Role::Archive).unwrap().is_some());
+
+    // ── Read, starred, archived: there too
+    store.mark(&v[1].messages, false, true).unwrap();
+    store.mark(&v[1].messages, true, true).unwrap();
+    let undo = store.move_to(&dinner.messages, Role::Archive, 1).unwrap();
+    engine.tell(me, Command::Work);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Still there, since it can be taken back
+    assert_eq!(on_disk(servers, ".Archive").len(), 1);
+    soon("marked there", || on_disk(servers, "").iter().any(|f| f.ends_with(":2,FS"))).await;
+    store.undo(&undo).unwrap();
+    assert!(find(&store, INBOX, "Middag på fredag?").is_some());
+    store.move_to(&dinner.messages, Role::Archive, 0).unwrap();
+    engine.tell(me, Command::Work);
+    soon("archived there", || (on_disk(servers, ".Archive").len(), on_disk(servers, "").len()) == (2, 2)).await;
+    soon("its number", || store.message(dinner.messages[0]).unwrap().unwrap().uid.is_some()).await;
+    // And it has its number there, so that more can be done with it
+    let m = store.message(dinner.messages[0]).unwrap().unwrap();
+    assert_eq!(m.role, Role::Archive);
+    assert_eq!(list(&store, View::Role(Role::Archive)).len(), 2);
+
+    // ── To the trash and gone
+    let rea = v[2].messages.clone();
+    store.move_to(&rea, Role::Trash, 0).unwrap();
+    store.delete(&rea).unwrap();
+    engine.tell(me, Command::Work);
+    soon("gone from the inbox there", || on_disk(servers, "").len() == 1).await;
+    soon("gone from the trash there", || on_disk(servers, ".Trash").is_empty()).await;
+    assert!(find(&store, View::Role(Role::Trash), "Rea").is_none());
+
+    // ── Sent: to oneself and to another, one hidden
+    let d = Draft {
+        to: "Sam <sam@example.com>".into(),
+        cc: "Bo <bo@example.net>".into(),
+        bcc: "dold@example.net".into(),
+        subject: "Hälsning från mig".into(),
+        body: ".\n.en punkt först".into(),
+        ..Draft::default()
+    };
+    let b = d.build(&Address::new("Sam Ek", "sam@example.com")).unwrap();
+    let id = store.send(me, &d, &b, when::now()).unwrap();
+    engine.tell(me, Command::Work);
+    until(&mut rx, "sent", |e| *e == Event::Sent(id)).await;
+    soon("in the inbox and among the sent", || {
+        find(&store, INBOX, "Hälsning från mig").is_some() && find(&store, View::Role(Role::Sent), "Hälsning från mig").is_some()
+    })
+    .await;
+
+    // ── Something comes while nobody does anything: told of at once
+    online(&mut rx).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let raw = "From: Bo <bo@example.net>\r\nSubject: Brådskande\r\nMessage-ID: <b@example.net>\r\n\r\nRing!\r\n";
+    let maildir = servers.mail.join("sam@example.com/Maildir");
+    std::fs::write(maildir.join("tmp/x"), raw).unwrap();
+    std::fs::rename(maildir.join("tmp/x"), maildir.join("new/1.x.y")).unwrap();
+    let new = until(&mut rx, "new mail", |e| matches!(e, Event::New(_))).await;
+    let Event::New(ids) = new else { unreachable!() };
+    assert_eq!(store.message(ids[0]).unwrap().unwrap().head.subject, "Brådskande");
+    let log = std::fs::read_to_string(servers.log.path()).unwrap();
+    let sent = log.lines().find_map(|l| l.strip_prefix("sent: ")).unwrap();
+    assert!(sent.contains("dold@example.net\"]") && !sent.to_lowercase().contains("bcc"), "{sent}");
+    // Not what the computer is called
+    assert!(log.contains("[127.0.0.1]"), "{log}");
+    assert!(store.outbox().unwrap().is_empty());
+
+    // ── To somebody who does not exist: the user is told, once
+    let d = Draft { to: "nobody@example.net".into(), subject: "x".into(), body: "x".into(), ..Draft::default() };
+    let b = d.build(&Address::new("Sam Ek", "sam@example.com")).unwrap();
+    let id = store.send(me, &d, &b, when::now()).unwrap();
+    engine.tell(me, Command::Work);
+    until(&mut rx, "not sent", |e| matches!(e, Event::NotSent(n, why) if *n == id && why.contains("does not exist"))).await;
+    assert!(store.outbox().unwrap()[0].error.is_some());
+    store.unsend(id).unwrap();
+
+    // ── The token runs out in the middle: a new one, and the user sees nothing
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    http.post(format!("http://127.0.0.1:{}/forget", servers.http)).send().await.unwrap();
+    let id = store
+        .send(
+            me,
+            &Draft::default(),
+            &Draft { to: "bo@example.net".into(), body: "igen".into(), ..Draft::default() }
+                .build(&Address::new("", "sam@example.com"))
+                .unwrap(),
+            when::now(),
+        )
+        .unwrap();
+    engine.tell(me, Command::Work);
+    until(&mut rx, "sent with a new token", |e| *e == Event::Sent(id)).await;
+
+    // ── Looked for on the server
+    let q = Query::parse("segelbåten");
+    assert_eq!(store.list(&Filter { query: q.clone(), ..Filter::new(View::Everywhere) }).unwrap().len(), 1);
+    engine.tell(me, Command::Search(q));
+    assert_eq!(until(&mut rx, "an answer", |e| matches!(e, Event::Searched(..))).await, Event::Searched(me, Ok(0)));
+
+    // ── Another account beside the first
+    let (l, client) = log_in(Provider::Microsoft).await;
+    let other = engine.add(l, client).await.unwrap();
+    until(&mut rx, "the other online", |e| *e == Event::State(other, State::Online)).await;
+    assert!(find(&store, INBOX, "Till hotmail").is_some_and(|r| r.account == other));
+    assert_eq!(store.list(&Filter { account: Some(me), ..Filter::new(INBOX) }).unwrap().len(), 3);
+
+    // ── Begun again with what is kept: nothing is new, all is there
+    drop(engine);
+    let (mut engine, mut rx) = Engine::new(store.clone(), secrets.clone());
+    let account = store.accounts().unwrap().remove(0);
+    let before = list(&store, INBOX).len();
+    engine.start(account.clone(), Client { client_id: "google".into(), client_secret: String::new() });
+    let e = until(&mut rx, "online again", |e| matches!(e, Event::State(_, State::Online) | Event::New(_))).await;
+    assert_eq!((e, list(&store, INBOX).len()), (Event::State(me, State::Online), before));
+
+    // ── Logged out: the token is of no use to anybody
+    let refresh = secrets.get(&login_name(&account.email)).await.unwrap().unwrap();
+    engine.remove(&account).await.unwrap();
+    assert!(secrets.get(&login_name(&account.email)).await.unwrap().is_none());
+    let client = Client { client_id: "google".into(), client_secret: String::new() };
+    assert!(matches!(kuvert_core::oauth::refresh(Provider::Google, &client, &refresh).await, Err(kuvert_core::oauth::Refused::Over(_))));
+    assert!(store.accounts().unwrap().iter().all(|a| a.id == other));
+}

@@ -41,14 +41,17 @@ fn fit(u: &Url) -> bool {
         && match u.host() {
             Some(Host::Domain(d)) => {
                 let d = d.trim_end_matches('.').to_lowercase();
-                d.contains('.') && !["local", "localhost", "internal", "lan", "home", "arpa", "localdomain"].contains(&d.rsplit('.').next().unwrap_or_default())
+                d.contains('.')
+                    && !["local", "localhost", "internal", "lan", "home", "arpa", "localdomain"]
+                        .contains(&d.rsplit('.').next().unwrap_or_default())
             }
             _ => false,
         }
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    let follow = reqwest::redirect::Policy::custom(|a| if a.previous().len() <= MAX_REDIRECTS && fit(a.url()) { a.follow() } else { a.stop() });
+    let follow =
+        reqwest::redirect::Policy::custom(|a| if a.previous().len() <= MAX_REDIRECTS && fit(a.url()) { a.follow() } else { a.stop() });
     reqwest::Client::builder()
         .https_only(true)
         .dns_resolver(Arc::new(Public))

@@ -33,7 +33,21 @@ fn is_tracking(key: &str) -> bool {
     k.starts_with("utm_")
         || matches!(
             k.as_str(),
-            "fbclid" | "gclid" | "dclid" | "msclkid" | "mc_eid" | "mc_cid" | "igshid" | "_hsenc" | "_hsmi" | "mkt_tok" | "vero_id" | "oly_enc_id" | "oly_anon_id" | "yclid" | "wickedid"
+            "fbclid"
+                | "gclid"
+                | "dclid"
+                | "msclkid"
+                | "mc_eid"
+                | "mc_cid"
+                | "igshid"
+                | "_hsenc"
+                | "_hsmi"
+                | "mkt_tok"
+                | "vero_id"
+                | "oly_enc_id"
+                | "oly_anon_id"
+                | "yclid"
+                | "wickedid"
         )
 }
 
@@ -85,8 +99,14 @@ impl Doubt {
             Self::SaysOther(d) => format!("The text says {d}, but the link goes somewhere else."),
             Self::Number => tr("Länken går till ett nummer i stället för ett namn.", "The link goes to a number instead of a name.").into(),
             Self::Lookalike => tr("Adressen har bokstäver som liknar andra.", "The address has letters that look like others.").into(),
-            Self::Login => tr("Adressen är skriven så att den ser ut att gå till en annan plats.", "The address is written to look like another place.").into(),
-            Self::Shortened => tr("Länken är förkortad, så det syns inte vart den går.", "The link is shortened, so where it goes does not show.").into(),
+            Self::Login => tr(
+                "Adressen är skriven så att den ser ut att gå till en annan plats.",
+                "The address is written to look like another place.",
+            )
+            .into(),
+            Self::Shortened => {
+                tr("Länken är förkortad, så det syns inte vart den går.", "The link is shortened, so where it goes does not show.").into()
+            }
             Self::NotEncrypted => tr("Sidan är inte krypterad.", "The page is not encrypted.").into(),
         }
     }
@@ -295,7 +315,21 @@ mod tests {
 
     #[test]
     fn places_to_stay_away_from() {
-        for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:a00:1::", "224.0.0.1"] {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::",
+            "224.0.0.1",
+        ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["1.1.1.1", "2606:4700:4700::1111", "::ffff:1.1.1.1"] {
