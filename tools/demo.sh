@@ -1,6 +1,6 @@
 #!/bin/sh
 # Starts Kuvert with made-up mail, to look at or work on without an account.
-# Dovecot, Python's websockets and the keyring are needed. Your own mail and
+# Dovecot and Python's websockets are needed. Your own mail and
 # settings are not touched: everything is in a directory that is removed.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
