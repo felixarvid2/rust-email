@@ -456,8 +456,11 @@ impl Reader {
                 }
             };
             if self.folders.get(&f.id) != Some(&now) {
-                self.sync(c, f.id).await.or_else(lost)?;
-                self.folders.insert(f.id, now);
+                // Only when all went well: otherwise it is looked at again
+                match self.sync(c, f.id).await {
+                    Ok(()) => drop(self.folders.insert(f.id, now)),
+                    Err(e) => lost(e)?,
+                }
             }
             if !self.commands.is_empty() {
                 break;
@@ -549,7 +552,9 @@ impl Reader {
         self.store.gone(folder, &gone)?;
         let marks: Vec<_> = now.iter().filter(|(u, f)| known.get(u).is_some_and(|k| k != f)).copied().collect();
         changed |= self.store.flags_now(folder, &marks)? > 0;
-        let mut new: Vec<u32> = now.iter().map(|(u, _)| *u).filter(|u| !known.contains_key(u)).collect();
+        // Read after the marks: one may have been moved meanwhile
+        let leaving = self.store.leaving(folder)?;
+        let mut new: Vec<u32> = now.iter().map(|(u, _)| *u).filter(|u| !known.contains_key(u) && !leaving.contains(u)).collect();
         new.sort_unstable_by(|a, b| b.cmp(a));
         for some in new.chunks(75) {
             let ids = self.store.arrived(folder, &c.heads(&imap::set(some), true).await?)?;
@@ -867,8 +872,8 @@ impl Sender {
 
     async fn one(&self, o: Outgoing) {
         let r = match self.deliver(&o).await {
-            Ok(()) => {
-                let r = self.store.sent(&o);
+            Ok(id) => {
+                let r = self.store.sent(&o, id.as_deref());
                 let _ = self.events.send(Event::Sent(o.id));
                 let _ = self.reader.send(Command::Sync);
                 r
@@ -895,7 +900,8 @@ impl Sender {
         let _ = self.events.send(Event::Changed);
     }
 
-    async fn deliver(&self, o: &Outgoing) -> Result<(), NotSent> {
+    /// Returns the id that the server has given it, if it has changed it.
+    async fn deliver(&self, o: &Outgoing) -> Result<Option<String>, NotSent> {
         let envelope = compose::envelope(&self.login.email, &o.built.recipients).map_err(NotSent::Stop)?;
         let token = self.token(None).await?;
         // Up to here nothing has been sent, and it can safely be tried again
@@ -911,7 +917,7 @@ impl Sender {
         // It has gone, or not. What comes after does not change that.
         tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(5), smtp.abort()).await });
         match r {
-            Ok(_) => Ok(()),
+            Ok(r) => Ok(r.message().find_map(|l| given_id(self.login.provider, l))),
             Err(e) if e.is_permanent() || e.is_client() => Err(NotSent::Stop(explain(&e))),
             Err(e) if e.is_transient() => Err(NotSent::Later(explain(&e))),
             // Lost on the way: it may have come all the same
@@ -956,6 +962,14 @@ impl Sender {
     }
 }
 
+/// Outlook puts its own id on what is sent, and tells it in the answer:
+/// "2.0.0 OK <ABC@DEF.eurprd01.prod.outlook.com> [Hostname=…]".
+fn given_id(p: Provider, line: &str) -> Option<String> {
+    let id = line.split_once('<')?.1.split_once('>')?.0;
+    let whole = id.contains('@') && id.len() < 300 && !id.contains(|c: char| c.is_whitespace() || c.is_control());
+    (p == Provider::Microsoft && whole).then(|| id.to_string())
+}
+
 fn look_in_sent() -> String {
     tr(
         "Förbindelsen bröts medan mejlet skickades. Titta i Skickat innan du försöker igen.",
@@ -967,4 +981,18 @@ fn look_in_sent() -> String {
 fn explain(e: &SmtpError) -> String {
     let why: String = crate::address::clean(&e.to_string()).chars().take(300).collect();
     format!("{} ({why})", tr("Servern tog inte emot mejlet", "The server did not accept the message"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_id_that_outlook_gives() {
+        let line = "2.0.0 OK <AM0PR01@EURP189.PROD.OUTLOOK.COM> [Hostname=AM0PR01.eurprd01.prod.outlook.com]";
+        assert_eq!(given_id(Provider::Microsoft, line).as_deref(), Some("AM0PR01@EURP189.PROD.OUTLOOK.COM"));
+        for (p, l) in [(Provider::Google, line), (Provider::Microsoft, "2.0.0 OK 1734 a1-2 - gsmtp"), (Provider::Microsoft, "OK <a b@c>")] {
+            assert_eq!(given_id(p, l), None);
+        }
+    }
 }

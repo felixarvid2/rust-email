@@ -73,7 +73,9 @@ pub struct Invitation {
     pub again: String,
     /// Together with `once`, which one it is.
     uid: String,
-    once: Option<Time>,
+    /// Which time of one that comes again, as it stands in a calendar after
+    /// the name of the line.
+    once: String,
     sequence: u32,
     start: Option<Time>,
     end: Option<Time>,
@@ -110,6 +112,20 @@ impl Line {
         let v = self.value.trim();
         let email = if v.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) { &v[7..] } else { "" };
         Address::new(self.param("CN").unwrap_or_default(), email)
+    }
+
+    /// The time in UTC, or else just as it was written: to leave it out would
+    /// be to answer for all of them.
+    fn which(&self) -> String {
+        match self.time() {
+            Some(Time::Day(d)) => format!(";VALUE=DATE:{}", d.strftime("%Y%m%d")),
+            Some(Time::At(t)) => format!(":{}", utc(t)),
+            _ => {
+                let no = |s: &str| clean(s).replace('"', "");
+                let params: String = self.params.iter().map(|(k, v)| format!(";{}=\"{}\"", no(k), no(v))).collect();
+                format!("{params}:{}", clean(&self.value)).chars().take(300).collect()
+            }
+        }
     }
 
     fn time(&self) -> Option<Time> {
@@ -258,7 +274,7 @@ pub fn read(ics: &str) -> Option<Invitation> {
         people: people.collect(),
         again: get("RRULE").map(|l| again(&l.value)).unwrap_or_default(),
         uid: get("UID").map(|l| l.value.trim().chars().take(1000).collect()).unwrap_or_default(),
-        once: get("RECURRENCE-ID").and_then(|l| l.time()),
+        once: get("RECURRENCE-ID").map(|l| l.which()).unwrap_or_default(),
         sequence: get("SEQUENCE").and_then(|l| l.value.trim().parse().ok()).unwrap_or(0),
         start,
         end,
@@ -284,12 +300,10 @@ fn again(rule: &str) -> String {
 }
 
 impl Invitation {
-    /// The same for every message about the same thing.
+    /// The same for every message about the same thing, until it is changed:
+    /// then there has to be another answer.
     pub fn key(&self) -> String {
-        match &self.once {
-            Some(t) => format!("{} {}", self.uid, stamp(t).unwrap_or_default()),
-            None => self.uid.clone(),
-        }
+        format!("{} {} {}", self.uid, self.once, self.sequence)
     }
 
     pub fn is_over(&self) -> bool {
@@ -353,14 +367,16 @@ impl Invitation {
             format!("ORGANIZER{}:mailto:{}", cn(&self.organizer), self.organizer.email),
             format!("ATTENDEE{};PARTSTAT={}:mailto:{}", cn(me), a.word(), me.email),
         ];
+        // One that comes again is told by its name alone: its times are those
+        // of the first, in a zone that would have to come along
+        if !self.once.is_empty() {
+            v.push(format!("RECURRENCE-ID{}", self.once));
+        }
         let mut time = |name: &str, t: &Option<Time>| {
             if let Some((t, s)) = t.as_ref().and_then(|t| Some((t, stamp(t)?))) {
                 v.push(if matches!(t, Time::Day(_)) { format!("{name};VALUE=DATE:{s}") } else { format!("{name}:{s}") });
             }
         };
-        time("RECURRENCE-ID", &self.once);
-        // One that comes again is told by its name alone: its times are those
-        // of the first, in a zone that would have to come along
         if self.again.is_empty() {
             time("DTSTART", &self.start);
             time("DTEND", &self.end);
@@ -562,7 +578,7 @@ mod tests {
         assert!(e("DTSTART;TZID=Mars/Base:20270701T100000").when().ends_with("10:00 (Mars/Base)"));
         assert!(e("DTSTART:20200101T100000Z\nDURATION:PT1H").is_over());
         let one = e("RECURRENCE-ID:20270701T100000Z\nDTSTART:x\nSEQUENCE:-");
-        assert_eq!((one.key().as_str(), one.when().as_str()), ("1 20270701T100000Z", ""));
+        assert_eq!((one.key().as_str(), one.when().as_str()), ("1 :20270701T100000Z 0", ""));
         for bad in ["", "BEGIN:VEVENT", "BEGIN:VEVENT\n:;:\n;\"\nATTENDEE:mailt\nATTENDEE:mailto:\nDTSTART:2027åäö0\nEND"] {
             let _ = read(bad).map(|i| (i.words(), i.when(), i.reply(&Address::default(), Answer::No)));
         }
@@ -593,5 +609,26 @@ mod tests {
         for (title, start) in [("", "2027-01-15"), ("x", ""), ("x", "på tisdag"), ("x", "2027-02-30")] {
             assert!(Event::new(title, "", start, "").is_none());
         }
+    }
+
+    #[test]
+    fn one_of_many_is_answered_alone() {
+        let of = |once: &str, n: u32| {
+            read(&format!("BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:1\r\nSEQUENCE:{n}\r\nORGANIZER:mailto:eva@b.example\r\n{once}DTSTART:20270115T100000Z\r\nSUMMARY:M\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"))
+                .unwrap()
+        };
+        let me = Address::new("Sam", "sam@example.com");
+        for (line, want) in [
+            ("RECURRENCE-ID:20270115T100000Z\r\n", "RECURRENCE-ID:20270115T100000Z\r\n"),
+            ("RECURRENCE-ID;VALUE=DATE:20270115\r\n", "RECURRENCE-ID;VALUE=DATE:20270115\r\n"),
+            ("RECURRENCE-ID;TZID=Some Standard Time:20270115T100000\r\n", "RECURRENCE-ID;TZID=\"Some Standard Time\":20270115T100000\r\n"),
+        ] {
+            let i = of(line, 0);
+            assert!(i.reply(&me, Answer::No).contains(want), "{}", i.reply(&me, Answer::No));
+            assert_ne!(i.key(), of("", 0).key());
+        }
+        assert!(!of("", 0).reply(&me, Answer::No).contains("RECURRENCE"));
+        // Moved to another time, it has to be answered again
+        assert_ne!(of("", 0).key(), of("", 1).key());
     }
 }

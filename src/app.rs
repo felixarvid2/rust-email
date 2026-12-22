@@ -229,6 +229,8 @@ pub struct App {
     pub open: Option<Conversation>,
     /// To be done when the conversation is there.
     pub then: Option<compose::Kind>,
+    /// A draft on the server that is being fetched, to be opened.
+    pub going_on: Option<i64>,
     pub writing: Option<Writing>,
     pub panel: Panel,
     pub overlay: Option<Overlay>,
@@ -333,6 +335,7 @@ impl Application for App {
             hover: None,
             open: None,
             then: None,
+            going_on: None,
             writing: None,
             panel: Panel::new(),
             overlay: None,
@@ -855,12 +858,12 @@ impl App {
             }
             Message::OpenSaved(id) => {
                 let Some(s) = self.saved.iter().find(|s| s.id == id).cloned() else { return Task::none() };
-                self.edit(s.account, s.draft, Some(s.id))
+                if s.elsewhere { self.go_on(s.id, s.account) } else { self.edit(s.account, s.draft, Some(s.id)) }
             }
             Message::DropSaved(id) => {
-                self.saved.retain(|s| s.id != id);
-                let Some(post) = self.post.clone() else { return Task::none() };
-                self.write_down(move || post.store.drop_draft(id))
+                let Some(i) = self.saved.iter().position(|s| s.id == id) else { return Task::none() };
+                let s = self.saved.remove(i);
+                self.discard((!s.elsewhere).then_some(id), s.account, s.draft.copy, s.elsewhere.then_some(id))
             }
             Message::TakeBack(id) => self.take_back(id),
             Message::SendNow(id) => {
@@ -964,26 +967,16 @@ impl App {
                 let shown = self.take_out(&threads);
                 let who = email.clone();
                 let work = move || {
-                    // The address of somebody else, that was only borrowed:
-                    // the one who has it has done nothing wrong
-                    let borrowed = |id: &i64| {
-                        let m = post.store.message(*id).ok().flatten();
-                        m.is_some_and(|m| m.head.from.is(&who) && m.head.auth == kuvert_core::message::Auth::Fail)
-                    };
-                    let block = !ids.iter().any(borrowed);
-                    if block {
-                        post.store.block(&who, true)?;
-                    }
-                    let v = post.store.move_to(&ids, Role::Junk, PATIENCE)?;
+                    let r = post.store.block_sender(&who, &ids, PATIENCE)?;
                     post.work(accounts);
-                    Ok((block, v))
+                    Ok(r)
                 };
                 Task::batch([shown, blocking(work, move |r| Message::Blocked(email, r))])
             }
             Message::Blocked(email, r) => {
                 let (block, moves) = match r {
                     Ok(v) => v,
-                    Err(e) => return self.say(e),
+                    Err(e) => return Task::batch([self.refresh(), self.say(e)]),
                 };
                 if !block {
                     let words = if sv() {
@@ -1005,7 +998,7 @@ impl App {
             Message::Muted(ids, r) => {
                 let moves = match r {
                     Ok(v) => v,
-                    Err(e) => return self.say(e),
+                    Err(e) => return Task::batch([self.refresh(), self.say(e)]),
                 };
                 let words = tr("Tystat: det som kommer till samtalet går till arkivet", "Muted: what comes to it goes to the archive");
                 let t = self.refresh();
@@ -1053,11 +1046,20 @@ impl App {
                 let read = move || ids.iter().filter_map(|i| post.store.message(*i).ok().flatten()).collect();
                 blocking(read, Message::New)
             }
+            Event::Body(id) if self.going_on == Some(id) => {
+                let account = self.saved.iter().find(|s| s.elsewhere && s.id == id).map(|s| s.account);
+                self.going_on = None;
+                account.map_or_else(Task::none, |a| self.go_on(id, a))
+            }
             Event::Body(id) => match &self.open {
                 Some(c) if c.letters.iter().any(|l| l.m.id == id) => self.read(c.thread),
                 _ => Task::none(),
             },
             Event::NoBody(id, e) => {
+                if self.going_on == Some(id) {
+                    self.going_on = None;
+                    return self.say(e);
+                }
                 if let Some(l) = self.open.as_mut().and_then(|c| c.letters.iter_mut().find(|l| l.m.id == id)) {
                     l.trouble = Some(e);
                 }
@@ -1516,12 +1518,11 @@ impl App {
         }
     }
 
-    /// The one who has written last in the conversation, and is not the user.
-    fn sender_of(&self, thread: i64) -> Option<String> {
-        let own = self.own();
-        let open = self.open.as_ref().filter(|c| c.thread == thread).and_then(|c| c.answered(&own)).map(|l| l.m.head.from.email.clone());
-        open.or_else(|| self.rows.iter().find(|r| r.thread == thread).map(|r| r.from.email.clone()))
-            .filter(|e| kuvert_core::address::valid(e) && !own.iter().any(|o| o.eq_ignore_ascii_case(e)))
+    /// Whether all of them are so: those in the list, or the open one when it
+    /// was opened from elsewhere.
+    fn all_are(&self, target: &[i64], row: impl Fn(&Row) -> bool, open: impl Fn(&crate::reader::Conversation) -> bool) -> bool {
+        let mut rows = self.rows.iter().filter(|r| target.contains(&r.thread)).peekable();
+        if rows.peek().is_some() { rows.all(row) } else { self.open.as_ref().is_some_and(open) }
     }
 
     /// What is done with conversations.
@@ -1558,7 +1559,7 @@ impl App {
             Cmd::Spam => self.move_to(target, Role::Junk),
             Cmd::Mute => {
                 let Some(post) = self.post.clone() else { return Task::none() };
-                let on = !self.rows.iter().filter(|r| target.contains(&r.thread)).all(|r| r.muted);
+                let on = !self.all_are(target, |r| r.muted, |c| post.store.is_muted(c.thread).unwrap_or(false));
                 let ids = self.messages_of(target);
                 if !on {
                     let t = self.write_down(move || post.store.mute(&ids, false));
@@ -1570,18 +1571,23 @@ impl App {
                 let all = ids.clone();
                 let work = move || {
                     post.store.mute(&ids, true)?;
-                    let v = if inbox { post.store.move_to(&ids, Role::Archive, PATIENCE)? } else { vec![] };
+                    // Muted it is, also when there is no archive to move it to
+                    let v = if inbox { post.store.move_to(&ids, Role::Archive, PATIENCE).unwrap_or_default() } else { vec![] };
                     post.work(accounts);
                     Ok(v)
                 };
                 Task::batch([shown, blocking(work, move |r| Message::Muted(all, r))])
             }
-            Cmd::Block => match self.sender_of(target[0]) {
-                Some(e) => self.handle(Message::Block(e, target[..1].to_vec())),
-                None => Task::none(),
-            },
+            Cmd::Block => {
+                let Some(post) = &self.post else { return Task::none() };
+                match post.store.sender_in(target[0], &self.own()) {
+                    Ok(Some(e)) => self.handle(Message::Block(e, target[..1].to_vec())),
+                    Ok(None) => self.say(tr("Här finns ingen annan avsändare.", "There is no other sender here.")),
+                    Err(e) => self.say(e),
+                }
+            }
             Cmd::Star => {
-                let on = !self.rows.iter().filter(|r| target.contains(&r.thread)).all(|r| r.starred);
+                let on = !self.all_are(target, |r| r.starred, |c| c.letters.iter().any(|l| l.m.flags.starred));
                 self.mark(target, true, on)
             }
             Cmd::Read => self.mark(target, false, true),

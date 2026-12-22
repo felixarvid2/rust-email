@@ -545,7 +545,7 @@ fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {
     let to = if s.draft.to.trim().is_empty() { tr("(ingen mottagare)", "(no recipient)") } else { s.draft.to.as_str() };
     let subject = if s.draft.subject.trim().is_empty() { tr("(inget ämne)", "(no subject)") } else { s.draft.subject.as_str() };
     let body = s.draft.body.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
-    let c = column::with_capacity(3)
+    let c = column::with_capacity(4)
         .push(
             row::with_capacity(2)
                 .push(line(to).font(cosmic::font::semibold()).width(Length::Fill))
@@ -554,6 +554,7 @@ fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {
         )
         .push(line(subject).size(13.5))
         .push(small(body).class(color(look.dim)))
+        .push_maybe(s.elsewhere.then(|| small(tr("Påbörjat på en annan enhet", "Begun on another device")).class(color(look.accent_text))))
         .spacing(2)
         .width(Length::Fill);
     let b = button::custom(c).padding([9, 12]).width(Length::Fill).class(look.flat(false, look.m)).on_press(Message::OpenSaved(s.id));

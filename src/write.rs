@@ -66,6 +66,8 @@ pub enum WriteMessage {
     Close,
     Discard,
     Ready(Box<Draft>, i64),
+    /// All of a draft on the server has to be fetched first.
+    NotHere(i64, i64),
     /// The field for the agent.
     Agent,
     Wish(String),
@@ -311,6 +313,49 @@ impl App {
         )
     }
 
+    /// Opens a draft that was begun in another program.
+    pub fn go_on(&mut self, id: i64, account: i64) -> Task {
+        let Some(post) = self.post.clone() else { return Task::none() };
+        let store = post.store.clone();
+        let read = move || {
+            let Some(mut d) = store.draft_from(id)? else { return Ok(None) };
+            let raw = store.body(id)?.unwrap_or_default();
+            for a in kuvert_core::message::body(&raw).attachments {
+                // One that is left out here would be missing when it is sent
+                let b = kuvert_core::message::attachment(&raw, a.index).ok_or_else(|| a.name.clone())?;
+                let p = files::temporary(&a.name, &b)?;
+                d.carried.push((p.clone(), id, a.index));
+                d.files.push(p);
+            }
+            Ok(Some(d))
+        };
+        blocking(read, move |r: Result<Option<Draft>, String>| match r {
+            Ok(Some(d)) => say(WriteMessage::Ready(Box::new(d), account)),
+            Ok(None) => say(WriteMessage::NotHere(id, account)),
+            Err(e) => Message::Done(Err(e)),
+        })
+    }
+
+    /// Throws a draft away, here and on the server, where it can be found in
+    /// the trash.
+    pub fn discard(&mut self, saved: Option<i64>, account: i64, copy: String, message: Option<i64>) -> Task {
+        let Some(post) = self.post.clone() else { return Task::none() };
+        if saved.is_none() && copy.is_empty() && message.is_none() {
+            return Task::none();
+        }
+        self.write_down(move || {
+            if let Some(id) = saved {
+                post.store.drop_draft(id)?;
+            }
+            if let Some(id) = message {
+                post.store.move_to(&[id], kuvert_core::store::Role::Trash, 0)?;
+            }
+            post.store.trash_copy(&copy)?;
+            post.work([account]);
+            Ok(())
+        })
+    }
+
     /// Something was changed: kept when it has been quiet for a while.
     fn changed(&mut self) -> Task {
         let Some(w) = &mut self.writing else { return Task::none() };
@@ -355,6 +400,13 @@ impl App {
     pub fn write_update(&mut self, m: WriteMessage) -> Task {
         if let WriteMessage::Ready(d, a) = m {
             return self.edit(a, *d, None);
+        }
+        if let WriteMessage::NotHere(id, account) = m {
+            self.going_on = Some(id);
+            if let Some(post) = &self.post {
+                post.job(crate::post::Job::Tell(account, kuvert_core::engine::Command::Body(id)));
+            }
+            return self.say(tr("Hämtar utkastet …", "Getting the draft …"));
         }
         if let WriteMessage::Queued(which, r, at) = m {
             return self.queued(which, r, at);
@@ -403,6 +455,15 @@ impl App {
                 self.changed()
             }
             WriteMessage::Next(f) => {
+                // Half a name is of no use, and the first of the suggested is
+                // likely the one
+                if let Some(f) = f
+                    && f == w.field
+                    && !w.suggested.is_empty()
+                    && !last_part(w.who(f)).1.contains('@')
+                {
+                    return self.write_update(WriteMessage::Take(0));
+                }
                 w.suggested.clear();
                 match f {
                     Some(Field::To) if w.more => text_input::focus(Id::new("Cc")),
@@ -517,14 +578,10 @@ impl App {
             }
             WriteMessage::Close => self.put_away(),
             WriteMessage::Discard => {
-                let saved = w.saved;
+                let (saved, account, copy) = (w.saved, w.account, w.draft.copy.clone());
                 self.writing = None;
                 self.panel.stop_draft();
-                let Some(post) = self.post.clone() else { return Task::none() };
-                match saved {
-                    Some(id) => self.write_down(move || post.store.drop_draft(id)),
-                    None => Task::none(),
-                }
+                self.discard(saved, account, copy, None)
             }
             WriteMessage::Agent => {
                 w.agent = !w.agent;
@@ -548,7 +605,7 @@ impl App {
                 }
                 self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Rewrite(t, words)))
             }
-            WriteMessage::Ready(..) | WriteMessage::Queued(..) => Task::none(),
+            WriteMessage::Ready(..) | WriteMessage::NotHere(..) | WriteMessage::Queued(..) => Task::none(),
         }
     }
 

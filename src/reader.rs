@@ -403,6 +403,9 @@ impl App {
             ReaderMessage::Answer(kind, id) => self.answer_letter(kind, id),
             ReaderMessage::Coming(id, a) => {
                 let Some((m, Some(r))) = find(self, id) else { return Task::none() };
+                // Pressed twice, it is still one answer
+                let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)).filter(|l| l.coming != Some(a)) else { return Task::none() };
+                l.coming = Some(a);
                 let (Some(i), Some(account)) = (r.body.invitation.clone(), self.account_of(m.account).cloned()) else {
                     return Task::none();
                 };
@@ -436,7 +439,12 @@ impl App {
                     let words = tr("Svaret skickas", "The answer is on its way");
                     Task::batch([t, self.say(words)])
                 }
-                Err(e) => self.say(e),
+                Err(e) => {
+                    if let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) {
+                        l.coming = None;
+                    }
+                    self.say(e)
+                }
             },
             ReaderMessage::Star(id) => {
                 let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) else { return Task::none() };

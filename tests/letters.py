@@ -129,6 +129,7 @@ def demo():
     add("google", "Archive", letter(("Johan Lund", "johan.lund@example.org"), "Wifi på landet", "Vet du varför routern startar om hela tiden?", ago=5 * DAY), seen=True)
     add("google", "Kvitton", letter(("Kaffebaren", "kvitto@example.net"), "Kvitto 45 kr", "Tack för besöket!", ago=6 * DAY), seen=True)
     add("google", "Sent", letter(me, "Re: Fika", "Vi hörs!", ago=40 * DAY, to="Nora Vik <nora.vik@example.org>"), seen=True)
+    add("google", "Drafts", letter(me, "Presentkort till Karin", "Hej Eva!\n\nSka vi gå ihop om ett presentkort till mormor? Jag tänkte på", ago=6 * HOUR, to="Eva Berg <eva.berg@example.org>"), seen=True)
     add("google", "Sent", letter(me, "Till stugan", "Vi ses på fredag!", ago=9 * DAY, to="Eva Berg <eva.berg@example.org>"), seen=True)
     hot = "sam.ek@hotmail.example"
     add("microsoft", "INBOX", letter(("Karin Ek", "karin.ek@example.org"), "Mormors kladdkaka", "Hej Sam!\n\nHär kommer receptet som du frågade om:\n\n2 ägg\n3 dl socker\n1,5 dl mjöl\n4 msk kakao\n100 g smör\n\n175 grader i 15 till 20 minuter. Den ska vara lite lös i mitten.\n\nPuss, mormor", ago=6 * HOUR, to=hot))

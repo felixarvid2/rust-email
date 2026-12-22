@@ -55,6 +55,9 @@ pub struct Draft {
     pub remind: Option<u32>,
     /// The answer to an invitation, for the calendar that sent it.
     pub calendar: String,
+    /// Which one on the server it goes on from, by the store's name for it.
+    /// That one goes to the trash when this is sent or thrown away.
+    pub copy: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +158,27 @@ impl Draft {
             }
         }
         Some(d)
+    }
+
+    /// One that was begun in another program, to go on with here. Its files are
+    /// not in it yet.
+    pub fn from_server(raw: &[u8], copy: &str) -> Self {
+        let h = crate::message::head(raw);
+        let page = crate::message::body(raw).page;
+        let mut refs = h.refs;
+        let answers = refs.pop().unwrap_or_default();
+        Self {
+            kind: if answers.is_empty() { Kind::New } else { Kind::Reply },
+            to: write_list(&h.to),
+            cc: write_list(&h.cc),
+            bcc: write_list(&crate::message::hidden(raw)),
+            subject: h.subject,
+            body: page.words(false, true),
+            answers,
+            refs,
+            copy: copy.into(),
+            ..Self::default()
+        }
     }
 
     /// To leave a list, as the list has asked for it: to one address, with a

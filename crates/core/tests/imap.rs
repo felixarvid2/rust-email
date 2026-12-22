@@ -85,7 +85,7 @@ async fn talk(world: World, s: TcpStream) -> Option<()> {
         let fault = {
             let mut t = world.lock().unwrap();
             t.said.push(command.clone());
-            t.faults.get(&kind).cloned()
+            t.faults.get(&kind).or(t.faults.get(&format!("{kind} {folder}"))).cloned()
         };
         if let Some(f) = fault {
             if f.is_empty() {
@@ -326,6 +326,8 @@ fn world(folders: &[&str]) -> World {
 #[tokio::test]
 async fn when_things_go_wrong() {
     a_no_is_not_nothing().await;
+    two_after_each_other().await;
+    a_no_in_a_folder_of_ones_own().await;
     archived_at_gmail().await;
     numbers_that_begin_again().await;
     letters_that_outlook_does_not_know().await;
@@ -455,4 +457,48 @@ async fn letters_that_outlook_does_not_know() {
     t.engine.tell(t.me, Command::Search(Query::parse("möte")));
     let e = t.until("an answer", |e| matches!(e, Event::Searched(..))).await;
     assert!(matches!(e, Event::Searched(_, Err(_))), "{e:?}");
+}
+
+async fn two_after_each_other() {
+    let w = world(&["INBOX", "Archive", "Trash"]);
+    for m in 1..=3 {
+        w.lock().unwrap().put("INBOX", m);
+    }
+    let mut t = begin(w, Provider::Microsoft, None).await;
+    t.online().await;
+    // The first goes while the second still waits, and the inbox is looked
+    // through between them
+    for (n, patience) in [("Nummer 1", 1), ("Nummer 2", 3)] {
+        let row = t.list(INBOX).into_iter().find(|r| r.subject == n).unwrap();
+        t.store.move_to(&row.messages, Role::Archive, patience).unwrap();
+        t.engine.tell(t.me, Command::Work);
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        let now: Vec<String> = t.list(INBOX).into_iter().map(|r| r.subject).collect();
+        assert_eq!(now, ["Nummer 3"], "{:?}", start.elapsed());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(t.list(View::Role(Role::Archive)).len(), 2);
+}
+
+async fn a_no_in_a_folder_of_ones_own() {
+    let w = world(&["INBOX", "Projekt"]);
+    w.lock().unwrap().put("INBOX", 1);
+    let mut t = begin(w, Provider::Microsoft, None).await;
+    t.online().await;
+    let id = t.store.folders().unwrap().into_iter().find(|f| f.name == "Projekt").unwrap().id;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    t.world.lock().unwrap().put("Projekt", 50);
+    t.fault("UID FETCH Projekt", Some("NO [THROTTLED] later"));
+    t.engine.tell(t.me, Command::Sync);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(t.list(View::Folder(id)).is_empty());
+    t.fault("UID FETCH Projekt", None);
+    t.engine.tell(t.me, Command::Sync);
+    let start = std::time::Instant::now();
+    while t.list(View::Folder(id)).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5), "it is never looked for again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

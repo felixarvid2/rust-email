@@ -2,6 +2,7 @@
 //! user does is done here at once and waits in a line to be done on the
 //! server too, so nothing on the screen waits for the network.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -10,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row as SqlRow, params, params
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::address::Address;
+use crate::address::{Address, write_list};
 use crate::compose::{Built, Draft};
 use crate::message::{self, Category, Head};
 use crate::provider::Provider;
@@ -223,7 +224,17 @@ pub struct Saved {
     pub account: i64,
     pub draft: Draft,
     pub changed: i64,
+    /// It was begun in another program, and the id is that of the message.
+    pub elsewhere: bool,
 }
+
+/// Back to where it was. When the server has begun to count anew its number
+/// belongs to another, and it is looked for by its id.
+const BACK: &str =
+    "UPDATE OR REPLACE messages SET folder = ?2, uid = CASE WHEN ?4 = (SELECT validity FROM folders WHERE id = ?2) THEN ?3 END";
+
+/// Drafts on the server that are not gone on with here.
+const ELSEWHERE: &str = "FROM messages m JOIN folders f ON f.id = m.folder WHERE f.role = 5 AND m.hash NOT IN (SELECT COALESCE(json_extract(draft, '$.copy'), '') FROM drafts UNION ALL SELECT COALESCE(json_extract(draft, '$.copy'), '') FROM outbox)";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -577,16 +588,23 @@ impl Store {
         v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
+    /// Those that are still there on the server, but on their way out: here
+    /// they are gone already.
+    pub fn leaving(&self, folder: i64) -> R<HashSet<u32>> {
+        leaving(&self.c(), folder)
+    }
+
     /// Those that have come. Returns the ones that are really new.
     pub fn arrived(&self, folder: i64, all: &[Arrived]) -> R<Vec<i64>> {
         let mut c = self.c();
         let t = c.transaction().map_err(e)?;
+        let leaving = leaving(&t, folder)?;
         let (account, role): (i64, i64) =
             t.query_row("SELECT account, role FROM folders WHERE id = ?1", [folder], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
         let role = Role::from_number(role);
         let mut new = vec![];
         let mut away = vec![];
-        for a in all {
+        for a in all.iter().filter(|a| !leaving.contains(&a.uid)) {
             // The first lines have the server's own marks in them, so nobody
             // can make another message that is taken for this one
             let mut h = Sha256::new();
@@ -617,6 +635,15 @@ impl Store {
                 .optional()
                 .map_err(e)?;
             let first = t.query_row("SELECT count(*) FROM messages WHERE hash = ?1", [&hash], |r| r.get::<_, i64>(0)).map_err(e)? == 0;
+            // All the mail at Gmail may have been looked through just before
+            let only_archived = role == Role::Inbox
+                && t.query_row(
+                    "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder WHERE m.hash = ?1 AND f.role != 2",
+                    [&hash],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(e)?
+                    == 0;
             let (preview, files) = old.clone().unwrap_or((String::new(), head.attachments));
             let id = number(&t)?;
             let added = t
@@ -651,7 +678,14 @@ impl Store {
                     )
                     .optional()
                     .map_err(e)?;
-                if at.is_some() {
+                // It may have been answered before the copy of it came
+                let answered = "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder WHERE m.thread = ?1 AND m.date >= ?2 AND f.role NOT IN (1, 5) AND m.from_email != ?3 AND NOT COALESCE(json_extract(m.head, '$.auto'), 0) LIMIT 1";
+                if at.is_some()
+                    && t.query_row(answered, params![thread, head.date, head.from.email.to_lowercase()], |_| Ok(()))
+                        .optional()
+                        .map_err(e)?
+                        .is_none()
+                {
                     t.execute("UPDATE messages SET snoozed = ?2 WHERE id = ?1", params![id, at]).map_err(e)?;
                 }
             } else if role != Role::Drafts && !head.auto {
@@ -674,6 +708,8 @@ impl Store {
             }
             if first {
                 count_people(&t, role, &head)?;
+            }
+            if first || only_archived {
                 new.push(id);
             }
         }
@@ -952,7 +988,7 @@ impl Store {
         let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).map(|n| usize::try_from(n).unwrap_or(0)).map_err(e);
         let mut k = Counts {
             snoozed: one("SELECT count(DISTINCT thread) FROM messages WHERE snoozed IS NOT NULL")?,
-            drafts: one("SELECT count(*) FROM drafts")?,
+            drafts: one("SELECT count(*) FROM drafts")? + one(&format!("SELECT count(*) {ELSEWHERE}"))?,
             outbox: one("SELECT count(*) FROM outbox")?,
             ..Counts::default()
         };
@@ -983,6 +1019,12 @@ impl Store {
                 .execute(&format!("UPDATE messages SET {column} = ?2 WHERE hash = (SELECT hash FROM messages WHERE id = ?1) AND account = (SELECT account FROM messages WHERE id = ?1) AND {column} != ?2"), params![id, on])
                 .map_err(e)?;
             if changed > 0 {
+                // The last word counts, also when an earlier is to be tried again
+                t.execute(
+                    "DELETE FROM ops WHERE begun = 0 AND json_extract(op, '$.Flag.message') = ?1 AND json_extract(op, '$.Flag.star') = ?2",
+                    params![id, star],
+                )
+                .map_err(e)?;
                 queue(&t, *id, &Op::Flag { message: *id, star, on }, 0)?;
             }
         }
@@ -997,7 +1039,7 @@ impl Store {
         let all: Vec<Message> = ids.iter().filter_map(|id| self.message(*id).transpose()).collect::<R<_>>()?;
         // A conversation is put away, and not the user's own part of it: that
         // stays among the sent, unless it is all there is
-        let mut own = all.iter().all(|m| m.role == Role::Sent);
+        let mut own = role != Role::Junk && all.iter().all(|m| m.role == Role::Sent);
         // One that nobody answered goes from the inbox, and is still sent
         let back = {
             let c = self.c();
@@ -1062,15 +1104,13 @@ impl Store {
     /// are moved again.
     pub fn undo(&self, moves: &[(i64, Op)]) -> R<()> {
         for (id, op) in moves {
-            let Op::Move { message, from, uid, .. } = op else { continue };
+            let Op::Move { message, from, uid, validity, .. } = op else { continue };
             let waiting = {
                 let c = self.c();
                 c.execute("DELETE FROM ops WHERE id = ?1 AND begun = 0", [id]).map_err(e)? > 0
             };
             if waiting {
-                self.c()
-                    .execute("UPDATE OR REPLACE messages SET folder = ?2, uid = ?3 WHERE id = ?1", params![message, from, uid])
-                    .map_err(e)?;
+                self.c().execute(&format!("{BACK} WHERE id = ?1"), params![message, from, uid, validity]).map_err(e)?;
             } else {
                 self.move_to_folder(&[*message], *from, 0)?;
             }
@@ -1163,10 +1203,8 @@ impl Store {
             return Ok(false);
         }
         self.done(w.id)?;
-        if let Op::Move { message, from, uid, .. } = &w.op {
-            self.c()
-                .execute("UPDATE OR REPLACE messages SET folder = ?2, uid = ?3 WHERE id = ?1 AND uid IS NULL", params![message, from, uid])
-                .map_err(e)?;
+        if let Op::Move { message, from, uid, validity, .. } = &w.op {
+            self.c().execute(&format!("{BACK} WHERE id = ?1 AND uid IS NULL"), params![message, from, uid, validity]).map_err(e)?;
         }
         Ok(true)
     }
@@ -1229,13 +1267,14 @@ impl Store {
         Ok(o.filter(|_| gone > 0))
     }
 
-    pub fn sent(&self, o: &Outgoing) -> R<()> {
+    /// It has gone. `id`: what the server has given it, instead of ours.
+    pub fn sent(&self, o: &Outgoing, id: Option<&str>) -> R<()> {
         let mut c = self.c();
         let t = c.transaction().map_err(e)?;
         if let Some(d) = o.draft.remind.filter(|_| !o.draft.robot) {
             t.execute(
                 "INSERT OR REPLACE INTO awaits(account, message_id, at) VALUES(?1, ?2, ?3)",
-                params![o.account, o.built.message_id, when::now() + i64::from(d) * 86_400],
+                params![o.account, id.unwrap_or(&o.built.message_id), when::now() + i64::from(d) * 86_400],
             )
             .map_err(e)?;
         }
@@ -1254,7 +1293,11 @@ impl Store {
             )
             .map_err(e)?;
         }
-        t.commit().map_err(e)
+        t.commit().map_err(e)?;
+        drop(c);
+        // It has gone, whatever comes of the draft
+        let _ = self.trash_copy(&o.draft.copy);
+        Ok(())
     }
 
     /// `Some`: the user has to do something. `None`: it is tried again, with
@@ -1304,14 +1347,48 @@ impl Store {
                 account: r.get(1)?,
                 draft: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
                 changed: r.get(3)?,
+                elsewhere: false,
             })
         });
-        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+        let mut all: Vec<Saved> = v.map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        let mut q = c
+            .prepare(&format!("SELECT m.id, m.account, m.head, m.preview, m.date {ELSEWHERE} ORDER BY m.date DESC LIMIT 300"))
+            .map_err(e)?;
+        let v = q.query_map([], |r| {
+            let h: Head = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
+            let draft = Draft { to: write_list(&h.to), subject: h.subject, body: r.get(3)?, ..Draft::default() };
+            Ok(Saved { id: r.get(0)?, account: r.get(1)?, draft, changed: r.get(4)?, elsewhere: true })
+        });
+        all.extend(v.map_err(e)?.collect::<Result<Vec<_>, _>>().map_err(e)?);
+        all.sort_by_key(|s| std::cmp::Reverse(s.changed));
+        Ok(all)
     }
 
     pub fn drop_draft(&self, id: i64) -> R<()> {
         self.c().execute("DELETE FROM drafts WHERE id = ?1", [id]).map_err(e)?;
         Ok(())
+    }
+
+    /// One from the server, to go on with, if all of it has come.
+    pub fn draft_from(&self, message: i64) -> R<Option<Draft>> {
+        let Some(raw) = self.body(message)? else { return Ok(None) };
+        let copy: String = self.r().query_row("SELECT hash FROM messages WHERE id = ?1", [message], |r| r.get(0)).map_err(e)?;
+        Ok(Some(Draft::from_server(&raw, &copy)))
+    }
+
+    /// The one on the server has been sent from here, or thrown away.
+    pub fn trash_copy(&self, copy: &str) -> R<Vec<(i64, Op)>> {
+        if copy.is_empty() {
+            return Ok(vec![]);
+        }
+        let ids: Vec<i64> = {
+            let c = self.c();
+            let mut q =
+                c.prepare("SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder WHERE f.role = 5 AND m.hash = ?1").map_err(e)?;
+            let v = q.query_map([copy], |r| r.get(0));
+            v.map_err(e)?.collect::<Result<_, _>>().map_err(e)?
+        };
+        self.move_to(&ids, Role::Trash, 0)
     }
 
     // ── People ──────────────────────────────────────────────────────────
@@ -1336,6 +1413,38 @@ impl Store {
             )
             .map_err(e)?;
         Ok(())
+    }
+
+    /// Whom there is to block in a conversation: the one who wrote last, and
+    /// is not the user.
+    pub fn sender_in(&self, thread: i64, own: &[String]) -> R<Option<String>> {
+        let all = self.thread(thread)?;
+        let other =
+            |m: &&Message| m.role != Role::Sent && !own.iter().any(|o| m.head.from.is(o)) && crate::address::valid(&m.head.from.email);
+        Ok(all.iter().rev().find(other).map(|m| m.head.from.email.clone()))
+    }
+
+    /// Blocks a sender, and moves what came from there. The letters of others
+    /// in the same conversation stay. False when the address was only
+    /// borrowed: the one who has it has done nothing wrong.
+    pub fn block_sender(&self, email: &str, ids: &[i64], patience: i64) -> R<(bool, Vec<(i64, Op)>)> {
+        let mut from = vec![];
+        let mut borrowed = false;
+        for id in ids {
+            if let Some(m) = self.message(*id)?.filter(|m| m.role != Role::Sent && m.head.from.is(email)) {
+                borrowed |= m.head.auth == message::Auth::Fail;
+                from.push(*id);
+            }
+        }
+        if !borrowed {
+            self.block(email, true)?;
+        }
+        // It is blocked, also when there is no such folder to move to
+        Ok((!borrowed, self.move_to(&from, Role::Junk, patience).unwrap_or_default()))
+    }
+
+    pub fn is_muted(&self, thread: i64) -> R<bool> {
+        self.r().query_row("SELECT 1 FROM muted WHERE thread = ?1", [thread], |_| Ok(())).optional().map(|r| r.is_some()).map_err(e)
     }
 
     pub fn blocked(&self) -> R<Vec<Address>> {
@@ -1426,6 +1535,16 @@ impl Store {
     }
 }
 
+fn leaving(t: &Connection, folder: i64) -> R<HashSet<u32>> {
+    let mut q = t
+        .prepare_cached(
+            "SELECT o.uid FROM (SELECT account, COALESCE(json_extract(op, '$.Move.from'), json_extract(op, '$.Delete.from')) place, COALESCE(json_extract(op, '$.Move.uid'), json_extract(op, '$.Delete.uid')) uid, COALESCE(json_extract(op, '$.Move.validity'), json_extract(op, '$.Delete.validity')) validity FROM ops) o JOIN folders f ON f.id = o.place AND f.account = o.account AND f.validity = o.validity WHERE f.id = ?1 AND o.uid IS NOT NULL",
+        )
+        .map_err(e)?;
+    let v = q.query_map([folder], |r| r.get(0));
+    v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+}
+
 fn validity_of(t: &Connection, folder: i64) -> R<u32> {
     t.query_row("SELECT validity FROM folders WHERE id = ?1", [folder], |r| r.get(0)).map_err(e)
 }
@@ -1475,6 +1594,22 @@ fn thread_for(t: &Connection, account: i64, h: &Head) -> R<i64> {
         }
     }
     let Some(first) = found.iter().min().copied() else { return Ok(0) };
+    if found.len() > 1 {
+        // One that is muted must not make another silent, as anybody who
+        // knows of both could do that
+        let muted = |n: &i64| {
+            t.query_row("SELECT 1 FROM muted WHERE thread = ?1 AND account = ?2", [*n, account], |_| Ok(()))
+                .optional()
+                .map(|r| r.is_some())
+                .map_err(e)
+        };
+        let all: Vec<bool> = found.iter().map(muted).collect::<R<_>>()?;
+        if all.contains(&false) {
+            for n in &found {
+                t.execute("DELETE FROM muted WHERE thread = ?1 AND account = ?2", [*n, account]).map_err(e)?;
+            }
+        }
+    }
     for n in found.into_iter().filter(|n| *n != first) {
         t.execute("UPDATE messages SET thread = ?1 WHERE thread = ?2 AND account = ?3", [first, n, account]).map_err(e)?;
         t.execute("UPDATE refs SET thread = ?1 WHERE thread = ?2 AND account = ?3", [first, n, account]).map_err(e)?;
@@ -1505,7 +1640,7 @@ fn count_people(t: &Connection, role: Role, h: &Head) -> R<()> {
 /// "Anna, Bo, jag"
 fn taking_part(all: &[(Head, String, i64, bool, Role)]) -> String {
     let mut v: Vec<String> = vec![];
-    let many = all.iter().map(|(h, ..)| &h.from.email).collect::<std::collections::HashSet<_>>().len() > 1;
+    let many = all.iter().map(|(h, ..)| &h.from.email).collect::<HashSet<_>>().len() > 1;
     for (h, _, _, _, r) in all {
         let name = match (*r, many) {
             (Role::Sent, _) => tr("jag", "me").to_string(),
@@ -1669,6 +1804,148 @@ mod tests {
     }
 
     #[test]
+    fn what_is_on_its_way_out_does_not_come_back() {
+        let (s, a, [inb, _, all, trash]) = store();
+        s.validity(inb, 7).unwrap();
+        let v = [arrived(1, "eva@b.se", "Ett", "1", "", ""), arrived(2, "bo@b.se", "Två", "2", "", "")];
+        let ids = s.arrived(inb, &v).unwrap();
+        let undo = s.move_to(&ids[..1], Role::Archive, 6).unwrap();
+        // The server has both until then
+        assert!(s.arrived(inb, &v[..1]).unwrap().is_empty() && s.leaving(inb).unwrap() == HashSet::from([1]));
+        assert_eq!((inbox(&s).len(), s.leaving(all).unwrap().len()), (1, 0));
+        s.undo(&undo).unwrap();
+        assert_eq!((inbox(&s).len(), s.message(ids[0]).unwrap().unwrap().uid), (2, Some(1)));
+        // The server counts anew, and the number is that of another by then
+        let undo = s.move_to(&ids[..1], Role::Archive, 6).unwrap();
+        s.validity(inb, 8).unwrap();
+        let other = s.arrived(inb, &[arrived(1, "bosse@b.se", "En annan", "3", "", "")]).unwrap();
+        assert_eq!(other.len(), 1);
+        s.undo(&undo).unwrap();
+        assert_eq!(s.message(ids[0]).unwrap().unwrap().uid, None);
+        assert_eq!(s.message(other[0]).unwrap().unwrap().uid, Some(1));
+        // The same when the server will not
+        s.move_to(&ids[..1], Role::Trash, 0).unwrap();
+        s.validity(inb, 9).unwrap();
+        let other = s.arrived(inb, &[arrived(1, "bosse@b.se", "En tredje", "4", "", "")]).unwrap();
+        s.c().execute("UPDATE ops SET op = json_set(op, '$.Move.uid', 1)", []).unwrap();
+        let w = s.waiting(a, when::now()).unwrap().remove(0);
+        for _ in 0..4 {
+            s.failed(&w).unwrap();
+        }
+        let m = s.message(ids[0]).unwrap().unwrap();
+        assert!(m.folder == inb && m.uid.is_none() && s.message(other[0]).unwrap().is_some() && trash != inb);
+    }
+
+    #[test]
+    fn the_last_mark_counts() {
+        let (s, a, [inb, ..]) = store();
+        let ids = s.arrived(inb, &[arrived(1, "eva@b.se", "Ett", "1", "", "")]).unwrap();
+        s.mark(&ids, true, true).unwrap();
+        s.mark(&ids, false, true).unwrap();
+        s.failed(&s.waiting(a, when::now()).unwrap()[0]).unwrap();
+        s.mark(&ids, true, false).unwrap();
+        let left: Vec<Op> = s.waiting(a, i64::MAX).unwrap().into_iter().map(|w| w.op).collect();
+        let mark = |star, on| Op::Flag { message: ids[0], star, on };
+        assert_eq!(left, [mark(false, true), mark(true, false)]);
+    }
+
+    #[test]
+    fn blocking_moves_only_what_came_from_there() {
+        let (s, a, [inb, sent, ..]) = store();
+        let own = ["jag@exempel.se".to_string()];
+        let asked = s.arrived(sent, &[arrived(1, "jag@exempel.se", "Fråga", "1", "", "")]).unwrap();
+        let t = s.message(asked[0]).unwrap().unwrap().thread;
+        assert_eq!(s.sender_in(t, &own).unwrap(), None);
+        let v = [arrived(2, "anna@b.se", "Re: Fråga", "2", "<1>", ""), arrived(3, "bo@b.se", "Re: Fråga", "3", "<1>", "")];
+        let ids = s.arrived(inb, &v).unwrap();
+        assert_eq!(s.sender_in(t, &own).unwrap().as_deref(), Some("bo@b.se"));
+        // There is no folder for spam: it is blocked all the same
+        let every = [asked[0], ids[0], ids[1]];
+        assert_eq!(s.block_sender("bo@b.se", &every, 0).unwrap(), (true, vec![]));
+        assert_eq!(s.blocked().unwrap().len(), 1);
+        let names = [("INBOX", Role::Inbox), ("Sent", Role::Sent), ("All", Role::Archive), ("Trash", Role::Trash), ("S", Role::Junk)];
+        s.set_folders(a, &names.map(|(n, r)| (n.to_string(), n.to_string(), r))).unwrap();
+        assert_eq!(s.block_sender("bo@b.se", &every, 0).unwrap().1.len(), 1);
+        let at = every.map(|id| s.message(id).unwrap().unwrap().role);
+        assert_eq!(at, [Role::Sent, Role::Inbox, Role::Junk]);
+        assert!(s.move_to(&asked, Role::Junk, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_mute_does_not_spread() {
+        let (s, _, [inb, ..]) = store();
+        let ids = s.arrived(inb, &[arrived(1, "a@b.se", "L", "l", "", ""), arrived(2, "chef@b.se", "V", "v", "", "")]).unwrap();
+        s.mute(&ids[..1], true).unwrap();
+        assert!(s.is_muted(s.message(ids[0]).unwrap().unwrap().thread).unwrap());
+        s.arrived(inb, &[arrived(3, "a@b.se", "Re", "3", "<l> <v>", "")]).unwrap();
+        assert_eq!(s.arrived(inb, &[arrived(4, "chef@b.se", "Re: V", "4", "<v>", "")]).unwrap().len(), 1);
+        assert!(!s.is_muted(s.message(ids[0]).unwrap().unwrap().thread).unwrap());
+    }
+
+    #[test]
+    fn new_also_when_all_the_mail_was_looked_at_first() {
+        let (s, _, [inb, _, all, trash]) = store();
+        let v = [arrived(1, "eva@b.se", "Ett", "1", "", "")];
+        assert_eq!(s.arrived(all, &v).unwrap().len(), 1);
+        assert_eq!(s.arrived(inb, &v).unwrap().len(), 1);
+        let v = [arrived(2, "eva@b.se", "Två", "2", "", "")];
+        s.arrived(trash, &v).unwrap();
+        assert!(s.arrived(inb, &v).unwrap().is_empty());
+    }
+
+    #[test]
+    fn answered_before_the_copy_came() {
+        let (s, a, [inb, sent, ..]) = store();
+        let d = Draft { to: "eva@b.se".into(), body: "?".into(), remind: Some(1), ..Draft::default() };
+        for (n, auto, waits) in [(1, "", false), (2, "Auto-Submitted: auto-replied\r\n", true)] {
+            s.send(a, &d, &d.build(&Address::new("Jag", "jag@exempel.se")).unwrap(), 0).unwrap();
+            // The server has put its own id on it
+            let id = format!("{n}@outlook.com");
+            s.sent(&s.outbox().unwrap()[0], Some(&id)).unwrap();
+            s.arrived(inb, &[arrived(20 + n, "eva@b.se", "Re", &format!("svar{n}"), &format!("<{id}>"), auto)]).unwrap();
+            let ids = s.arrived(sent, &[arrived(n, "jag@exempel.se", "Fråga", &id, "", "")]).unwrap();
+            assert_eq!(s.message(ids[0]).unwrap().unwrap().snoozed.is_some(), waits, "{n}");
+        }
+    }
+
+    #[test]
+    fn drafts_from_elsewhere() {
+        let (s, a, f) = store();
+        let names = [("INBOX", Role::Inbox), ("Sent", Role::Sent), ("All", Role::Archive), ("Trash", Role::Trash), ("D", Role::Drafts)];
+        s.set_folders(a, &names.map(|(n, r)| (n.to_string(), n.to_string(), r))).unwrap();
+        let there = s.folder_of(a, Role::Drafts).unwrap().unwrap();
+        let hidden = "Bcc: Eva <eva@b.se>\r\n";
+        let all = [arrived(1, "jag@exempel.se", "Ett", "1", "<q@b.se> <r@b.se>", hidden), arrived(2, "jag@exempel.se", "Två", "2", "", "")];
+        let ids = s.arrived(there, &all).unwrap();
+        assert!(ids.len() == 2 && inbox(&s).is_empty());
+        let left = || s.drafts().unwrap().iter().map(|d| (d.draft.subject.clone(), d.elsewhere)).collect::<Vec<_>>();
+        assert_eq!((left().len(), s.counts().unwrap().drafts), (2, 2));
+        assert!(s.draft_from(ids[0]).unwrap().is_none());
+        for (id, l) in ids.iter().zip(&all) {
+            let raw = [&l.header[..], b"Hej **du**\r\n\r\n> Hopp\r\n"].concat();
+            s.set_body(*id, &raw).unwrap();
+        }
+        let d = s.draft_from(ids[0]).unwrap().unwrap();
+        assert_eq!((d.to.as_str(), d.bcc.as_str(), d.answers.as_str()), ("jag@exempel.se", "Eva <eva@b.se>", "r@b.se"));
+        assert!(d.refs == ["q@b.se"] && d.body.starts_with("Hej **du**") && d.body.contains("> Hopp"), "{d:?}");
+        // Gone on with here, it is there once, and is thrown away with it
+        let kept = s.save_draft(None, a, &d).unwrap();
+        assert_eq!(left(), [("Ett".to_string(), false), ("Två".to_string(), true)]);
+        s.drop_draft(kept).unwrap();
+        assert_eq!(left().len(), 2);
+        assert_eq!(s.trash_copy(&d.copy).unwrap().len(), 1);
+        assert_eq!(left(), [("Två".to_string(), true)]);
+        assert_eq!(s.message(ids[0]).unwrap().unwrap().folder, f[3]);
+        // The same when it has been sent, and not before
+        let d = Draft { to: "bo@b.se".into(), ..s.draft_from(ids[1]).unwrap().unwrap() };
+        s.send(a, &d, &d.build(&Address::new("Jag", "jag@exempel.se")).unwrap(), 0).unwrap();
+        assert!(left().is_empty() && s.message(ids[1]).unwrap().unwrap().folder == there);
+        s.sent(&s.outbox().unwrap()[0], None).unwrap();
+        assert!(left().is_empty() && s.message(ids[1]).unwrap().unwrap().folder == f[3]);
+        assert!(s.trash_copy("").unwrap().is_empty());
+    }
+
+    #[test]
     fn kinds_can_be_taught() {
         let (s, _, [inb, sent, ..]) = store();
         let list = "List-Unsubscribe: <https://b.se/x>\r\n";
@@ -1722,7 +1999,7 @@ mod tests {
         assert!(s.take_outgoing(a, now + 99).unwrap().is_none() && s.outbox().unwrap()[0].error.is_some());
         s.send_again(id, now).unwrap();
         s.take_outgoing(a, now).unwrap().unwrap();
-        s.sent(&o).unwrap();
+        s.sent(&o, None).unwrap();
         assert!(s.outbox().unwrap().is_empty());
         let n = s.save_draft(None, a, &d).unwrap();
         assert_eq!(s.save_draft(Some(n), a, &d).unwrap(), n);
@@ -1832,7 +2109,7 @@ mod tests {
                 Draft { to: "anna@bosse.se".into(), subject: "Fråga".into(), body: "?".into(), remind: Some(days), ..Draft::default() };
             let id = s.send(a, &d, &d.build(&me).unwrap(), 0).unwrap();
             let o = s.outbox().unwrap().into_iter().find(|o| o.id == id).unwrap();
-            s.sent(&o).unwrap();
+            s.sent(&o, None).unwrap();
             o.built.message_id
         };
         let (one, two) = (send(1), send(1));

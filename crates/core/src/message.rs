@@ -119,6 +119,11 @@ fn id(s: &str) -> String {
     s.trim().trim_matches(['<', '>']).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(500).collect()
 }
 
+/// Those that only a draft tells of.
+pub fn hidden(raw: &[u8]) -> Vec<Address> {
+    MessageParser::default().parse_headers(raw).map(|m| people(m.bcc())).unwrap_or_default()
+}
+
 /// From the first lines, or all, of a message.
 pub fn head(raw: &[u8]) -> Head {
     let Some(m) = MessageParser::default().parse_headers(raw) else { return Head::default() };
