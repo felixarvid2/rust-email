@@ -26,6 +26,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Bilder på nätet hämtas först när du säger till | Apple Mail, Thunderbird | |
 | Första mejlet från en ny avsändare märks ut | HEY | |
 | Avanmälan med ett tryck | Gmail, Apple Mail | |
+| Alla prenumerationer på ett ställe, de du läser minst först | Gmail, Outlook | |
 | Sök med `från:anna har:bilaga efter:2026-01-01` | Gmail | Ctrl+F |
 | Sammanfatta, föreslå svar, skriv åt mig | Gmail, Superhuman, Spark | Ctrl+J |
 | Svara på kallelser direkt i mejlet | Gmail, Outlook, Apple Mail | |

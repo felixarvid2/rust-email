@@ -1190,6 +1190,7 @@ impl App {
         let Some(u) = self.toast.take().and_then(|t| t.undo) else { return Task::none() };
         match u {
             Undo::Move(v) => {
+                self.thrown_back();
                 let Some(post) = self.post.clone() else { return Task::none() };
                 let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
                 self.write_down(move || {
@@ -1558,6 +1559,7 @@ impl App {
                 self.login = Some(LoginPage::default());
                 self.ask(Dialog::Login)
             }
+            Cmd::Lists => self.show_lists(),
             Cmd::Settings => {
                 self.look_up();
                 self.ask(Dialog::settings())

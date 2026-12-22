@@ -11,7 +11,7 @@ use kuvert_core::compose::Draft;
 use kuvert_core::links::Doubt;
 use kuvert_core::message::Auth;
 use kuvert_core::provider::Provider;
-use kuvert_core::store::{self, Account, Role};
+use kuvert_core::store::{self, Account, Role, Subscription};
 use kuvert_core::{files, fuzzy, remote, sv, tr, when};
 
 use crate::app::{App, Message, Overlay, Task, blocking, future, launch};
@@ -36,8 +36,19 @@ pub enum Dialog {
     Unsubscribe(Box<store::Message>),
     SendAnyway(Vec<String>, Option<i64>),
     LogOut(Account),
+    /// The newsletters, when they have been counted.
+    Lists(Option<Vec<List>>),
     /// What a template is to be called.
     Template(String),
+}
+
+/// One of them, and what the user has done about it just now. It stays where
+/// it is: the next one is not to come under the pointer.
+pub struct List {
+    of: Subscription,
+    asked: bool,
+    left: bool,
+    pub thrown: bool,
 }
 
 /// An account whose name and signature are being changed.
@@ -63,6 +74,11 @@ pub enum DialogMessage {
     ForgetPictures(String),
     Unblock(String),
     DropTemplate(i64),
+    Lists(Result<Vec<Subscription>, String>),
+    /// By the number of its newest message.
+    Leave(i64),
+    HasLeft(i64, Result<(), String>),
+    ThrowAll(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -219,12 +235,136 @@ impl App {
                 self.look_up();
                 r.map_or_else(|e| self.say(e), |()| Task::none())
             }
+            m @ (DialogMessage::Lists(_) | DialogMessage::Leave(_) | DialogMessage::HasLeft(..) | DialogMessage::ThrowAll(_)) => {
+                self.lists_update(m)
+            }
             DialogMessage::DropTemplate(id) => {
                 let r = self.post.as_ref().map_or(Ok(()), |p| p.store.drop_template(id));
                 self.look_up();
                 r.map_or_else(|e| self.say(e), |()| Task::none())
             }
         }
+    }
+
+    pub fn show_lists(&mut self) -> Task {
+        let Some(post) = self.post.clone() else { return Task::none() };
+        let shown = self.ask(Dialog::Lists(None));
+        Task::batch([shown, blocking(move || post.store.subscriptions(), |r| say(DialogMessage::Lists(r)))])
+    }
+
+    fn lists_update(&mut self, m: DialogMessage) -> Task {
+        let Some(Dialog::Lists(all)) = self.dialog() else {
+            // It has been closed in the meantime
+            return match m {
+                DialogMessage::HasLeft(_, r) => crate::app::message(Message::Reader(ReaderMessage::Unsubscribed(r))),
+                _ => Task::none(),
+            };
+        };
+        let id = match m {
+            DialogMessage::Lists(Ok(v)) => {
+                *all = Some(v.into_iter().map(|of| List { of, asked: false, left: false, thrown: false }).collect());
+                return Task::none();
+            }
+            DialogMessage::Lists(Err(e)) => return self.say(e),
+            DialogMessage::Leave(id) | DialogMessage::HasLeft(id, _) | DialogMessage::ThrowAll(id) => id,
+            _ => return Task::none(),
+        };
+        let Some(l) = all.iter_mut().flatten().find(|l| l.of.newest.id == id) else { return Task::none() };
+        match m {
+            DialogMessage::Leave(_) => {
+                let m = &l.of.newest;
+                match m.head.unsubscribe.one_click.clone().filter(|_| m.head.auth == Auth::Pass) {
+                    Some(url) => {
+                        l.asked = true;
+                        future(async move { say(DialogMessage::HasLeft(id, remote::unsubscribe(&url).await)) })
+                    }
+                    // The user is told how first, as it takes more
+                    None => {
+                        let m = m.clone();
+                        self.ask(Dialog::Unsubscribe(Box::new(m)))
+                    }
+                }
+            }
+            DialogMessage::HasLeft(_, r) => {
+                (l.asked, l.left) = (false, r.is_ok());
+                r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
+            _ => {
+                l.thrown = true;
+                let m = l.of.newest.clone();
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let words = format!("{}: {}", tr("Till papperskorgen", "To the trash"), m.head.from.short());
+                blocking(
+                    move || {
+                        let ids = post.store.letters_from(m.account, &m.head.from.email)?;
+                        let r = post.store.move_to(&ids, Role::Trash, crate::app::PATIENCE);
+                        post.work([m.account]);
+                        r
+                    },
+                    move |result| Message::Moved { words, result },
+                )
+            }
+        }
+    }
+
+    /// What was thrown away from the list has come back.
+    pub fn thrown_back(&mut self) {
+        if let Some(Dialog::Lists(Some(all))) = self.dialog() {
+            all.iter_mut().for_each(|l| l.thrown = false);
+        }
+    }
+
+    fn lists_view<'a>(&self, look: Look, all: Option<&'a [List]>) -> Element<'a, Message> {
+        let head = row::with_capacity(2)
+            .push(title(Cmd::Lists.title()))
+            .push(icon_button(look, "window-close-symbolic", tr("Stäng", "Close").into(), false, Some(say(DialogMessage::Close))))
+            .align_y(Vertical::Center);
+        let words = match all {
+            None => tr("Räknar …", "Counting …"),
+            Some([]) => tr("Inga nyhetsbrev det senaste halvåret.", "No newsletters in the last half year."),
+            Some(_) => tr(
+                "Det som har kommit det senaste halvåret, med det du läser minst först. Stjärnmärkta mejl kastas aldrig härifrån.",
+                "What has come in the last half year, with what you read the least first. Starred messages are never thrown away from here.",
+            ),
+        };
+        let mut c = column::with_capacity(all.map_or(0, <[_]>::len)).spacing(2);
+        for l in all.into_iter().flatten() {
+            let s = &l.of;
+            let (m, from) = (&s.newest, &s.newest.head.from);
+            let counted = match (s.unread, sv()) {
+                _ if l.thrown => tr("I papperskorgen", "In the trash").into(),
+                (0, true) => format!("{} mejl, alla lästa", s.count),
+                (0, false) => format!("{} messages, all read", s.count),
+                (n, true) => format!("{} mejl, {n} olästa", s.count),
+                (n, false) => format!("{} messages, {n} unread", s.count),
+            };
+            let names = column::with_capacity(2)
+                .push(line(from.short()).font(cosmic::font::semibold()))
+                .push(small(format!("{counted} · {}", from.email)).wrapping(Wrapping::None).class(color(look.dim)))
+                .width(Length::Fill);
+            let leave: Element<'_, Message> = if l.asked || l.left {
+                let words = if l.left { tr("Avanmäld", "Unsubscribed") } else { "…" };
+                container(small(words).width(Length::Shrink).class(color(look.good))).padding([8, 12]).into()
+            } else {
+                act(look, None, tr("Avanmäl", "Unsubscribe"), false, Some(say(DialogMessage::Leave(m.id))))
+            };
+            let bin = (!l.thrown).then(|| say(DialogMessage::ThrowAll(m.id)));
+            let throw = tr("Kasta alla från avsändaren", "Throw away all from the sender");
+            let r = row::with_capacity(4)
+                .push(art::face(look, &from.name, &from.email, 34.0))
+                .push(names)
+                .push(leave)
+                .push(icon_button(look, Cmd::Delete.icon(), throw.into(), false, bin))
+                .spacing(12)
+                .align_y(Vertical::Center);
+            c = c.push(container(r).padding([7, 0]));
+        }
+        column::with_capacity(3)
+            .push(head)
+            .push(quiet(look, words))
+            .push(container(scroll(container(c).padding([0, 14, 0, 0]))).max_height(520.0))
+            .spacing(10)
+            .into()
     }
 
     /// The button that Enter stands for. Dangerous things have none.
@@ -308,6 +448,7 @@ impl App {
             Dialog::Login => (container(self.login_view(look)).padding(8).into(), 580.0),
             Dialog::Settings(None) => (self.settings_view(look), 640.0),
             Dialog::Settings(Some(e)) => (account_view(look, e), 560.0),
+            Dialog::Lists(all) => (self.lists_view(look, all.as_deref()), 640.0),
             Dialog::Keys => (keys_view(look), 720.0),
             Dialog::Snooze => {
                 let mut c = column::with_capacity(8).push(title(tr("Kommer tillbaka …", "Comes back …"))).spacing(4);

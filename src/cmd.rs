@@ -40,6 +40,7 @@ pub enum Cmd {
     Brief,
     Tidy,
     Sync,
+    Lists,
     OnlyUnread,
     NextTab,
     Sidebar,
@@ -58,7 +59,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -92,6 +93,7 @@ impl Cmd {
         Self::Brief,
         Self::Tidy,
         Self::Sync,
+        Self::Lists,
         Self::OnlyUnread,
         Self::NextTab,
         Self::Sidebar,
@@ -156,6 +158,7 @@ impl Cmd {
             Self::Spammed => tr("Skräpposten", "Spam"),
             Self::Trash => tr("Papperskorgen", "Trash"),
             Self::Login => tr("Lägg till konto", "Add account"),
+            Self::Lists => tr("Prenumerationer", "Subscriptions"),
             Self::Settings => tr("Inställningar", "Settings"),
             Self::Keys => tr("Kortkommandon", "Keyboard shortcuts"),
             Self::Quit => tr("Avsluta", "Quit"),
@@ -203,6 +206,7 @@ impl Cmd {
             Self::Sent => "kuvert:sent",
             Self::Drafts => "edit-symbolic",
             Self::Login => "list-add-symbolic",
+            Self::Lists => "kuvert:lists",
             Self::Settings => "emblem-system-symbolic",
             Self::Quit => "window-close-symbolic",
         }

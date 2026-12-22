@@ -218,6 +218,16 @@ pub struct Outgoing {
     pub error: Option<String>,
 }
 
+/// A sender of newsletters, and what has come from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subscription {
+    /// The newest, which says how to get out of it.
+    pub newest: Message,
+    /// In the last half year, and those of them that nobody has read.
+    pub count: i64,
+    pub unread: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Saved {
     pub id: i64,
@@ -310,6 +320,9 @@ const ORPHANS: &str = "DELETE FROM bodies WHERE hash NOT IN (SELECT hash FROM me
 
 /// The kind of a message `m`, as the user has taught it, with `s` its sender.
 const KIND: &str = "COALESCE(s.category, CASE WHEN s.written > 0 THEN 0 ELSE m.category END)";
+/// A copy that is still in the archive, until the server has taken it away.
+const NOT_THROWN: &str = "NOT EXISTS(SELECT 1 FROM messages t JOIN folders g ON g.id = t.folder WHERE t.hash = m.hash AND t.account = m.account AND g.role IN (3, 4))";
+
 const MESSAGE: &str = "SELECT m.id, m.account, m.folder, f.role, m.uid, m.thread, m.head, m.seen, m.starred, m.answered, m.size, m.snoozed FROM messages m JOIN folders f ON f.id = m.folder";
 
 fn message(r: &SqlRow) -> rusqlite::Result<Message> {
@@ -1447,6 +1460,39 @@ impl Store {
         self.r().query_row("SELECT 1 FROM muted WHERE thread = ?1", [thread], |_| Ok(())).optional().map(|r| r.is_some()).map_err(e)
     }
 
+    /// The newsletters that come, those that nobody reads first.
+    pub fn subscriptions(&self) -> R<Vec<Subscription>> {
+        let v: Vec<[i64; 3]> = {
+            let c = self.r();
+            // The same one in several folders is one. MAX makes the id that of the newest.
+            let mut q = c
+                .prepare(&format!("SELECT id, COUNT(*), SUM(NOT seen), MAX(date) FROM (SELECT m.id, m.account, m.from_email, m.seen, m.date FROM messages m JOIN folders f ON f.id = m.folder WHERE m.category = ?1 AND m.date > ?2 AND f.role NOT IN (1, 3, 4, 5) AND {NOT_THROWN} GROUP BY m.account, m.hash) GROUP BY account, from_email"))
+                .map_err(e)?;
+            let since = when::now() - 183 * 86_400;
+            let v = q.query_map(params![Category::News.number(), since], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]));
+            v.map_err(e)?.collect::<Result<_, _>>().map_err(e)?
+        };
+        let mut all = vec![];
+        for [id, count, unread] in v {
+            if let Some(newest) = self.message(id)?.filter(|m| m.head.unsubscribe.any()) {
+                all.push(Subscription { newest, count, unread });
+            }
+        }
+        all.sort_by_key(|s| std::cmp::Reverse((s.unread, s.count, s.newest.head.date)));
+        Ok(all)
+    }
+
+    /// All newsletters from there that are not thrown away yet.
+    /// One of each: Gmail takes away the others itself.
+    pub fn letters_from(&self, account: i64, email: &str) -> R<Vec<i64>> {
+        let c = self.r();
+        let mut q = c
+            .prepare(&format!("SELECT m.id, MIN(f.role) FROM messages m JOIN folders f ON f.id = m.folder WHERE m.account = ?1 AND m.from_email = ?2 AND m.category = ?3 AND m.starred = 0 AND f.role NOT IN (1, 3, 4, 5) AND {NOT_THROWN} GROUP BY m.hash"))
+            .map_err(e)?;
+        let v = q.query_map(params![account, email, Category::News.number()], |r| r.get(0));
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
     pub fn blocked(&self) -> R<Vec<Address>> {
         let c = self.r();
         let mut q = c.prepare("SELECT name, email FROM senders WHERE blocked = 1 ORDER BY email").map_err(e)?;
@@ -1686,6 +1732,34 @@ mod tests {
 
     fn inbox(s: &Store) -> Vec<Row> {
         s.list(&Filter::new(View::Role(Role::Inbox))).unwrap()
+    }
+
+    #[test]
+    fn newsletters_by_their_sender() {
+        let (s, a, [inb, _, all, trash]) = store();
+        let list = "List-Unsubscribe: <https://b.se/x>\r\nList-ID: <x.b.se>\r\n";
+        let v = [
+            arrived(1, "Rea <rea@b.se>", "Ett", "1", "", list),
+            arrived(2, "Rea <rea@b.se>", "Två", "2", "", list),
+            arrived(3, "Blad <blad@c.se>", "Tre", "3", "", list),
+            arrived(4, "Eva <eva@d.se>", "Fyra", "4", "", ""),
+        ];
+        let ids = s.arrived(inb, &v).unwrap();
+        s.arrived(all, &v).unwrap();
+        s.mark(&ids[2..3], false, true).unwrap();
+        s.c().execute("UPDATE messages SET date = ?1 + uid", [when::now() - 1000]).unwrap();
+        let got = s.subscriptions().unwrap();
+        let said: Vec<_> = got.iter().map(|x| (x.newest.head.from.email.as_str(), x.count, x.unread)).collect();
+        assert_eq!(said, [("rea@b.se", 2, 2), ("blad@c.se", 1, 0)]);
+        assert_eq!(got[0].newest.head.subject, "Två");
+        // One with a star stays
+        s.mark(&ids[..1], true, true).unwrap();
+        let undo = s.move_to(&s.letters_from(a, "rea@b.se").unwrap(), Role::Trash, 6).unwrap();
+        let here = |f: i64| s.c().query_row("SELECT COUNT(*) FROM messages WHERE folder = ?1", [f], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((here(inb), here(trash)), (3, 1));
+        assert_eq!(s.subscriptions().unwrap()[0].count, 1);
+        s.undo(&undo).unwrap();
+        assert_eq!((here(inb), here(all), here(trash)), (4, 4, 0));
     }
 
     #[test]

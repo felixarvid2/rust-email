@@ -111,10 +111,11 @@ impl App {
         } else {
             self.panes(look)
         };
-        let mut layers = vec![main];
+        // Each has its place, so that a field keeps the focus when a note comes
+        let mut layers = vec![main, gap(0.0, 0.0), gap(0.0, 0.0)];
         if let Some(t) = &self.toast {
             let side = !self.narrow() && self.sidebar && !(self.panel.open && self.width < 1440.0);
-            layers.push(toast_view(look, if side { 256.0 } else { 20.0 }, t));
+            layers[2] = toast_view(look, if side { 256.0 } else { 20.0 }, t);
         }
         if let Some(o) = &self.overlay {
             let (e, wide, top) = match o {
@@ -134,7 +135,7 @@ impl App {
                 .align_x(Horizontal::Center)
                 .align_y(if top { Vertical::Top } else { Vertical::Center })
                 .padding(if top { [70, 16, 16, 16] } else { [16; 4] });
-            layers.push(opaque(stack![shade, e]));
+            layers[1] = opaque(stack![shade, e]);
         }
         container(stack(layers).width(Length::Fill).height(Length::Fill)).padding([0, 0, 8, 0]).into()
     }
@@ -331,6 +332,9 @@ impl App {
                 .align_y(Vertical::Center);
             if self.place == INBOX && self.find.is_none() && self.panel.installed && !self.rows.is_empty() {
                 r = r.push(icon_button(look, "kuvert:agent", Cmd::Tidy.title().into(), false, Some(Message::Do(Cmd::Tidy))));
+            }
+            if self.parted() && self.tab == Category::News {
+                r = r.push(icon_button(look, Cmd::Lists.icon(), Cmd::Lists.title().into(), false, Some(Message::Do(Cmd::Lists))));
             }
             if !matches!(self.place, Place::Drafts | Place::Outbox) || self.find.is_some() {
                 r = r.push(icon_button(
