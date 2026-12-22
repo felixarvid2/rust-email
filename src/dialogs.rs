@@ -1070,6 +1070,8 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
     let send = row::with_capacity(2)
         .push(line(tr("Skicka", "Send")).size(13.5).width(Length::Shrink))
         .push(key("Ctrl+Enter"))
+        .push(line(tr("Skicka och arkivera", "Send and archive")).size(13.5).width(Length::Shrink))
+        .push(key("Ctrl+Shift+Enter"))
         .spacing(10)
         .align_y(Vertical::Center);
     let search = tr(

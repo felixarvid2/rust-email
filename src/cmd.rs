@@ -223,9 +223,9 @@ impl Cmd {
             Self::Events => "kuvert:calendar",
             Self::Sync => "view-refresh-symbolic",
             Self::Sidebar => "kuvert:sidebar",
-            Self::Larger => "zoom-in-symbolic",
-            Self::Smaller => "zoom-out-symbolic",
-            Self::UsualSize => "zoom-original-symbolic",
+            Self::Larger => "kuvert:larger",
+            Self::Smaller => "kuvert:smaller",
+            Self::UsualSize => "kuvert:usual",
             Self::Sent => "kuvert:sent",
             Self::Drafts => "edit-symbolic",
             Self::Login => "list-add-symbolic",
@@ -357,6 +357,10 @@ mod tests {
         assert_eq!(Cmd::from_letter("u", false), Some(Cmd::Back));
         assert_eq!(Cmd::from_letter("a", true), Some(Cmd::Archived));
         assert_eq!(Cmd::from_letter("", false).map(Cmd::title), None);
+        // Each has its sign, whatever the theme has
+        for c in Cmd::ALL {
+            assert!(crate::icons::body(c.icon()).is_some(), "{c:?}");
+        }
         // No two do the same
         for (i, a) in Cmd::ALL.iter().enumerate() {
             for b in &Cmd::ALL[i + 1..] {
