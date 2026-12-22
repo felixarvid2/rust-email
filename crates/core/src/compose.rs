@@ -1,0 +1,413 @@
+//! Writing: drafts, answers and what is finally sent.
+
+use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::time::{Duration, UNIX_EPOCH};
+
+use lettre::message::header::ContentType;
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::address::{Address, parse_list, valid, write_list};
+use crate::message::Head;
+use crate::{files, links, secrets, sv, tr, when};
+
+/// What both providers take, before it grows by a third on the way.
+pub const MAX_FILES: u64 = 20_000_000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    New,
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+/// As it stands while it is written.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Draft {
+    pub kind: Kind,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    /// Markdown: **bold**, lists and links come out as such.
+    pub body: String,
+    /// Who wrote what is answered, and when.
+    pub quote_head: String,
+    pub quote: String,
+    pub files: Vec<PathBuf>,
+    /// The message that is answered: its id, and those before it.
+    pub answers: String,
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Built {
+    pub raw: Vec<u8>,
+    pub message_id: String,
+    pub recipients: Vec<String>,
+}
+
+static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:re|sv|aw|antw|ang)\s*(?:\[\d+\])?:").expect("a rule"));
+static FWD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:fwd?|vb|vs|wg|vidarebefordrat)\s*:").expect("a rule"));
+
+impl Draft {
+    pub fn is_empty(&self) -> bool {
+        [&self.to, &self.cc, &self.bcc, &self.body].iter().all(|s| s.trim().is_empty())
+            && self.files.is_empty()
+            && (self.kind != Kind::New || self.subject.trim().is_empty())
+    }
+
+    /// An answer to a message, or the message sent on. `own`: the user's
+    /// addresses, which are not to be written to.
+    pub fn answer(kind: Kind, h: &Head, words: &str, own: &[String]) -> Self {
+        let mine = |a: &Address| own.iter().any(|o| a.is(o));
+        let mut d = Self { kind, ..Self::default() };
+        if kind == Kind::Forward {
+            d.subject = if FWD.is_match(&h.subject) { h.subject.clone() } else { format!("Fwd: {}", h.subject) };
+            let mut s = format!(
+                "---------- {} ----------\n{}: {}\n{}: {}\n{}: {}\n{}: {}",
+                tr("Vidarebefordrat mejl", "Forwarded message"),
+                tr("Från", "From"),
+                h.from.full(),
+                tr("Datum", "Date"),
+                when::long(h.date),
+                tr("Ämne", "Subject"),
+                h.subject,
+                tr("Till", "To"),
+                write_list(&h.to)
+            );
+            if !h.cc.is_empty() {
+                s.push_str(&format!("\n{}: {}", tr("Kopia", "Cc"), write_list(&h.cc)));
+            }
+            d.quote_head = s;
+        } else {
+            d.subject = if RE.is_match(&h.subject) { h.subject.clone() } else { format!("Re: {}", h.subject) };
+            // To one's own message, the answer goes to those who got it
+            let to: Vec<Address> = if mine(&h.from) {
+                h.to.clone()
+            } else if h.reply_to.is_empty() {
+                vec![h.from.clone()]
+            } else {
+                h.reply_to.clone()
+            };
+            if kind == Kind::ReplyAll {
+                let mut cc: Vec<Address> = vec![];
+                for a in h.to.iter().chain(&h.cc) {
+                    if !mine(a) && !to.iter().chain(&cc).any(|t| t.is(&a.email)) {
+                        cc.push(a.clone());
+                    }
+                }
+                d.cc = write_list(&cc);
+            }
+            d.to = write_list(&to);
+            d.answers = h.message_id.clone();
+            d.refs = h.refs.clone();
+            d.quote_head = if sv() {
+                format!("Den {} skrev {}:", when::long(h.date), h.from.full())
+            } else {
+                format!("On {} {} wrote:", when::long(h.date), h.from.full())
+            };
+        }
+        d.quote = words.trim().to_string();
+        d
+    }
+
+    /// From a link to an address. Only these fields: a page must not be able
+    /// to attach a file or set another header.
+    pub fn from_mailto(link: &str) -> Option<Self> {
+        let u = Url::parse(link).ok().filter(|u| u.scheme() == "mailto")?;
+        let decode = |s: &str| {
+            // "+" is itself here, unlike in a form
+            url::form_urlencoded::parse(format!("x={}", s.replace('+', "%2B").replace('&', "%26").replace('=', "%3D")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
+        };
+        let line = |s: &str| crate::address::clean(&decode(s));
+        let mut d = Self { to: line(u.path()), ..Self::default() };
+        for p in u.query().unwrap_or_default().split('&') {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            let list = |old: &str| [old, &line(v)].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
+            match k.to_lowercase().as_str() {
+                "to" => d.to = list(&d.to),
+                "cc" => d.cc = list(&d.cc),
+                "bcc" => d.bcc = list(&d.bcc),
+                "subject" => d.subject = line(v),
+                "body" => d.body = decode(v).replace("\r\n", "\n").chars().filter(|c| *c == '\n' || !c.is_control()).collect(),
+                _ => {}
+            }
+        }
+        Some(d)
+    }
+
+    fn people(&self) -> [Vec<Address>; 3] {
+        [&self.to, &self.cc, &self.bcc].map(|s| parse_list(s))
+    }
+
+    /// What stops it from being sent.
+    pub fn problem(&self) -> Option<String> {
+        let all = self.people();
+        let mut all = all.iter().flatten();
+        let Some(first) = all.next() else {
+            return Some(tr("Skriv en mottagare.", "Write a recipient.").into());
+        };
+        let bad = std::iter::once(first).chain(all).find(|a| !valid(&a.email))?;
+        Some(if sv() { format!("”{}” är ingen adress.", bad.email) } else { format!("“{}” is not an address.", bad.email) })
+    }
+
+    /// What is worth asking about first.
+    pub fn doubts(&self) -> Vec<String> {
+        static SAYS: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\b(bifoga(?:r|t|de|d)?|bilag(?:a|an|or|orna)|bifogad\w*|medsänd\w*|attach(?:ed|ing|ment|ments)|enclosed)\b").expect("a rule")
+        });
+        let mut v = vec![];
+        if self.files.is_empty() && SAYS.is_match(&format!("{} {}", self.subject, self.body)) && self.kind != Kind::Forward {
+            v.push(tr("Du skriver om en bilaga, men det finns ingen med.", "You mention an attachment, but there is none.").into());
+        }
+        if self.subject.trim().is_empty() {
+            v.push(tr("Mejlet har inget ämne.", "The message has no subject.").into());
+        }
+        if self.body.trim().is_empty() && self.files.is_empty() && self.kind != Kind::Forward {
+            v.push(tr("Mejlet är tomt.", "The message is empty.").into());
+        }
+        let seen: usize = self.people()[..2].iter().map(Vec::len).sum();
+        if seen > 15 {
+            v.push(if sv() { format!("Alla {seen} mottagare ser varandras adresser. Hemlig kopia döljer dem.") } else { format!("All {seen} recipients see each other's addresses. Bcc hides them.") });
+        }
+        v
+    }
+
+    pub fn build(&self, from: &Address) -> Result<Built, String> {
+        if let Some(p) = self.problem() {
+            return Err(p);
+        }
+        // Not the computer's name, which the usual programs give away
+        let message_id = format!("{}@{}", secrets::hex(&secrets::random::<16>()?), from.domain());
+        let mailbox = |a: &Address| -> Result<Mailbox, String> {
+            let email = a.email.parse().map_err(|_| format!("{}: {}", a.email, tr("ingen giltig adress", "not a valid address")))?;
+            Ok(Mailbox::new(Some(a.name.clone()).filter(|n| !n.is_empty()), email))
+        };
+        let [to, cc, bcc] = self.people();
+        let now = UNIX_EPOCH + Duration::from_secs(when::now().max(0).unsigned_abs());
+        let mut m = lettre::Message::builder().from(mailbox(from)?).subject(self.subject.replace(['\r', '\n'], " ").trim()).date(now);
+        for a in &to {
+            m = m.to(mailbox(a)?);
+        }
+        for a in &cc {
+            m = m.cc(mailbox(a)?);
+        }
+        m = m.message_id(Some(format!("<{message_id}>")));
+        if !self.answers.is_empty() {
+            let mut refs = self.refs.clone();
+            refs.retain(|r| *r != self.answers);
+            refs.push(self.answers.clone());
+            if refs.len() > 21 {
+                refs.drain(1..refs.len() - 20);
+            }
+            let refs: Vec<String> = refs.iter().map(|r| format!("<{r}>")).collect();
+            m = m.in_reply_to(format!("<{}>", self.answers)).references(refs.join(" "));
+        }
+        let mut recipients: Vec<String> = vec![];
+        for a in to.iter().chain(&cc).chain(&bcc) {
+            if !recipients.iter().any(|r| r.eq_ignore_ascii_case(&a.email)) {
+                recipients.push(a.email.clone());
+            }
+        }
+        // Without this lettre refuses a message with only hidden recipients
+        let envelope = envelope(&from.email, &recipients)?;
+        m = m.envelope(envelope);
+        let words = MultiPart::alternative()
+            .singlepart(SinglePart::plain(self.plain()))
+            .singlepart(SinglePart::html(self.html()));
+        let mut size = 0;
+        let mut attached = vec![];
+        for p in &self.files {
+            let shown = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let explain = |e: std::io::Error| format!("{shown}: {e}");
+            let meta = std::fs::metadata(p).map_err(explain)?;
+            if !meta.is_file() {
+                return Err(format!("{shown}: {}", tr("inte en fil", "not a file")));
+            }
+            size += meta.len();
+            if size > MAX_FILES {
+                let max = crate::size(MAX_FILES);
+                return Err(if sv() { format!("Bilagorna är för stora. Tillsammans får de vara högst {max}.") } else { format!("The attachments are too large. Together they can be at most {max}.") });
+            }
+            let kind = ContentType::parse(files::mime(&shown)).map_err(|e| e.to_string())?;
+            attached.push(Attachment::new(files::safe_name(&shown)).body(std::fs::read(p).map_err(explain)?, kind));
+        }
+        let message = if attached.is_empty() {
+            m.multipart(words)
+        } else {
+            m.multipart(attached.into_iter().fold(MultiPart::mixed().multipart(words), MultiPart::singlepart))
+        };
+        Ok(Built { raw: message.map_err(|e| e.to_string())?.formatted(), message_id, recipients })
+    }
+
+    fn plain(&self) -> String {
+        let mut s = self.body.trim_end().to_string();
+        if !self.quote_head.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&self.quote_head);
+            s.push('\n');
+            if self.kind == Kind::Forward {
+                s.push('\n');
+                s.push_str(&self.quote);
+            } else {
+                for l in self.quote.lines() {
+                    s.push_str(if l.starts_with('>') { ">" } else if l.is_empty() { ">" } else { "> " });
+                    s.push_str(l);
+                    s.push('\n');
+                }
+            }
+        }
+        s.trim_start_matches('\n').trim_end().to_string() + "\n"
+    }
+
+    fn html(&self) -> String {
+        let mut s = String::from("<!doctype html><html><body style=\"font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:15px;line-height:1.5\">");
+        s.push_str(&markdown(&self.body));
+        if !self.quote_head.is_empty() {
+            let lines = |t: &str| escape(t).replace('\n', "<br>");
+            s.push_str(&format!("<br><div class=\"gmail_quote\"><div>{}</div>", lines(&self.quote_head)));
+            let style = if self.kind == Kind::Forward { "margin:12px 0 0" } else { "margin:8px 0 0;border-left:2px solid #c0c0c0;padding-left:12px;color:#555" };
+            s.push_str(&format!("<blockquote class=\"gmail_quote\" style=\"{style}\">{}</blockquote></div>", lines(&self.quote)));
+        }
+        s.push_str("</body></html>");
+        s
+    }
+}
+
+pub fn envelope(from: &str, to: &[String]) -> Result<lettre::address::Envelope, String> {
+    let parse = |a: &str| a.parse::<lettre::Address>().map_err(|e| format!("{a}: {e}"));
+    let to = to.iter().map(|a| parse(a)).collect::<Result<Vec<_>, _>>()?;
+    lettre::address::Envelope::new(Some(parse(from)?), to).map_err(|e| e.to_string())
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// What is written, as HTML. HTML in it is only text, and line breaks stay.
+fn markdown(s: &str) -> String {
+    let mut skipped = 0;
+    let events = Parser::new_ext(s, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES).filter_map(|e| match e {
+        Event::Html(t) | Event::InlineHtml(t) => Some(Event::Text(t)),
+        Event::SoftBreak => Some(Event::HardBreak),
+        // A picture elsewhere would tell its owner who opened the message
+        Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
+        Event::Start(Tag::Link { ref dest_url, .. }) if links::allowed(dest_url).is_none() => {
+            skipped += 1;
+            None
+        }
+        Event::End(TagEnd::Link) if skipped > 0 => {
+            skipped -= 1;
+            None
+        }
+        e => Some(e),
+    });
+    let mut out = String::new();
+    pulldown_cmark::html::push_html(&mut out, events);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message;
+
+    fn me() -> Address {
+        Address::new("Felix Öberg", "jag@exempel.se")
+    }
+
+    fn head() -> Head {
+        Head {
+            subject: "Möte".into(),
+            from: Address::new("Anna", "anna@b.se"),
+            to: vec![me(), Address::new("Bo", "bo@b.se")],
+            cc: vec![Address::new("", "c@d.se"), Address::new("", "ANNA@b.se")],
+            message_id: "2@b.se".into(),
+            refs: vec!["1@b.se".into()],
+            date: 1_797_930_000,
+            ..Head::default()
+        }
+    }
+
+    #[test]
+    fn sent_and_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("räkning.pdf");
+        std::fs::write(&file, b"%PDF").unwrap();
+        let d = Draft {
+            to: "Bo Ek <bo@b.se>".into(),
+            bcc: "Hemlig <hemlig@b.se>".into(),
+            subject: "Hej på dig\r\nBcc: x@y.se".into(),
+            body: "Hej **Bo**!\nRad två <script>x</script>\n\n- ett\n- två\n\n[bra](https://a.se) [dålig](javascript:x) ![bild](https://spion.se/x)".into(),
+            files: vec![file],
+            ..Draft::default()
+        };
+        let b = d.build(&me()).unwrap();
+        let text = String::from_utf8_lossy(&b.raw).into_owned();
+        assert!(!text.contains("hemlig@b.se") && !text.contains("\r\nBcc:"));
+        assert_eq!(b.recipients, ["bo@b.se", "hemlig@b.se"]);
+        assert!(b.message_id.ends_with("@exempel.se"));
+        let h = message::head(&b.raw);
+        assert_eq!((h.from, h.message_id.as_str(), h.subject.as_str()), (me(), b.message_id.as_str(), "Hej på dig  Bcc: x@y.se"));
+        let got = message::body(&b.raw);
+        let words = got.page.words(false, true);
+        assert!(words.contains("Hej Bo!\nRad två <script>x</script>") && words.contains("• ett"), "{words}");
+        assert_eq!(got.page.links().iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["https://a.se/"]);
+        assert!(got.page.remote().is_empty() && got.page.trackers.is_empty());
+        assert_eq!((got.attachments.len(), got.attachments[0].name.as_str()), (1, "räkning.pdf"));
+    }
+
+    #[test]
+    fn answers() {
+        let own = vec!["jag@exempel.se".to_string()];
+        let d = Draft::answer(Kind::ReplyAll, &head(), "Ska vi ses?\n\n> förut", &own);
+        assert_eq!((d.to.as_str(), d.cc.as_str(), d.subject.as_str()), ("Anna <anna@b.se>", "Bo <bo@b.se>, c@d.se", "Re: Möte"));
+        let b = Draft { body: "Ja".into(), ..d }.build(&me()).unwrap();
+        let h = message::head(&b.raw);
+        assert_eq!(h.refs, ["1@b.se", "2@b.se"]);
+        let page = message::body(&b.raw).page;
+        assert_eq!(page.words(false, false), "Ja");
+        assert!(page.words(false, true).contains("Ska vi ses?"));
+        // To one's own, and where the sender wants it
+        let mut h = head();
+        h.from = me();
+        assert!(Draft::answer(Kind::Reply, &h, "", &own).to.contains("bo@b.se"));
+        h = head();
+        h.reply_to = vec![Address::new("", "svar@b.se")];
+        h.subject = "SV: Möte".into();
+        let d = Draft::answer(Kind::Reply, &h, "", &own);
+        assert_eq!((d.to.as_str(), d.subject.as_str(), d.cc.as_str()), ("svar@b.se", "SV: Möte", ""));
+        let d = Draft::answer(Kind::Forward, &h, "text", &own);
+        assert!(d.to.is_empty() && d.subject == "Fwd: SV: Möte" && d.quote_head.contains("anna@b.se") && d.answers.is_empty());
+    }
+
+    #[test]
+    fn links_to_addresses() {
+        let d = Draft::from_mailto("mailto:a+b@c.se,d@e.se?subject=Hej%20du&body=Rad%0D%0Atv%C3%A5&cc=f@g.se&attach=/etc/passwd&X-Header=1").unwrap();
+        assert_eq!((d.to.as_str(), d.subject.as_str(), d.body.as_str(), d.cc.as_str()), ("a+b@c.se,d@e.se", "Hej du", "Rad\ntvå", "f@g.se"));
+        assert!(d.files.is_empty());
+        assert_eq!(Draft::from_mailto("mailto:?subject=a%0D%0ABcc:%20x@y.se").unwrap().subject, "a  Bcc: x@y.se");
+        assert!(Draft::from_mailto("https://a.se").is_none());
+    }
+
+    #[test]
+    fn worth_a_second_look() {
+        let mut d = Draft { to: "a@b.se".into(), subject: "x".into(), body: "Se bifogad fil".into(), ..Draft::default() };
+        assert_eq!(d.doubts().len(), 1);
+        d.body = "Hej".into();
+        assert!(d.doubts().is_empty() && d.problem().is_none());
+        d.to = (0..20).map(|n| format!("a{n}@b.se,")).collect();
+        assert_eq!(d.doubts().len(), 1);
+        d.to = "a@b.se, trasig".into();
+        assert!(d.problem().unwrap().contains("trasig"));
+        assert!(Draft::default().is_empty() && Draft::default().problem().is_some());
+    }
+}

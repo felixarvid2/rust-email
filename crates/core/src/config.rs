@@ -1,0 +1,148 @@
+//! What the user has chosen: ~/.config/kuvert/config.toml. No secrets are
+//! kept here; those are in the keyring (secrets.rs).
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+fn dir(var: &str, fallback: &str) -> PathBuf {
+    let base = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(fallback));
+    base.join("kuvert")
+}
+
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from)
+}
+
+pub fn config_dir() -> PathBuf {
+    dir("XDG_CONFIG_HOME", ".config")
+}
+
+pub fn data_dir() -> PathBuf {
+    dir("XDG_DATA_HOME", ".local/share")
+}
+
+/// A folder that only the user can look into.
+pub fn private_dir(p: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(p)
+}
+
+/// Written beside and then put in place, so that a full disk never leaves
+/// half a file; and only for the user.
+pub fn write_private(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    let folder = p.parent().unwrap_or(Path::new("/"));
+    private_dir(folder)?;
+    let tmp = p.with_extension(format!("new{}", std::process::id()));
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    fs::rename(&tmp, p)
+}
+
+/// What the program is called with Google or Microsoft: made once by the one
+/// who builds or uses it, see docs/inloggning.md.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Client {
+    pub client_id: String,
+    /// Google gives desktop programs one too, but does not see it as secret.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clients {
+    pub google: Client,
+    pub microsoft: Client,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Seconds in which a sent message can be taken back.
+    pub undo_seconds: u32,
+    /// Important, notices and newsletters apart in the inbox.
+    pub split: bool,
+    /// Single letters do things, as in Gmail.
+    pub letter_keys: bool,
+    pub notify: bool,
+    /// Senders whose pictures are fetched from the network without asking.
+    pub pictures_from: Vec<String>,
+    /// The one that the user has let read mail that is asked about:
+    /// "" for this computer, otherwise the provider's name.
+    pub agent_reader: Option<String>,
+    /// Only ask the agent when the model runs on this computer.
+    pub agent_only_here: bool,
+    pub oauth: Clients,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            undo_seconds: 10,
+            split: true,
+            letter_keys: true,
+            notify: true,
+            pictures_from: vec![],
+            agent_reader: None,
+            agent_only_here: false,
+            oauth: Clients::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        Self::read(&config_dir().join("config.toml"))
+    }
+
+    fn read(p: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(p) else { return Self::default() };
+        toml::from_str(&text).unwrap_or_else(|e| {
+            // Kept beside: the next change would otherwise write over it
+            eprintln!("kuvert: {}: {e}", p.display());
+            let _ = fs::copy(p, p.with_extension("toml.bad"));
+            Self::default()
+        })
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        write_private(&config_dir().join("config.toml"), text.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    pub fn pictures_ok(&self, sender: &str) -> bool {
+        self.pictures_from.iter().any(|s| s.eq_ignore_ascii_case(sender))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn written_for_the_user_only() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a/b.toml");
+        write_private(&p, b"x").unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(p.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_part_is_enough_and_a_broken_one_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        fs::write(&p, "undo_seconds = 20\n[oauth.google]\nclient_id = \"a\"\n").unwrap();
+        let c = Config::read(&p);
+        assert_eq!((c.undo_seconds, c.split, c.oauth.google.client_id.as_str()), (20, true, "a"));
+        fs::write(&p, "undo_seconds = [").unwrap();
+        assert_eq!(Config::read(&p), Config::default());
+        assert!(d.path().join("config.toml.bad").exists());
+    }
+}

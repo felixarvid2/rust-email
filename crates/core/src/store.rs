@@ -1,0 +1,1287 @@
+//! The mail on this computer: one file, encrypted with SQLCipher. What the
+//! user does is done here at once and waits in a line to be done on the
+//! server too, so nothing on the screen waits for the network.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension as _, Row as SqlRow, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::address::Address;
+use crate::compose::{Built, Draft};
+use crate::message::{self, Category, Head};
+use crate::provider::Provider;
+use crate::query::Query;
+use crate::trust::Known;
+use crate::{secrets, tr, when};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Role {
+    Inbox,
+    Sent,
+    Archive,
+    Trash,
+    Junk,
+    Drafts,
+    /// The user's own folders.
+    Other,
+}
+
+impl Role {
+    pub const ALL: [Self; 7] = [Self::Inbox, Self::Sent, Self::Archive, Self::Trash, Self::Junk, Self::Drafts, Self::Other];
+
+    fn from_number(n: i64) -> Self {
+        Self::ALL.into_iter().find(|r| *r as i64 == n).unwrap_or(Self::Other)
+    }
+
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Inbox => tr("Inkorg", "Inbox"),
+            Self::Sent => tr("Skickat", "Sent"),
+            Self::Archive => tr("Arkiv", "Archive"),
+            Self::Trash => tr("Papperskorg", "Trash"),
+            Self::Junk => tr("Skräppost", "Spam"),
+            Self::Drafts => tr("Utkast på servern", "Drafts on the server"),
+            Self::Other => tr("Mapp", "Folder"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Account {
+    pub id: i64,
+    pub provider: Provider,
+    pub email: String,
+    pub name: String,
+    /// Which of the colours it has.
+    pub color: usize,
+    pub signature: String,
+}
+
+impl Account {
+    pub fn address(&self) -> Address {
+        Address::new(&self.name, &self.email)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Folder {
+    pub id: i64,
+    pub account: i64,
+    /// As the server writes it.
+    pub name: String,
+    pub title: String,
+    pub role: Role,
+    pub unread: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flags {
+    pub seen: bool,
+    pub starred: bool,
+    pub answered: bool,
+}
+
+/// One that has come from the server: its first lines, not yet its words.
+#[derive(Debug, Clone)]
+pub struct Arrived {
+    pub uid: u32,
+    pub flags: Flags,
+    pub header: Vec<u8>,
+    pub size: u64,
+    /// When the server got it, for those without a date that makes sense.
+    pub received: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub id: i64,
+    pub account: i64,
+    pub folder: i64,
+    pub role: Role,
+    pub uid: Option<u32>,
+    pub thread: i64,
+    pub head: Head,
+    pub flags: Flags,
+    pub size: u64,
+    pub snoozed: Option<i64>,
+}
+
+/// A conversation in the list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub thread: i64,
+    pub account: i64,
+    /// Those of its messages that are in the view.
+    pub messages: Vec<i64>,
+    pub date: i64,
+    pub from: Address,
+    /// Those who take part, or to whom it was sent.
+    pub people: String,
+    pub subject: String,
+    pub preview: String,
+    pub count: usize,
+    pub unread: bool,
+    pub starred: bool,
+    pub files: bool,
+    pub answered: bool,
+    pub category: Category,
+    pub snoozed: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum View {
+    Role(Role),
+    Folder(i64),
+    Starred,
+    Snoozed,
+    /// Wherever it is, but not in the trash or among the spam.
+    Everywhere,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Filter {
+    pub view: View,
+    pub account: Option<i64>,
+    pub category: Option<Category>,
+    pub unread: bool,
+    pub query: Query,
+    pub limit: usize,
+}
+
+impl Filter {
+    pub fn new(view: View) -> Self {
+        Self { view, account: None, category: None, unread: false, query: Query::default(), limit: 200 }
+    }
+}
+
+/// What waits to be done on the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Op {
+    Flag { message: i64, star: bool, on: bool },
+    /// `from` and `uid` are where it was on the server. Without a uid it is
+    /// found by its id.
+    Move { message: i64, from: i64, uid: Option<u32>, to: i64, message_id: String },
+    /// For good: only from the trash.
+    Delete { from: i64, uid: Option<u32>, message_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Waiting {
+    pub id: i64,
+    pub op: Op,
+}
+
+/// A message on its way out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outgoing {
+    pub id: i64,
+    pub account: i64,
+    pub draft: Draft,
+    pub built: Built,
+    pub send_at: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Saved {
+    pub id: i64,
+    pub account: i64,
+    pub draft: Draft,
+    pub changed: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub inbox: usize,
+    /// By the numbers of the categories.
+    pub categories: [usize; 3],
+    pub snoozed: usize,
+    pub drafts: usize,
+    pub outbox: usize,
+}
+
+#[derive(Clone)]
+pub struct Store(Arc<Mutex<Connection>>);
+
+type R<T> = Result<T, String>;
+
+fn e(e: rusqlite::Error) -> String {
+    format!("{}: {e}", tr("Databasen", "The database"))
+}
+
+const TABLES: &str = "
+CREATE TABLE accounts(id INTEGER PRIMARY KEY, provider TEXT NOT NULL, email TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL, color INTEGER NOT NULL, signature TEXT NOT NULL DEFAULT '');
+CREATE TABLE folders(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, name TEXT NOT NULL, title TEXT NOT NULL, role INTEGER NOT NULL, validity INTEGER NOT NULL DEFAULT 0, UNIQUE(account, name));
+CREATE TABLE messages(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, folder INTEGER NOT NULL REFERENCES folders ON DELETE CASCADE, uid INTEGER, hash TEXT NOT NULL, thread INTEGER NOT NULL, date INTEGER NOT NULL, sort INTEGER NOT NULL, seen INTEGER NOT NULL, starred INTEGER NOT NULL, answered INTEGER NOT NULL, from_email TEXT NOT NULL, category INTEGER NOT NULL, head TEXT NOT NULL, preview TEXT NOT NULL DEFAULT '', files INTEGER NOT NULL, size INTEGER NOT NULL, snoozed INTEGER, UNIQUE(folder, uid));
+CREATE INDEX by_thread ON messages(thread);
+CREATE INDEX by_hash ON messages(hash);
+CREATE INDEX by_folder ON messages(folder, sort);
+CREATE INDEX by_sender ON messages(from_email);
+CREATE TABLE bodies(hash TEXT PRIMARY KEY, raw BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE refs(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, message_id TEXT NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY(account, message_id)) WITHOUT ROWID;
+CREATE VIRTUAL TABLE words USING fts5(subject, people_from, people_to, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
+CREATE TABLE ops(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, op TEXT NOT NULL, not_before INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE outbox(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, draft TEXT NOT NULL, raw BLOB NOT NULL, message_id TEXT NOT NULL, recipients TEXT NOT NULL, send_at INTEGER NOT NULL, sending INTEGER NOT NULL DEFAULT 0, error TEXT);
+CREATE TABLE drafts(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, draft TEXT NOT NULL, changed INTEGER NOT NULL);
+CREATE TABLE senders(email TEXT PRIMARY KEY COLLATE NOCASE, name TEXT NOT NULL DEFAULT '', category INTEGER, written INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+PRAGMA user_version = 1;
+";
+
+/// The kind of a message `m`, as the user has taught it, with `s` its sender.
+const KIND: &str = "COALESCE(s.category, CASE WHEN s.written > 0 THEN 0 ELSE m.category END)";
+const MESSAGE: &str = "SELECT m.id, m.account, m.folder, f.role, m.uid, m.thread, m.head, m.seen, m.starred, m.answered, m.size, m.snoozed FROM messages m JOIN folders f ON f.id = m.folder";
+
+fn message(r: &SqlRow) -> rusqlite::Result<Message> {
+    let head: String = r.get(6)?;
+    Ok(Message {
+        id: r.get(0)?,
+        account: r.get(1)?,
+        folder: r.get(2)?,
+        role: Role::from_number(r.get(3)?),
+        uid: r.get(4)?,
+        thread: r.get(5)?,
+        head: serde_json::from_str(&head).unwrap_or_default(),
+        flags: Flags { seen: r.get(7)?, starred: r.get(8)?, answered: r.get(9)? },
+        size: r.get::<_, i64>(10)?.unsigned_abs(),
+        snoozed: r.get(11)?,
+    })
+}
+
+fn marks(n: usize) -> String {
+    vec!["?"; n].join(",")
+}
+
+fn json<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+impl Store {
+    /// Opens the file, or makes it. When it cannot be opened with the key it
+    /// is put aside, and true comes back: the mail is still on the server.
+    pub fn open(path: &Path, key: &str) -> R<(Self, bool)> {
+        if let Some(d) = path.parent() {
+            crate::config::private_dir(d).map_err(|e| e.to_string())?;
+        }
+        match Self::connect(path, key) {
+            Ok(s) => Ok((s, false)),
+            Err(_) if path.exists() && !Self::fits(path, key) => {
+                let aside = path.with_extension(format!("locked-{}", when::now()));
+                std::fs::rename(path, aside).map_err(|e| e.to_string())?;
+                for end in ["-wal", "-shm"] {
+                    let mut p = path.as_os_str().to_owned();
+                    p.push(end);
+                    let _ = std::fs::remove_file(p);
+                }
+                Ok((Self::connect(path, key)?, true))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn unlock(path: &Path, key: &str) -> rusqlite::Result<Connection> {
+        let c = Connection::open(path)?;
+        // 64 hexadecimal digits: the key itself, not a password to make one from
+        debug_assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+        c.execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))?;
+        c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))?;
+        Ok(c)
+    }
+
+    /// Whether the failure is something else than the key.
+    fn fits(path: &Path, key: &str) -> bool {
+        !matches!(Self::unlock(path, key), Err(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::NotADatabase)
+    }
+
+    fn connect(path: &Path, key: &str) -> R<Self> {
+        let c = Self::unlock(path, key).map_err(e)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Self::prepare(c)
+    }
+
+    fn prepare(c: Connection) -> R<Self> {
+        c.busy_timeout(std::time::Duration::from_secs(5)).map_err(e)?;
+        c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;")
+            .map_err(e)?;
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(e)?;
+        match version {
+            0 => c.execute_batch(&format!("BEGIN; {TABLES} COMMIT;")).map_err(e)?,
+            1 => {}
+            _ => return Err(tr("Mejlen är sparad av en nyare Kuvert.", "The mail was saved by a newer Kuvert.").into()),
+        }
+        // One that was being sent when the program ended may or may not have
+        // gone: the user has to say, rather than it being sent twice
+        c.execute(
+            "UPDATE outbox SET sending = 0, error = ?1 WHERE sending = 1",
+            [tr("Kuvert stängdes medan mejlet skickades. Titta i Skickat innan du försöker igen.", "Kuvert ended while this was being sent. Look in Sent before you try again.")],
+        )
+        .map_err(e)?;
+        Ok(Self(Arc::new(Mutex::new(c))))
+    }
+
+    /// Only in memory: for the tests and the demo.
+    pub fn memory() -> R<Self> {
+        Self::prepare(Connection::open_in_memory().map_err(e)?)
+    }
+
+    fn c(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // ── Accounts and folders ────────────────────────────────────────────
+
+    pub fn accounts(&self) -> R<Vec<Account>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT id, provider, email, name, color, signature FROM accounts ORDER BY id").map_err(e)?;
+        let v = q.query_map([], |r| {
+            Ok(Account {
+                id: r.get(0)?,
+                provider: Provider::from_word(&r.get::<_, String>(1)?).unwrap_or(Provider::Google),
+                email: r.get(2)?,
+                name: r.get(3)?,
+                color: usize::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                signature: r.get(5)?,
+            })
+        });
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    /// Adds one, or finds the one that is there already.
+    pub fn add_account(&self, provider: Provider, email: &str, name: &str) -> R<i64> {
+        let c = self.c();
+        if let Some(id) = c.query_row("SELECT id FROM accounts WHERE email = ?1", [email], |r| r.get(0)).optional().map_err(e)? {
+            return Ok(id);
+        }
+        c.execute(
+            "INSERT INTO accounts(provider, email, name, color) VALUES(?1, ?2, ?3, (SELECT count(*) FROM accounts))",
+            params![provider.word(), email, name],
+        )
+        .map_err(e)?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn change_account(&self, a: &Account) -> R<()> {
+        self.c().execute("UPDATE accounts SET name = ?2, color = ?3, signature = ?4 WHERE id = ?1", params![a.id, a.name, a.color as i64, a.signature]).map_err(e)?;
+        Ok(())
+    }
+
+    pub fn remove_account(&self, id: i64) -> R<()> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        t.execute("DELETE FROM words WHERE rowid IN (SELECT id FROM messages WHERE account = ?1)", [id]).map_err(e)?;
+        t.execute("DELETE FROM accounts WHERE id = ?1", [id]).map_err(e)?;
+        t.execute("DELETE FROM bodies WHERE hash NOT IN (SELECT hash FROM messages)", []).map_err(e)?;
+        t.commit().map_err(e)?;
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;").map_err(e)
+    }
+
+    pub fn folders(&self) -> R<Vec<Folder>> {
+        let c = self.c();
+        let mut q = c
+            .prepare(
+                "SELECT f.id, f.account, f.name, f.title, f.role, (SELECT count(*) FROM messages m WHERE m.folder = f.id AND m.seen = 0 AND m.snoozed IS NULL) FROM folders f ORDER BY f.account, f.role, f.title COLLATE NOCASE",
+            )
+            .map_err(e)?;
+        let v = q.query_map([], |r| {
+            Ok(Folder {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                name: r.get(2)?,
+                title: r.get(3)?,
+                role: Role::from_number(r.get(4)?),
+                unread: usize::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+            })
+        });
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    /// Those that the server has now: (name, title, role).
+    pub fn set_folders(&self, account: i64, now: &[(String, String, Role)]) -> R<()> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        for (name, title, role) in now {
+            t.execute(
+                "INSERT INTO folders(account, name, title, role) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(account, name) DO UPDATE SET title = excluded.title, role = excluded.role",
+                params![account, name, title, *role as i64],
+            )
+            .map_err(e)?;
+        }
+        let args = std::iter::once(Value::from(account)).chain(now.iter().map(|(n, ..)| Value::from(n.clone())));
+        let gone = format!("account = ? AND name NOT IN ({})", marks(now.len()));
+        let args: Vec<Value> = args.collect();
+        t.execute(&format!("DELETE FROM words WHERE rowid IN (SELECT id FROM messages WHERE folder IN (SELECT id FROM folders WHERE {gone}))"), params_from_iter(&args))
+            .map_err(e)?;
+        t.execute(&format!("DELETE FROM folders WHERE {gone}"), params_from_iter(&args)).map_err(e)?;
+        t.commit().map_err(e)
+    }
+
+    pub fn folder_of(&self, account: i64, role: Role) -> R<Option<i64>> {
+        self.c().query_row("SELECT id FROM folders WHERE account = ?1 AND role = ?2 ORDER BY id LIMIT 1", params![account, role as i64], |r| r.get(0)).optional().map_err(e)
+    }
+
+    /// When the server has begun to count again, what is known of the folder
+    /// is worth nothing.
+    pub fn validity(&self, folder: i64, validity: u32) -> R<()> {
+        let mut c = self.c();
+        let old: i64 = c.query_row("SELECT validity FROM folders WHERE id = ?1", [folder], |r| r.get(0)).map_err(e)?;
+        if old == i64::from(validity) {
+            return Ok(());
+        }
+        let t = c.transaction().map_err(e)?;
+        if old != 0 {
+            t.execute("DELETE FROM words WHERE rowid IN (SELECT id FROM messages WHERE folder = ?1)", [folder]).map_err(e)?;
+            t.execute("DELETE FROM messages WHERE folder = ?1", [folder]).map_err(e)?;
+        }
+        t.execute("UPDATE folders SET validity = ?2 WHERE id = ?1", params![folder, validity]).map_err(e)?;
+        t.commit().map_err(e)
+    }
+
+    // ── From the server ─────────────────────────────────────────────────
+
+    pub fn uids(&self, folder: i64) -> R<Vec<(u32, Flags)>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT uid, seen, starred, answered FROM messages WHERE folder = ?1 AND uid IS NOT NULL ORDER BY uid").map_err(e)?;
+        let v = q.query_map([folder], |r| Ok((r.get(0)?, Flags { seen: r.get(1)?, starred: r.get(2)?, answered: r.get(3)? })));
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    /// Those that have come. Returns the ones that are really new.
+    pub fn arrived(&self, folder: i64, all: &[Arrived]) -> R<Vec<i64>> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        let (account, role): (i64, i64) = t.query_row("SELECT account, role FROM folders WHERE id = ?1", [folder], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+        let role = Role::from_number(role);
+        let mut new = vec![];
+        for a in all {
+            // The first lines have the server's own marks in them, so nobody
+            // can make another message that is taken for this one
+            let mut h = Sha256::new();
+            h.update(&a.header);
+            h.update(a.size.to_le_bytes());
+            let hash = secrets::hex(&h.finalize()[..16]);
+            // One that was moved here and has now got its number
+            let moved: Option<i64> = t
+                .query_row("SELECT id FROM messages WHERE folder = ?1 AND uid IS NULL AND hash = ?2", params![folder, hash], |r| r.get(0))
+                .optional()
+                .map_err(e)?;
+            if let Some(id) = moved {
+                t.execute("UPDATE OR REPLACE messages SET uid = ?2 WHERE id = ?1", params![id, a.uid]).map_err(e)?;
+                continue;
+            }
+            let mut head = message::head(&a.header);
+            if head.date <= 0 || head.date > when::now() + 86_400 {
+                head.date = a.received;
+            }
+            let thread = thread_for(&t, account, &head)?;
+            // The words may be known from another folder
+            let old: Option<(String, bool)> = t
+                .query_row("SELECT preview, files FROM messages WHERE hash = ?1 AND EXISTS(SELECT 1 FROM bodies b WHERE b.hash = ?1) LIMIT 1", [&hash], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(e)?;
+            let first = t.query_row("SELECT count(*) FROM messages WHERE hash = ?1", [&hash], |r| r.get::<_, i64>(0)).map_err(e)? == 0;
+            let (preview, files) = old.clone().unwrap_or((String::new(), head.attachments));
+            let added = t
+                .execute(
+                    "INSERT OR IGNORE INTO messages(account, folder, uid, hash, thread, date, sort, seen, starred, answered, from_email, category, head, preview, files, size) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![account, folder, a.uid, hash, thread, head.date, a.flags.seen, a.flags.starred, a.flags.answered, head.from.email.to_lowercase(), head.category.number(), json(&head), preview, files, a.size as i64],
+                )
+                .map_err(e)?;
+            if added == 0 {
+                continue;
+            }
+            let id = t.last_insert_rowid();
+            if thread == 0 {
+                t.execute("UPDATE messages SET thread = ?1 WHERE id = ?1", [id]).map_err(e)?;
+            }
+            let thread = if thread == 0 { id } else { thread };
+            for r in head.refs.iter().chain([&head.message_id]).filter(|r| !r.is_empty()) {
+                t.execute("INSERT OR REPLACE INTO refs(account, message_id, thread) VALUES(?1, ?2, ?3)", params![account, r, thread]).map_err(e)?;
+            }
+            let raw: Option<Vec<u8>> = if old.is_some() { t.query_row("SELECT raw FROM bodies WHERE hash = ?1", [&hash], |r| r.get(0)).optional().map_err(e)? } else { None };
+            index(&t, id, &head, &raw.map_or(String::new(), |r| message::body(&r).page.words(false, true)))?;
+            if first {
+                count_people(&t, role, &head)?;
+                new.push(id);
+            }
+        }
+        t.commit().map_err(e)?;
+        Ok(new)
+    }
+
+    /// The marks on the server, except for those that wait to be changed.
+    pub fn flags_now(&self, folder: i64, now: &[(u32, Flags)]) -> R<usize> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        let mut n = 0;
+        for (uid, f) in now {
+            n += t
+                .execute(
+                    "UPDATE messages SET seen = ?3, starred = ?4, answered = ?5 WHERE folder = ?1 AND uid = ?2 AND NOT (seen = ?3 AND starred = ?4 AND answered = ?5) AND id NOT IN (SELECT json_extract(op, '$.Flag.message') FROM ops WHERE json_extract(op, '$.Flag.message') IS NOT NULL)",
+                    params![folder, uid, f.seen, f.starred, f.answered],
+                )
+                .map_err(e)?;
+        }
+        t.commit().map_err(e)?;
+        Ok(n)
+    }
+
+    pub fn gone(&self, folder: i64, uids: &[u32]) -> R<()> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        for uid in uids {
+            if let Some(id) = t.query_row("SELECT id FROM messages WHERE folder = ?1 AND uid = ?2", params![folder, uid], |r| r.get(0)).optional().map_err(e)? {
+                drop_message(&t, id)?;
+            }
+        }
+        t.commit().map_err(e)
+    }
+
+    /// Those without words yet, the newest first: (message, folder, uid, size).
+    pub fn wordless(&self, account: i64, largest: u64, limit: usize) -> R<Vec<(i64, i64, u32, u64)>> {
+        let c = self.c();
+        let mut q = c
+            .prepare(
+                "SELECT m.id, m.folder, m.uid, m.size FROM messages m JOIN folders f ON f.id = m.folder WHERE m.account = ?1 AND m.uid IS NOT NULL AND m.size <= ?2 AND f.role NOT IN (3, 4) AND NOT EXISTS(SELECT 1 FROM bodies b WHERE b.hash = m.hash) GROUP BY m.hash ORDER BY m.date DESC LIMIT ?3",
+            )
+            .map_err(e)?;
+        let v = q.query_map(params![account, largest as i64, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.unsigned_abs())));
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    /// All of a message has come.
+    pub fn set_body(&self, message: i64, raw: &[u8]) -> R<()> {
+        // Read before the file is locked: it takes some time
+        let body = message::body(raw);
+        let (preview, words) = (message::preview(&body.page), body.page.words(false, true));
+        let files = body.attachments.iter().any(|a| !a.inline);
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        let Some(hash) = t.query_row("SELECT hash FROM messages WHERE id = ?1", [message], |r| r.get::<_, String>(0)).optional().map_err(e)? else {
+            return Ok(());
+        };
+        t.execute("INSERT OR REPLACE INTO bodies(hash, raw) VALUES(?1, ?2)", params![hash, raw]).map_err(e)?;
+        t.execute("UPDATE messages SET preview = ?2, files = ?3 WHERE hash = ?1", params![hash, preview, files]).map_err(e)?;
+        let same: Vec<(i64, String)> = {
+            let mut q = t.prepare("SELECT id, head FROM messages WHERE hash = ?1").map_err(e)?;
+            let v = q.query_map([&hash], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+            v.collect::<Result<_, _>>().map_err(e)?
+        };
+        for (id, head) in same {
+            index(&t, id, &serde_json::from_str(&head).unwrap_or_default(), &words)?;
+        }
+        t.commit().map_err(e)
+    }
+
+    pub fn body(&self, message: i64) -> R<Option<Vec<u8>>> {
+        self.c().query_row("SELECT b.raw FROM bodies b JOIN messages m ON m.hash = b.hash WHERE m.id = ?1", [message], |r| r.get(0)).optional().map_err(e)
+    }
+
+    // ── To look at ──────────────────────────────────────────────────────
+
+    pub fn message(&self, id: i64) -> R<Option<Message>> {
+        self.c().query_row(&format!("{MESSAGE} WHERE m.id = ?1"), [id], message).optional().map_err(e)
+    }
+
+    /// A whole conversation, the oldest first, each message once.
+    pub fn thread(&self, thread: i64) -> R<Vec<Message>> {
+        let c = self.c();
+        // From the folder that says the most: the inbox before the archive
+        let mut q = c.prepare(&format!("{MESSAGE} WHERE m.thread = ?1 GROUP BY m.hash HAVING f.role = MIN(f.role) ORDER BY m.date, m.id")).map_err(e)?;
+        let v: Vec<Message> = q.query_map([thread], message).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        // What is thrown away is not shown among the rest
+        let kept: Vec<Message> = v.iter().filter(|m| !matches!(m.role, Role::Trash | Role::Junk | Role::Drafts)).cloned().collect();
+        Ok(if kept.is_empty() { v } else { kept })
+    }
+
+    pub fn list(&self, f: &Filter) -> R<Vec<Row>> {
+        let mut args: Vec<Value> = vec![];
+        let mut and = vec![];
+        match f.view {
+            View::Role(r) => and.push(format!("f.role = {}", r as i64)),
+            View::Folder(id) => and.push(format!("m.folder = {id}")),
+            View::Starred => and.push("m.starred = 1 AND f.role NOT IN (3, 4)".into()),
+            View::Snoozed => and.push("m.snoozed IS NOT NULL".into()),
+            View::Everywhere => and.push("f.role NOT IN (3, 4)".into()),
+        }
+        if f.view == View::Role(Role::Inbox) && f.query.is_empty() {
+            and.push("m.snoozed IS NULL".into());
+        }
+        if let Some(a) = f.account {
+            and.push(format!("m.account = {a}"));
+        }
+        if let Some(k) = f.category {
+            and.push(format!("{KIND} = {}", k.number()));
+        }
+        let q = &f.query;
+        if f.unread || q.unread == Some(true) {
+            and.push("m.seen = 0".into());
+        } else if q.unread == Some(false) {
+            and.push("m.seen = 1".into());
+        }
+        if q.files {
+            and.push("m.files = 1".into());
+        }
+        if q.starred {
+            and.push("m.starred = 1".into());
+        }
+        if let Some(t) = q.after {
+            and.push(format!("m.date >= {t}"));
+        }
+        if let Some(t) = q.before {
+            and.push(format!("m.date < {t}"));
+        }
+        if let Some(w) = q.fts() {
+            and.push("m.id IN (SELECT rowid FROM words WHERE words MATCH ?)".into());
+            args.push(w.into());
+        } else if !q.words.is_empty() {
+            return Ok(vec![]);
+        }
+        let sql = format!(
+            "SELECT m.thread, MAX(m.sort), group_concat(m.id), MIN(m.seen), MAX(m.starred), MAX(m.files), MIN({KIND}), MIN(m.snoozed), m.id FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN senders s ON s.email = m.from_email WHERE {} GROUP BY m.thread ORDER BY MAX(m.sort) DESC, m.thread DESC LIMIT {}",
+            and.join(" AND "),
+            f.limit
+        );
+        let c = self.c();
+        let mut q = c.prepare(&sql).map_err(e)?;
+        let rows = q.query_map(params_from_iter(&args), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, i64>(6)?, r.get::<_, Option<i64>>(7)?, r.get::<_, i64>(8)?))
+        });
+        let rows: Vec<_> = rows.map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        let mut of = c.prepare_cached("SELECT m.head, m.preview, m.account, m.answered, f.role FROM messages m JOIN folders f ON f.id = m.folder WHERE m.thread = ?1 AND (f.role NOT IN (3, 4, 5) OR m.id = ?2) GROUP BY m.hash ORDER BY m.date, m.id").map_err(e)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (thread, date, ids, seen, starred, files, kind, snoozed, newest) in rows {
+            let all = of.query_map([thread, newest], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?, Role::from_number(r.get(4)?))));
+            let all: Vec<(Head, String, i64, bool, Role)> = all
+                .map_err(e)?
+                .map(|r| r.map(|(h, p, a, w, r)| (serde_json::from_str(&h).unwrap_or_default(), p, a, w, r)))
+                .collect::<Result<_, _>>()
+                .map_err(e)?;
+            let Some((head, preview, account, ..)) = all.last() else { continue };
+            // The face is that of the last one who wrote and is not the user
+            let other = all.iter().rev().find(|(.., r)| *r != Role::Sent).unwrap_or(all.last().expect("not empty"));
+            let sent = matches!(f.view, View::Role(Role::Sent)) || other.4 == Role::Sent;
+            let from = if sent { head.to.first().unwrap_or(&head.from).clone() } else { other.0.from.clone() };
+            out.push(Row {
+                thread,
+                account: *account,
+                messages: ids.split(',').filter_map(|i| i.parse().ok()).collect(),
+                date,
+                people: if sent { to_whom(head) } else { taking_part(&all) },
+                from,
+                subject: all[0].0.title().to_string(),
+                preview: preview.clone(),
+                count: all.len(),
+                unread: !seen,
+                starred,
+                files,
+                answered: all.iter().any(|(_, _, _, w, r)| *w || *r == Role::Sent) && other.4 != Role::Sent,
+                category: Category::from_number(kind),
+                snoozed,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn counts(&self) -> R<Counts> {
+        let c = self.c();
+        let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).map(|n| usize::try_from(n).unwrap_or(0)).map_err(e);
+        let mut k = Counts {
+            snoozed: one("SELECT count(DISTINCT thread) FROM messages WHERE snoozed IS NOT NULL")?,
+            drafts: one("SELECT count(*) FROM drafts")?,
+            outbox: one("SELECT count(*) FROM outbox")?,
+            ..Counts::default()
+        };
+        for cat in Category::ALL {
+            let n = one(&format!(
+                "SELECT count(*) FROM (SELECT m.thread, MIN({KIND}) k FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN senders s ON s.email = m.from_email WHERE f.role = 0 AND m.seen = 0 AND m.snoozed IS NULL GROUP BY m.thread) WHERE k = {}",
+                cat.number()
+            ))?;
+            k.categories[cat as usize] = n;
+            k.inbox += n;
+        }
+        Ok(k)
+    }
+
+    // ── What the user does ──────────────────────────────────────────────
+
+    /// Read or unread, or with a star or without.
+    pub fn mark(&self, ids: &[i64], star: bool, on: bool) -> R<()> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        let column = if star { "starred" } else { "seen" };
+        for id in ids {
+            // The same message in other folders goes along
+            let changed = t
+                .execute(&format!("UPDATE messages SET {column} = ?2 WHERE hash = (SELECT hash FROM messages WHERE id = ?1) AND account = (SELECT account FROM messages WHERE id = ?1) AND {column} != ?2"), params![id, on])
+                .map_err(e)?;
+            if changed > 0 {
+                queue(&t, *id, &Op::Flag { message: *id, star, on }, 0)?;
+            }
+        }
+        t.commit().map_err(e)
+    }
+
+    /// Moves to the account's folder with that role. Returns what is needed
+    /// to take it back, which can be done for `patience` seconds.
+    pub fn move_to(&self, ids: &[i64], role: Role, patience: i64) -> R<Vec<(i64, Op)>> {
+        let mut undo = vec![];
+        let mut missing = false;
+        for id in ids {
+            let Some(m) = self.message(*id)? else { continue };
+            match self.folder_of(m.account, role)? {
+                Some(to) => undo.extend(self.move_one(&m, to, patience)?),
+                None => missing = true,
+            }
+        }
+        if missing && undo.is_empty() {
+            let name = role.words();
+            return Err(format!("{}: {name}", tr("Kontot har ingen sådan mapp", "The account has no such folder")));
+        }
+        Ok(undo)
+    }
+
+    pub fn move_to_folder(&self, ids: &[i64], to: i64, patience: i64) -> R<Vec<(i64, Op)>> {
+        let mut undo = vec![];
+        for id in ids {
+            if let Some(m) = self.message(*id)? {
+                undo.extend(self.move_one(&m, to, patience)?);
+            }
+        }
+        Ok(undo)
+    }
+
+    fn move_one(&self, m: &Message, to: i64, patience: i64) -> R<Option<(i64, Op)>> {
+        if m.folder == to {
+            return Ok(None);
+        }
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        let same: Option<i64> = t.query_row("SELECT account FROM folders WHERE id = ?1", [to], |r| r.get(0)).optional().map_err(e)?;
+        if same != Some(m.account) {
+            return Err(tr("Mejl flyttas bara inom sitt konto.", "Mail is only moved within its account.").into());
+        }
+        // Gone from where it was, and not back when it comes
+        t.execute("UPDATE messages SET folder = ?2, uid = NULL, snoozed = NULL WHERE id = ?1", params![m.id, to]).map_err(e)?;
+        let op = Op::Move { message: m.id, from: m.folder, uid: m.uid, to, message_id: m.head.message_id.clone() };
+        let id = queue(&t, m.id, &op, when::now() + patience)?;
+        t.commit().map_err(e)?;
+        Ok(id.map(|id| (id, op)))
+    }
+
+    /// Takes back what has not been done yet; those that it was too late for
+    /// are moved again.
+    pub fn undo(&self, moves: &[(i64, Op)]) -> R<()> {
+        for (id, op) in moves {
+            let Op::Move { message, from, uid, .. } = op else { continue };
+            let waiting = {
+                let c = self.c();
+                c.execute("DELETE FROM ops WHERE id = ?1", [id]).map_err(e)? > 0
+            };
+            if waiting {
+                self.c().execute("UPDATE OR REPLACE messages SET folder = ?2, uid = ?3 WHERE id = ?1", params![message, from, uid]).map_err(e)?;
+            } else {
+                self.move_to_folder(&[*message], *from, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// For good. Only what is in the trash or among the spam.
+    pub fn delete(&self, ids: &[i64]) -> R<()> {
+        for id in ids {
+            let Some(m) = self.message(*id)? else { continue };
+            if !matches!(m.role, Role::Trash | Role::Junk) {
+                continue;
+            }
+            let mut c = self.c();
+            let t = c.transaction().map_err(e)?;
+            queue(&t, m.id, &Op::Delete { from: m.folder, uid: m.uid, message_id: m.head.message_id.clone() }, 0)?;
+            drop_message(&t, m.id)?;
+            t.commit().map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// Out of the inbox until then, or back now.
+    pub fn snooze(&self, ids: &[i64], until: Option<i64>) -> R<()> {
+        let c = self.c();
+        for id in ids {
+            c.execute("UPDATE messages SET snoozed = ?2 WHERE id = ?1", params![id, until]).map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// Those whose time has come go back to the top of the inbox.
+    pub fn wake(&self, now: i64) -> R<Vec<i64>> {
+        let c = self.c();
+        let mut q = c.prepare("UPDATE messages SET sort = snoozed, snoozed = NULL WHERE snoozed <= ?1 RETURNING id").map_err(e)?;
+        q.query_map([now], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    // ── To be done on the server ────────────────────────────────────────
+
+    pub fn waiting(&self, account: i64, now: i64) -> R<Vec<Waiting>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT id, op FROM ops WHERE account = ?1 AND not_before <= ?2 ORDER BY id LIMIT 200").map_err(e)?;
+        let v = q.query_map([account, now], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(e)?;
+        let v: Vec<(i64, String)> = v.collect::<Result<_, _>>().map_err(e)?;
+        Ok(v.into_iter().filter_map(|(id, op)| Some(Waiting { id, op: serde_json::from_str(&op).ok()? })).collect())
+    }
+
+    /// When the next one that waits can be done, or is to be sent.
+    pub fn next_time(&self, account: i64) -> R<Option<i64>> {
+        self.c()
+            .query_row(
+                "SELECT MIN(t) FROM (SELECT MIN(not_before) t FROM ops WHERE account = ?1 UNION ALL SELECT MIN(send_at) FROM outbox WHERE account = ?1 AND error IS NULL)",
+                [account],
+                |r| r.get(0),
+            )
+            .map_err(e)
+    }
+
+    pub fn done(&self, op: i64) -> R<()> {
+        self.c().execute("DELETE FROM ops WHERE id = ?1", [op]).map_err(e)?;
+        Ok(())
+    }
+
+    /// It did not go. Tried a few times; then the list shows what the server
+    /// has. Returns true when it was given up.
+    pub fn failed(&self, w: &Waiting) -> R<bool> {
+        let tries: i64 = {
+            let c = self.c();
+            c.execute("UPDATE ops SET tries = tries + 1, not_before = ?2 WHERE id = ?1", params![w.id, when::now() + 30]).map_err(e)?;
+            c.query_row("SELECT tries FROM ops WHERE id = ?1", [w.id], |r| r.get(0)).optional().map_err(e)?.unwrap_or(0)
+        };
+        if tries < 4 {
+            return Ok(false);
+        }
+        self.done(w.id)?;
+        if let Op::Move { message, from, uid, .. } = &w.op {
+            self.c().execute("UPDATE OR REPLACE messages SET folder = ?2, uid = ?3 WHERE id = ?1 AND uid IS NULL", params![message, from, uid]).map_err(e)?;
+        }
+        Ok(true)
+    }
+
+    // ── Out ─────────────────────────────────────────────────────────────
+
+    pub fn send(&self, account: i64, draft: &Draft, built: &Built, at: i64) -> R<i64> {
+        let c = self.c();
+        c.execute(
+            "INSERT INTO outbox(account, draft, raw, message_id, recipients, send_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![account, json(draft), built.raw, built.message_id, json(&built.recipients), at],
+        )
+        .map_err(e)?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn outbox(&self) -> R<Vec<Outgoing>> {
+        self.outgoing("1 = 1 ORDER BY send_at", &[])
+    }
+
+    fn outgoing(&self, which: &str, args: &[i64]) -> R<Vec<Outgoing>> {
+        let c = self.c();
+        let mut q = c.prepare(&format!("SELECT id, account, draft, raw, message_id, recipients, send_at, error FROM outbox WHERE {which}")).map_err(e)?;
+        let v = q.query_map(params_from_iter(args), |r| {
+            Ok(Outgoing {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                draft: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                built: Built { raw: r.get(3)?, message_id: r.get(4)?, recipients: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default() },
+                send_at: r.get(6)?,
+                error: r.get(7)?,
+            })
+        });
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    /// The next one to send now. From here on it cannot be taken back.
+    pub fn take_outgoing(&self, account: i64, now: i64) -> R<Option<Outgoing>> {
+        let Some(o) = self.outgoing("account = ?1 AND send_at <= ?2 AND error IS NULL AND sending = 0 ORDER BY send_at LIMIT 1", &[account, now])?.pop() else { return Ok(None) };
+        let taken = self.c().execute("UPDATE outbox SET sending = 1 WHERE id = ?1 AND sending = 0", [o.id]).map_err(e)?;
+        Ok((taken > 0).then_some(o))
+    }
+
+    /// Takes one back, if it has not begun to go.
+    pub fn unsend(&self, id: i64) -> R<Option<Outgoing>> {
+        let o = self.outgoing("id = ?1 AND sending = 0", &[id])?.pop();
+        let gone = self.c().execute("DELETE FROM outbox WHERE id = ?1 AND sending = 0", [id]).map_err(e)?;
+        Ok(o.filter(|_| gone > 0))
+    }
+
+    pub fn sent(&self, o: &Outgoing) -> R<()> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        t.execute("DELETE FROM outbox WHERE id = ?1", [o.id]).map_err(e)?;
+        for r in &o.built.recipients {
+            t.execute("INSERT INTO senders(email, written) VALUES(?1, 1) ON CONFLICT(email) DO UPDATE SET written = written + 1", [r.to_lowercase()]).map_err(e)?;
+        }
+        if !o.draft.answers.is_empty() {
+            t.execute(
+                "UPDATE messages SET answered = 1 WHERE account = ?1 AND thread IN (SELECT thread FROM refs WHERE account = ?1 AND message_id = ?2) AND json_extract(head, '$.message_id') = ?2",
+                params![o.account, o.draft.answers],
+            )
+            .map_err(e)?;
+        }
+        t.commit().map_err(e)
+    }
+
+    /// `Some`: the user has to do something. `None`: it is tried again.
+    pub fn not_sent(&self, id: i64, error: Option<&str>) -> R<()> {
+        self.c().execute("UPDATE outbox SET sending = 0, error = ?2, send_at = MAX(send_at, ?3) WHERE id = ?1", params![id, error, when::now() + 20]).map_err(e)?;
+        Ok(())
+    }
+
+    pub fn send_again(&self, id: i64, at: i64) -> R<()> {
+        self.c().execute("UPDATE outbox SET error = NULL, send_at = ?2 WHERE id = ?1", [id, at]).map_err(e)?;
+        Ok(())
+    }
+
+    pub fn save_draft(&self, id: Option<i64>, account: i64, draft: &Draft) -> R<i64> {
+        let c = self.c();
+        c.execute("INSERT OR REPLACE INTO drafts(id, account, draft, changed) VALUES(?1, ?2, ?3, ?4)", params![id, account, json(draft), when::now()]).map_err(e)?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn drafts(&self) -> R<Vec<Saved>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT id, account, draft, changed FROM drafts ORDER BY changed DESC, id DESC").map_err(e)?;
+        let v = q.query_map([], |r| Ok(Saved { id: r.get(0)?, account: r.get(1)?, draft: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(), changed: r.get(3)? }));
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    pub fn drop_draft(&self, id: i64) -> R<()> {
+        self.c().execute("DELETE FROM drafts WHERE id = ?1", [id]).map_err(e)?;
+        Ok(())
+    }
+
+    // ── People ──────────────────────────────────────────────────────────
+
+    /// From now on, mail from there is of that kind.
+    pub fn teach(&self, email: &str, k: Category) -> R<()> {
+        self.c().execute("INSERT INTO senders(email, category) VALUES(?1, ?2) ON CONFLICT(email) DO UPDATE SET category = excluded.category", params![email.to_lowercase(), k.number()]).map_err(e)?;
+        Ok(())
+    }
+
+    pub fn known(&self, m: &Message) -> R<Known> {
+        let c = self.c();
+        let email = m.head.from.email.to_lowercase();
+        let written = |email: &str| -> R<i64> { Ok(c.query_row("SELECT written FROM senders WHERE email = ?1", [email], |r| r.get(0)).optional().map_err(e)?.unwrap_or(0)) };
+        let written_to = written(&email)? > 0;
+        let before: i64 = c.query_row("SELECT count(DISTINCT hash) FROM messages WHERE from_email = ?1 AND date < ?2", params![email, m.head.date], |r| r.get(0)).map_err(e)?;
+        let mut q = c.prepare("SELECT DISTINCT substr(email, instr(email, '@') + 1) FROM senders WHERE written > 0 LIMIT 2000").map_err(e)?;
+        let domains = q.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        Ok(Known { first_time: !written_to && before == 0, written_to, domains })
+    }
+
+    /// Whom the user may mean, those most written to first.
+    pub fn people(&self, start: &str, limit: usize) -> R<Vec<Address>> {
+        let like = format!("{}%", start.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let c = self.c();
+        let mut q = c
+            .prepare(
+                "SELECT s.name, s.email FROM senders s WHERE (s.email LIKE ?1 ESCAPE '\\' OR s.name LIKE ?1 ESCAPE '\\' OR s.name LIKE '% ' || ?1 ESCAPE '\\') AND (s.written > 0 OR s.email NOT LIKE '%reply%') ORDER BY s.written DESC, s.seen DESC LIMIT ?2",
+            )
+            .map_err(e)?;
+        let v = q.query_map(params![like, limit as i64], |r| Ok(Address { name: r.get(0)?, email: r.get(1)? }));
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+}
+
+fn queue(t: &Connection, message: i64, op: &Op, not_before: i64) -> R<Option<i64>> {
+    t.execute("INSERT INTO ops(account, op, not_before) SELECT account, ?2, ?3 FROM messages WHERE id = ?1", params![message, json(op), not_before]).map_err(e)?;
+    Ok(Some(t.last_insert_rowid()))
+}
+
+fn drop_message(t: &Connection, id: i64) -> R<()> {
+    let hash: String = t.query_row("SELECT hash FROM messages WHERE id = ?1", [id], |r| r.get(0)).map_err(e)?;
+    t.execute("DELETE FROM words WHERE rowid = ?1", [id]).map_err(e)?;
+    t.execute("DELETE FROM messages WHERE id = ?1", [id]).map_err(e)?;
+    t.execute("DELETE FROM bodies WHERE hash = ?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE hash = ?1)", [hash]).map_err(e)?;
+    Ok(())
+}
+
+fn index(t: &Connection, id: i64, h: &Head, words: &str) -> R<()> {
+    let people = |v: &[Address]| v.iter().map(|a| format!("{} {}", a.name, a.email)).collect::<Vec<_>>().join(" ");
+    let to: Vec<Address> = h.to.iter().chain(&h.cc).cloned().collect();
+    t.execute("DELETE FROM words WHERE rowid = ?1", [id]).map_err(e)?;
+    t.execute("INSERT INTO words(rowid, subject, people_from, people_to, body) VALUES(?1, ?2, ?3, ?4, ?5)", params![id, h.subject, people(std::slice::from_ref(&h.from)), people(&to), words])
+        .map_err(e)?;
+    Ok(())
+}
+
+/// The conversation that a message belongs to, or 0 for a new one. When it
+/// ties together some that were apart, they become one.
+fn thread_for(t: &Connection, account: i64, h: &Head) -> R<i64> {
+    let mut found: Vec<i64> = vec![];
+    for r in h.refs.iter().chain([&h.message_id]).filter(|r| !r.is_empty()) {
+        if let Some(n) = t.query_row("SELECT thread FROM refs WHERE account = ?1 AND message_id = ?2", params![account, r], |r| r.get(0)).optional().map_err(e)?
+            && !found.contains(&n)
+        {
+            found.push(n);
+        }
+    }
+    let Some(first) = found.iter().min().copied() else { return Ok(0) };
+    for n in found.into_iter().filter(|n| *n != first) {
+        t.execute("UPDATE messages SET thread = ?1 WHERE thread = ?2 AND account = ?3", [first, n, account]).map_err(e)?;
+        t.execute("UPDATE refs SET thread = ?1 WHERE thread = ?2 AND account = ?3", [first, n, account]).map_err(e)?;
+    }
+    Ok(first)
+}
+
+fn count_people(t: &Connection, role: Role, h: &Head) -> R<()> {
+    let one = |a: &Address, column: &str| {
+        if !crate::address::valid(&a.email) {
+            return Ok(());
+        }
+        t.execute(
+            &format!("INSERT INTO senders(email, name, {column}) VALUES(?1, ?2, 1) ON CONFLICT(email) DO UPDATE SET {column} = {column} + 1, name = CASE WHEN excluded.name = '' THEN name ELSE excluded.name END"),
+            params![a.email.to_lowercase(), a.name],
+        )
+        .map(|_| ())
+        .map_err(e)
+    };
+    match role {
+        Role::Sent => h.to.iter().chain(&h.cc).try_for_each(|a| one(a, "written")),
+        Role::Junk | Role::Trash => Ok(()),
+        _ => one(&h.from, "seen"),
+    }
+}
+
+/// "Anna, Bo, jag"
+fn taking_part(all: &[(Head, String, i64, bool, Role)]) -> String {
+    let mut v: Vec<String> = vec![];
+    let many = all.iter().map(|(h, ..)| &h.from.email).collect::<std::collections::HashSet<_>>().len() > 1;
+    for (h, _, _, _, r) in all {
+        let name = match (*r, many) {
+            (Role::Sent, _) => tr("jag", "me").to_string(),
+            (_, true) => h.from.short().split([' ', '@']).next().unwrap_or_default().to_string(),
+            (_, false) => h.from.short().to_string(),
+        };
+        if !v.contains(&name) {
+            v.push(name);
+        }
+    }
+    if v.len() > 3 {
+        let last = v.split_off(v.len() - 2);
+        v.truncate(1);
+        v.push("…".into());
+        v.extend(last);
+    }
+    v.join(", ")
+}
+
+fn to_whom(h: &Head) -> String {
+    let v: Vec<&str> = h.to.iter().chain(&h.cc).map(Address::short).take(3).collect();
+    format!("{} {}", tr("Till:", "To:"), v.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arrived(uid: u32, from: &str, subject: &str, id: &str, refs: &str, more: &str) -> Arrived {
+        let header = format!("From: {from}\r\nTo: jag@exempel.se\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\nReferences: {refs}\r\nDate: Tue, 22 Dec 2026 10:00:{uid:02} +0100\r\n{more}\r\n").into_bytes();
+        Arrived { uid, flags: Flags::default(), size: 100, header, received: 5 }
+    }
+
+    /// An account with an inbox, a folder for what is sent, an archive and a trash.
+    fn store() -> (Store, i64, [i64; 4]) {
+        let s = Store::memory().unwrap();
+        let a = s.add_account(Provider::Google, "jag@exempel.se", "Jag").unwrap();
+        let f = [("INBOX", Role::Inbox), ("Sent", Role::Sent), ("All", Role::Archive), ("Trash", Role::Trash)];
+        s.set_folders(a, &f.map(|(n, r)| (n.to_string(), n.to_string(), r))).unwrap();
+        let ids = f.map(|(_, r)| s.folder_of(a, r).unwrap().unwrap());
+        (s, a, ids)
+    }
+
+    fn inbox(s: &Store) -> Vec<Row> {
+        s.list(&Filter::new(View::Role(Role::Inbox))).unwrap()
+    }
+
+    #[test]
+    fn encrypted_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, key) = (d.path().join("a/mail.db"), "ab".repeat(32));
+        let (s, _) = Store::open(&p, &key).unwrap();
+        s.add_account(Provider::Google, "hemligadress@exempel.se", "x").unwrap();
+        s.c().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(s);
+        let raw = std::fs::read(&p).unwrap();
+        assert!(raw.len() > 4096 && !raw.starts_with(b"SQLite") && !raw.windows(12).any(|w| w == b"hemligadress"));
+        let (s, aside) = Store::open(&p, &key).unwrap();
+        assert!(s.accounts().unwrap().len() == 1 && !aside);
+        drop(s);
+        // With another key nothing is lost, only put aside
+        let (s, aside) = Store::open(&p, &"cd".repeat(32)).unwrap();
+        assert!(s.accounts().unwrap().is_empty() && aside);
+        assert!(std::fs::read_dir(p.parent().unwrap()).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("locked")));
+    }
+
+    #[test]
+    fn conversations() {
+        let (s, _, [inb, sent, all, _]) = store();
+        let new = s.arrived(inb, &[arrived(1, "Anna Ek <anna@b.se>", "Möte", "1", "", ""), arrived(2, "Bo <bo@b.se>", "Annat", "2", "", "")]).unwrap();
+        assert_eq!(new.len(), 2);
+        // Seen again, or in another folder: not new
+        assert!(s.arrived(inb, &[arrived(1, "Anna Ek <anna@b.se>", "Möte", "1", "", "")]).unwrap().is_empty());
+        assert!(s.arrived(all, &[arrived(1, "Anna Ek <anna@b.se>", "Möte", "1", "", "")]).unwrap().is_empty());
+        s.arrived(sent, &[arrived(5, "jag@exempel.se", "Re: Möte", "3", "<1>", "")]).unwrap();
+        let v = inbox(&s);
+        assert_eq!(v.len(), 2);
+        let m = v.iter().find(|r| r.subject == "Möte").unwrap();
+        assert_eq!((m.count, m.people.as_str(), m.answered, m.unread), (2, tr("Anna, jag", "Anna, me"), true, true));
+        assert_eq!(s.thread(m.thread).unwrap().iter().map(|m| m.role).collect::<Vec<_>>(), [Role::Inbox, Role::Sent]);
+        // One that answers both ties them together
+        s.arrived(inb, &[arrived(9, "Bo <bo@b.se>", "Re: Möte", "4", "<1> <2>", "")]).unwrap();
+        assert_eq!((inbox(&s).len(), inbox(&s)[0].count), (1, 4));
+    }
+
+    #[test]
+    fn done_here_at_once_and_there_later() {
+        let (s, a, [inb, _, all, trash]) = store();
+        s.arrived(inb, &[arrived(1, "Anna <anna@b.se>", "Ett", "1", "", "")]).unwrap();
+        let ids = inbox(&s)[0].messages.clone();
+        s.mark(&ids, false, true).unwrap();
+        s.mark(&ids, false, true).unwrap();
+        assert_eq!(s.waiting(a, when::now()).unwrap().len(), 1);
+        // The server does not know yet, and is not believed
+        assert_eq!(s.flags_now(inb, &[(1, Flags::default())]).unwrap(), 0);
+        let w = &s.waiting(a, when::now()).unwrap()[0];
+        s.done(w.id).unwrap();
+        assert_eq!(s.flags_now(inb, &[(1, Flags::default())]).unwrap(), 1);
+        // Archived and taken back
+        let undo = s.move_to(&ids, Role::Archive, 10).unwrap();
+        assert!(inbox(&s).is_empty() && s.waiting(a, when::now()).unwrap().is_empty());
+        assert!(s.next_time(a).unwrap().unwrap() > when::now());
+        s.undo(&undo).unwrap();
+        assert_eq!((inbox(&s).len(), s.uids(inb).unwrap()[0].0), (1, 1));
+        // Archived for real: its number there comes with the next look
+        s.move_to(&ids, Role::Archive, 0).unwrap();
+        let w = s.waiting(a, when::now()).unwrap();
+        assert!(matches!(&w[0].op, Op::Move { from, uid: Some(1), to, message_id, .. } if (*from, *to) == (inb, all) && message_id == "1"));
+        s.done(w[0].id).unwrap();
+        assert!(s.arrived(all, &[arrived(1, "Anna <anna@b.se>", "Ett", "1", "", "")]).unwrap().is_empty());
+        assert_eq!(s.uids(all).unwrap().len(), 1);
+        // Too late to take back, so it is moved again
+        s.undo(&undo).unwrap();
+        assert_eq!(inbox(&s).len(), 1);
+        // Nothing is deleted for good but from the trash
+        s.delete(&ids).unwrap();
+        assert_eq!(inbox(&s).len(), 1);
+        s.move_to(&ids, Role::Trash, 0).unwrap();
+        s.delete(&ids).unwrap();
+        assert!(s.list(&Filter::new(View::Folder(trash))).unwrap().is_empty());
+        assert!(s.waiting(a, when::now()).unwrap().iter().any(|w| matches!(w.op, Op::Delete { .. })));
+        assert!(s.move_to(&[1], Role::Junk, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_does_not_go_comes_back() {
+        let (s, a, [inb, ..]) = store();
+        s.arrived(inb, &[arrived(7, "Anna <anna@b.se>", "Ett", "1", "", "")]).unwrap();
+        s.move_to(&inbox(&s)[0].messages, Role::Archive, 0).unwrap();
+        let w = s.waiting(a, when::now()).unwrap().remove(0);
+        let given_up: Vec<bool> = (0..4).map(|_| s.failed(&w).unwrap()).collect();
+        assert_eq!((given_up, s.uids(inb).unwrap()[0].0), (vec![false, false, false, true], 7));
+    }
+
+    #[test]
+    fn words_are_found() {
+        let (s, _, [inb, ..]) = store();
+        let ids = s.arrived(inb, &[arrived(1, "Anna Ek <anna@b.se>", "Räksmörgås", "1", "", ""), arrived(2, "Bo <bo@b.se>", "Annat", "2", "", "")]).unwrap();
+        s.set_body(ids[1], b"From: Bo <bo@b.se>\r\n\r\nVi ses p\xc3\xa5 stationen klockan tre.").unwrap();
+        let find = |q: &str| s.list(&Filter { query: Query::parse(q), ..Filter::new(View::Everywhere) }).unwrap().into_iter().map(|r| r.subject).collect::<Vec<_>>();
+        assert_eq!(find("räksmör"), ["Räksmörgås"]);
+        assert!(find("raksmorgas").is_empty() && find("***").is_empty());
+        assert_eq!(find("STATION"), ["Annat"]);
+        assert_eq!(find("från:anna"), ["Räksmörgås"]);
+        assert_eq!(find("från:anna@b.se is:unread"), ["Räksmörgås"]);
+        assert!(find("från:bo räksmörgås").is_empty() && find("har:bilaga").is_empty());
+        assert_eq!(find("\"stationen klockan\" efter:2026-01-01"), ["Annat"]);
+        assert_eq!(inbox(&s)[0].preview, "Vi ses på stationen klockan tre.");
+        s.gone(inb, &[2]).unwrap();
+        assert!(find("station").is_empty() && s.body(ids[1]).unwrap().is_none());
+    }
+
+    #[test]
+    fn kinds_can_be_taught() {
+        let (s, _, [inb, sent, ..]) = store();
+        let list = "List-Unsubscribe: <https://b.se/x>\r\n";
+        s.arrived(inb, &[arrived(1, "Butik <hej@butik.se>", "Rea", "1", "", list), arrived(2, "Klubb <info@klubb.se>", "Nytt", "2", "", list)]).unwrap();
+        let of = |k| s.list(&Filter { category: Some(k), ..Filter::new(View::Role(Role::Inbox)) }).unwrap().len();
+        assert_eq!((of(Category::Main), of(Category::News), s.counts().unwrap().categories), (0, 2, [0, 0, 2]));
+        s.teach("Info@klubb.se", Category::Main).unwrap();
+        // One that the user writes to is a person
+        let mut to = arrived(3, "jag@exempel.se", "Hej", "3", "", "");
+        to.header = b"From: jag@exempel.se\r\nTo: Butik <hej@butik.se>\r\nMessage-ID: <3>\r\n\r\n".to_vec();
+        s.arrived(sent, &[to]).unwrap();
+        assert_eq!((of(Category::Main), of(Category::News)), (2, 0));
+        assert_eq!(s.people("but", 5).unwrap()[0].email, "hej@butik.se");
+        assert!(s.people("%", 5).unwrap().is_empty());
+        let m = s.thread(inbox(&s)[0].thread).unwrap().remove(0);
+        let k = s.known(&m).unwrap();
+        assert!(k.domains == ["butik.se"] && (k.written_to || k.first_time));
+    }
+
+    #[test]
+    fn put_off_and_back() {
+        let (s, _, [inb, ..]) = store();
+        s.arrived(inb, &[arrived(1, "a@b.se", "Ett", "1", "", ""), arrived(2, "a@b.se", "Två", "2", "", "")]).unwrap();
+        let one = inbox(&s)[1].clone();
+        let t = when::now() + 100;
+        s.snooze(&one.messages, Some(t)).unwrap();
+        assert_eq!((inbox(&s).len(), s.counts().unwrap().snoozed, s.list(&Filter::new(View::Snoozed)).unwrap().len()), (1, 1, 1));
+        assert!(s.wake(t - 1).unwrap().is_empty());
+        assert_eq!(s.wake(t).unwrap(), one.messages);
+        assert_eq!(inbox(&s)[0].subject, "Ett");
+    }
+
+    #[test]
+    fn on_its_way_out() {
+        let (s, a, _) = store();
+        let d = Draft { to: "bo@b.se".into(), subject: "x".into(), ..Draft::default() };
+        let b = Built { raw: b"x".to_vec(), message_id: "i".into(), recipients: vec!["bo@b.se".into()] };
+        let now = when::now();
+        let id = s.send(a, &d, &b, now + 10).unwrap();
+        assert!(s.take_outgoing(a, now).unwrap().is_none());
+        assert_eq!(s.unsend(id).unwrap().unwrap().draft, d);
+        let id = s.send(a, &d, &b, now).unwrap();
+        let o = s.take_outgoing(a, now).unwrap().unwrap();
+        // On its way: neither taken back nor sent twice
+        assert!(s.take_outgoing(a, now).unwrap().is_none() && s.unsend(id).unwrap().is_none());
+        s.not_sent(id, Some("nej")).unwrap();
+        assert!(s.take_outgoing(a, now + 99).unwrap().is_none() && s.outbox().unwrap()[0].error.is_some());
+        s.send_again(id, now).unwrap();
+        s.take_outgoing(a, now).unwrap().unwrap();
+        s.sent(&o).unwrap();
+        assert!(s.outbox().unwrap().is_empty());
+        let n = s.save_draft(None, a, &d).unwrap();
+        assert_eq!(s.save_draft(Some(n), a, &d).unwrap(), n);
+        assert_eq!(s.drafts().unwrap().len(), 1);
+        s.drop_draft(n).unwrap();
+        assert!(s.drafts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_account_leaves_nothing_behind() {
+        let (s, a, [inb, ..]) = store();
+        let ids = s.arrived(inb, &[arrived(1, "a@b.se", "Ett", "1", "", "")]).unwrap();
+        s.set_body(ids[0], b"\r\nhej").unwrap();
+        s.validity(inb, 5).unwrap();
+        assert_eq!(inbox(&s).len(), 1);
+        s.validity(inb, 6).unwrap();
+        assert!(inbox(&s).is_empty());
+        s.arrived(inb, &[arrived(1, "a@b.se", "Ett", "1", "", "")]).unwrap();
+        s.remove_account(a).unwrap();
+        for t in ["messages", "folders", "bodies", "refs", "ops"] {
+            assert_eq!(s.c().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{t}");
+        }
+    }
+}

@@ -1,0 +1,883 @@
+//! From the HTML or plain text of a message to a few simple kinds of blocks,
+//! which the program draws itself. There is no browser in Kuvert: scripts,
+//! forms, styles and frames have nothing to run in, and nothing is fetched
+//! from the network unless the user asks for the pictures.
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use html5ever::driver::ParseOpts;
+use html5ever::parse_document;
+use html5ever::tendril::TendrilSink;
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use regex::Regex;
+
+use crate::address::is_trick;
+use crate::links;
+
+/// More than this is not laid out: nobody reads it, and it takes time.
+const MAX_INPUT: usize = 3_000_000;
+const MAX_BLOCKS: usize = 6_000;
+const MAX_DEPTH: usize = 180;
+/// Tags within tags within tags take longer and longer to make sense of. A
+/// message made to be slow is only read this far.
+const MAX_TIME: Duration = Duration::from_millis(700);
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    Text,
+    /// 1 to 3, the largest first.
+    Heading(u8),
+    /// "•" or "3.", and how deep.
+    Item(String, u8),
+    /// As it is written: code and tables of letters.
+    Pre,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    /// In the message itself.
+    Cid(String),
+    Data(Vec<u8>),
+    /// On the network: shown only when the user says so.
+    Remote(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    Text { spans: Vec<Span>, kind: Kind, quote: u8 },
+    Image { source: Source, alt: String, link: Option<String>, width: Option<f32> },
+    Rule,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Page {
+    pub blocks: Vec<Block>,
+    /// From here on it is only what was answered.
+    pub quoted: Option<usize>,
+    /// Pictures that nobody sees, there to tell when the message is opened.
+    pub trackers: Vec<String>,
+    /// It was too much, and the end is missing.
+    pub cut: bool,
+}
+
+impl Page {
+    pub fn remote(&self) -> Vec<String> {
+        let mut v: Vec<String> = vec![];
+        for b in &self.blocks {
+            if let Block::Image { source: Source::Remote(u), .. } = b
+                && !v.contains(u)
+            {
+                v.push(u.clone());
+            }
+        }
+        v
+    }
+
+    /// The words, as they are seen. `links`: with the name of the place that
+    /// each leads to, but never the whole address, which may be a key.
+    pub fn words(&self, links: bool, quoted: bool) -> String {
+        let end = if quoted { self.blocks.len() } else { self.quoted.unwrap_or(self.blocks.len()) };
+        let mut out = String::new();
+        for b in &self.blocks[..end] {
+            let Block::Text { spans, kind, quote } = b else { continue };
+            let mut line = String::new();
+            for (i, s) in spans.iter().enumerate() {
+                line.push_str(&s.text);
+                let ends = spans.get(i + 1).is_none_or(|n| n.link != s.link);
+                if links
+                    && ends
+                    && let Some(place) = s.link.as_deref().and_then(links::allowed).and_then(|u| u.host_str().map(String::from))
+                    && !s.text.contains(&place)
+                {
+                    line.push_str(&format!(" [{} {place}]", crate::tr("länk:", "link:")));
+                }
+            }
+            let mark = "> ".repeat(usize::from(*quote));
+            if let Kind::Item(m, depth) = kind {
+                line = format!("{}{m} {line}", "  ".repeat(usize::from(*depth)));
+            }
+            for l in line.lines() {
+                out.push_str(&mark);
+                out.push_str(l.trim_end());
+                out.push('\n');
+            }
+            if !matches!(kind, Kind::Item(..)) {
+                out.push('\n');
+            }
+        }
+        out.trim().to_string()
+    }
+
+    /// The links with their words.
+    pub fn links(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = vec![];
+        for b in &self.blocks {
+            match b {
+                Block::Text { spans, .. } => {
+                    let mut last: Option<&str> = None;
+                    for s in spans {
+                        if let Some(l) = &s.link {
+                            match v.last_mut().filter(|_| last == Some(l)) {
+                                Some((_, words)) => words.push_str(&s.text),
+                                None => v.push((l.clone(), s.text.clone())),
+                            }
+                        }
+                        last = s.link.as_deref();
+                    }
+                }
+                Block::Image { link: Some(l), alt, .. } => v.push((l.clone(), alt.clone())),
+                _ => {}
+            }
+        }
+        v
+    }
+}
+
+// ── Plain text ──────────────────────────────────────────────────────────
+
+static LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\b(?:https?://|www\.)[^\s<>"'`{}|\\^]{1,2000}|\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b"#).expect("a rule"));
+
+/// "Den 1 maj 2026 skrev Anna:" before what is answered.
+static WROTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)^\s*(?:(?:den|on|am|le|el|il)\s.{4,200}?(?:skrev|wrote|schrieb|a écrit|escribió)\b.{0,200}:?\s*|.{1,200}\b(?:skrev|wrote)\s.{0,80}:\s*|-{2,}\s*(?:ursprungligt meddelande|original message|vidarebefordrat meddelande|forwarded message).*)$")
+        .expect("a rule")
+});
+static FROM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:från|from|von|de)\s?:\s*\S").expect("a rule"));
+static SENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|\n)\s*(?:skickat|sent|datum|date|gesendet)\s?:").expect("a rule"));
+
+/// Text with its addresses made into links.
+fn linked(text: &str, like: &Span) -> Vec<Span> {
+    let mut v = vec![];
+    let mut at = 0;
+    for m in LINK.find_iter(text) {
+        // A full stop after a link is the end of the sentence
+        let mut s = m.as_str().trim_end_matches(['.', ',', ':', ';', '!', '?', '*', '_']);
+        let (open, mut close) = (s.matches(['(', '[']).count(), s.matches([')', ']']).count());
+        while s.ends_with([')', ']']) && open < close {
+            s = &s[..s.len() - 1];
+            close -= 1;
+        }
+        let href = if s.contains("://") {
+            s.to_string()
+        } else if s.contains('@') && !s.contains('/') {
+            format!("mailto:{s}")
+        } else {
+            format!("https://{s}")
+        };
+        if links::allowed(&href).is_none() {
+            continue;
+        }
+        if m.start() > at {
+            v.push(Span { text: text[at..m.start()].into(), ..like.clone() });
+        }
+        v.push(Span { text: s.into(), link: Some(href), ..like.clone() });
+        at = m.start() + s.len();
+    }
+    if at < text.len() {
+        v.push(Span { text: text[at..].into(), ..like.clone() });
+    }
+    v
+}
+
+fn visible(s: &str) -> String {
+    s.chars().filter(|c| !is_trick(*c) && (!c.is_control() || matches!(c, '\n' | '\t'))).collect()
+}
+
+pub fn from_text(text: &str) -> Page {
+    let text = visible(&text.replace("\r\n", "\n").replace('\r', "\n"));
+    let mut p = Page::default();
+    let mut part: Vec<&str> = vec![];
+    let mut depth = 0_u8;
+    let mut flush = |part: &mut Vec<&str>, depth: u8| {
+        let s = part.join("\n");
+        part.clear();
+        if s.trim().is_empty() || p.blocks.len() >= MAX_BLOCKS {
+            return;
+        }
+        // Columns of letters only make sense when they are equally wide
+        let table = s.lines().filter(|l| l.trim().contains("   ") || l.contains('\t')).count() > 1;
+        let kind = if table { Kind::Pre } else { Kind::Text };
+        p.blocks.push(Block::Text { spans: linked(s.trim_matches('\n'), &Span::default()), kind, quote: depth });
+    };
+    for l in text.lines() {
+        let mut rest = l;
+        let mut d = 0_u8;
+        while let Some(r) = rest.strip_prefix('>') {
+            d = d.saturating_add(1);
+            rest = r.strip_prefix(' ').unwrap_or(r);
+        }
+        if d != depth || rest.trim().is_empty() {
+            flush(&mut part, depth);
+            depth = d;
+        }
+        if !rest.trim().is_empty() {
+            part.push(rest);
+        }
+    }
+    flush(&mut part, depth);
+    p.quoted = quoted_from(&p.blocks);
+    p
+}
+
+fn plain(b: &Block) -> String {
+    match b {
+        Block::Text { spans, .. } => spans.iter().map(|s| s.text.as_str()).collect(),
+        _ => String::new(),
+    }
+}
+
+/// Where what is answered begins: everything after is quoted, or one of the
+/// lines that programs put before it.
+fn quoted_from(blocks: &[Block]) -> Option<usize> {
+    let is_quote = |b: &Block| matches!(b, Block::Text { quote, .. } if *quote > 0);
+    let mut from = blocks.len();
+    while from > 0 && (is_quote(&blocks[from - 1]) || (from < blocks.len() && !matches!(blocks[from - 1], Block::Text { .. }))) {
+        from -= 1;
+    }
+    let from = (from < blocks.len()).then_some(from);
+    let head = (0..blocks.len()).find(|i| {
+        let s = plain(&blocks[*i]);
+        if s.is_empty() || s.len() > 700 {
+            return false;
+        }
+        let next = || blocks.iter().skip(*i).take(5).map(plain).collect::<Vec<_>>().join("\n");
+        (WROTE.is_match(&s) && blocks.get(i + 1).is_some_and(|b| is_quote(b) || s.contains("---"))) || (FROM.is_match(&s) && SENT.is_match(&next()))
+    });
+    let start = match (from, head) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b)?,
+    };
+    // A message that is nothing but a quote is shown as it is
+    blocks[..start].iter().any(|b| !plain(b).trim().is_empty()).then_some(start)
+}
+
+// ── HTML ────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Default)]
+struct Style {
+    span: Span,
+    quote: u8,
+    /// How many lists it is within.
+    lists: u8,
+    heading: u8,
+    pre: bool,
+}
+
+struct Layout {
+    page: Page,
+    spans: Vec<Span>,
+    marker: Option<String>,
+    hidden: HashSet<String>,
+    /// Quotes of the known mail programs, by the block they begin at.
+    known: Option<usize>,
+}
+
+pub fn from_html(html: &str) -> Page {
+    let start = Instant::now();
+    let mut parser = parse_document(RcDom::default(), ParseOpts::default());
+    let (mut at, max) = (0, html.floor_char_boundary(MAX_INPUT));
+    while at < max && start.elapsed() < MAX_TIME {
+        let next = html.floor_char_boundary((at + 4096).min(max));
+        parser.process(html[at..next].into());
+        at = next;
+    }
+    let dom = parser.finish();
+    let mut l = Layout { page: Page { cut: at < html.len(), ..Page::default() }, spans: vec![], marker: None, hidden: HashSet::new(), known: None };
+    l.styles(&dom.document, 0);
+    l.walk(&dom.document, &Style::default(), 0);
+    l.flush(&Style::default());
+    while matches!(l.page.blocks.last(), Some(Block::Rule)) {
+        l.page.blocks.pop();
+    }
+    let before = |i: &usize| l.page.blocks[..*i].iter().any(|b| !plain(b).trim().is_empty());
+    l.page.quoted = match (l.known.filter(before), quoted_from(&l.page.blocks)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+    .filter(|i| *i < l.page.blocks.len());
+    l.page
+}
+
+
+fn attr(h: &Handle, name: &str) -> Option<String> {
+    let NodeData::Element { attrs, .. } = &h.data else { return None };
+    attrs.borrow().iter().find(|a| &*a.name.local == name).map(|a| a.value.to_string())
+}
+
+fn css<'a>(style: &'a str, name: &str) -> Option<&'a str> {
+    style.split(';').rev().find_map(|d| {
+        let (k, v) = d.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().trim_end_matches("!important").trim())
+    })
+}
+
+fn number(v: &str) -> Option<f32> {
+    let v = v.trim();
+    let end = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+    let unit = v[end..].trim();
+    if !matches!(unit, "" | "px" | "pt") {
+        return None;
+    }
+    v[..end].parse().ok()
+}
+
+/// What the sender has hidden is not shown, nor sent to the agent: such text
+/// is meant for machines.
+fn hides(style: &str) -> bool {
+    let style = style.to_lowercase();
+    let is = |k: &str, v: &str| css(&style, k) == Some(v);
+    let tiny = |k: &str, below: f32| css(&style, k).and_then(number).is_some_and(|n| n <= below);
+    is("display", "none")
+        || matches!(css(&style, "visibility"), Some("hidden" | "collapse"))
+        || is("mso-hide", "all") && tiny("font-size", 2.0)
+        || tiny("font-size", 2.0)
+        || tiny("opacity", 0.05)
+        || (tiny("max-height", 1.0) && css(&style, "overflow") == Some("hidden"))
+        || (tiny("height", 0.0) && css(&style, "overflow") == Some("hidden"))
+}
+
+impl Layout {
+    /// Classes that a <style> hides everywhere, not only on small screens.
+    fn styles(&mut self, h: &Handle, depth: usize) {
+        static RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([^{}]+)\{([^{}]*)\}").expect("a rule"));
+        if depth > MAX_DEPTH {
+            return;
+        }
+        if let NodeData::Element { name, .. } = &h.data
+            && &*name.local == "style"
+        {
+            let mut sheet = String::new();
+            for c in h.children.borrow().iter() {
+                if let NodeData::Text { contents } = &c.data {
+                    sheet.push_str(&contents.borrow());
+                }
+            }
+            for r in RULE.captures_iter(&without_at_rules(&sheet)) {
+                if hides(&r[2]) {
+                    for s in r[1].split(',') {
+                        if let Some(c) = s.trim().rsplit(['.', ' ']).next().filter(|_| s.trim().starts_with('.') && !s.trim().contains([' ', ':', '>'])) {
+                            self.hidden.insert(c.to_lowercase());
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for c in h.children.borrow().iter() {
+            self.styles(c, depth + 1);
+        }
+    }
+
+    fn flush(&mut self, st: &Style) {
+        let mut spans = std::mem::take(&mut self.spans);
+        if !st.pre {
+            // Spaces at the ends of the lines are not seen
+            if let Some(f) = spans.first_mut() {
+                f.text = f.text.trim_start().into();
+            }
+            if let Some(l) = spans.last_mut() {
+                l.text = l.text.trim_end().into();
+            }
+        }
+        spans.retain(|s| !s.text.is_empty());
+        if spans.iter().all(|s| s.text.trim().is_empty()) || self.page.blocks.len() >= MAX_BLOCKS {
+            return;
+        }
+        let kind = match self.marker.take() {
+            Some(m) => Kind::Item(m, st.lists.saturating_sub(1).min(5)),
+            None if st.pre => Kind::Pre,
+            None if st.heading > 0 => Kind::Heading(st.heading),
+            None => Kind::Text,
+        };
+        self.page.blocks.push(Block::Text { spans, kind, quote: st.quote });
+    }
+
+    fn write(&mut self, text: &str, st: &Style) {
+        let text = visible(text);
+        let mut s = String::with_capacity(text.len());
+        if st.pre {
+            s = text;
+        } else {
+            let mut space = self.spans.last().is_none_or(|l| l.text.ends_with([' ', '\n']));
+            for c in text.chars() {
+                // Zero width joiners between spaces only push the preview out
+                if c.is_whitespace() || (matches!(c, '\u{200C}' | '\u{200D}' | '\u{2007}' | '\u{FFFC}') && space) {
+                    if !space {
+                        s.push(' ');
+                    }
+                    space = true;
+                } else {
+                    s.push(c);
+                    space = false;
+                }
+            }
+        }
+        if s.is_empty() {
+            return;
+        }
+        let new = if st.span.link.is_none() { linked(&s, &st.span) } else { vec![Span { text: s, ..st.span.clone() }] };
+        for n in new {
+            match self.spans.last_mut() {
+                Some(l) if l.bold == n.bold && l.italic == n.italic && l.strike == n.strike && l.code == n.code && l.link == n.link => {
+                    l.text.push_str(&n.text);
+                }
+                _ => self.spans.push(n),
+            }
+        }
+    }
+
+    fn children(&mut self, h: &Handle, st: &Style, depth: usize) {
+        for c in h.children.borrow().iter() {
+            self.walk(c, st, depth + 1);
+        }
+    }
+
+    /// On lines of its own.
+    fn block(&mut self, h: &Handle, before: &Style, st: &Style, depth: usize) {
+        self.flush(before);
+        self.children(h, st, depth);
+        self.flush(st);
+    }
+
+    fn walk(&mut self, h: &Handle, st: &Style, depth: usize) {
+        if depth > MAX_DEPTH || self.page.blocks.len() >= MAX_BLOCKS {
+            return;
+        }
+        let name = match &h.data {
+            NodeData::Text { contents } => return self.write(&contents.borrow(), st),
+            NodeData::Document => return self.children(h, st, depth),
+            NodeData::Element { name, .. } => name.local.to_string(),
+            _ => return,
+        };
+        let style = attr(h, "style").unwrap_or_default();
+        let class = attr(h, "class").unwrap_or_default().to_lowercase();
+        let id = attr(h, "id").unwrap_or_default().to_lowercase();
+        let hidden = hides(&style) || attr(h, "hidden").is_some() || class.split_whitespace().any(|c| self.hidden.contains(c));
+        if name == "img" {
+            return self.picture(h, st, &style, hidden);
+        }
+        if hidden {
+            return;
+        }
+        let mut new = st.clone();
+        match css(&style, "font-weight").map(str::to_lowercase).as_deref() {
+            Some("bold" | "bolder" | "600" | "700" | "800" | "900") => new.span.bold = true,
+            Some("normal" | "400" | "300") => new.span.bold = false,
+            _ => {}
+        }
+        if css(&style, "font-style").is_some_and(|v| v.eq_ignore_ascii_case("italic")) {
+            new.span.italic = true;
+        }
+        if class.contains("gmail_quote") || id == "appendonsend" || id == "divrplyfwdmsg" || class.contains("moz-cite-prefix") || class.contains("yahoo_quoted") {
+            self.flush(st);
+            self.known.get_or_insert(self.page.blocks.len());
+        }
+        match name.as_str() {
+            "script" | "style" | "head" | "title" | "meta" | "link" | "template" | "noscript" | "iframe" | "object" | "embed" | "applet"
+            | "svg" | "math" | "canvas" | "video" | "audio" | "select" | "textarea" | "input" | "datalist" | "frame" | "frameset" => {}
+            "br" => {
+                if self.spans.is_empty() {
+                    return;
+                }
+                // Two in a row begin a new paragraph
+                if self.spans.last().is_some_and(|s| s.text.ends_with('\n')) && !st.pre {
+                    self.flush(st);
+                } else {
+                    let s = Span { text: "\n".into(), link: None, ..st.span.clone() };
+                    self.spans.push(s);
+                }
+            }
+            "hr" => {
+                self.flush(st);
+                if !matches!(self.page.blocks.last(), None | Some(Block::Rule)) {
+                    self.page.blocks.push(Block::Rule);
+                }
+            }
+            "b" | "strong" | "th" => {
+                new.span.bold = true;
+                self.children(h, &new, depth);
+            }
+            "i" | "em" | "cite" | "address" => {
+                new.span.italic = true;
+                self.children(h, &new, depth);
+            }
+            "s" | "strike" | "del" => {
+                new.span.strike = true;
+                self.children(h, &new, depth);
+            }
+            "code" | "tt" | "kbd" | "samp" => {
+                new.span.code = true;
+                self.children(h, &new, depth);
+            }
+            "a" => {
+                if let Some(u) = attr(h, "href").as_deref().and_then(links::allowed) {
+                    new.span.link = Some(u.into());
+                }
+                let is_block = css(&style, "display").is_some_and(|d| d.eq_ignore_ascii_case("block"));
+                if is_block { self.block(h, st, &new, depth) } else { self.children(h, &new, depth) }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                new.heading = name.as_bytes()[1].saturating_sub(b'0').min(3);
+                new.span.bold = false;
+                self.block(h, st, &new, depth);
+            }
+            "blockquote" => {
+                // Used by some only to move text to the right
+                if attr(h, "type").is_some_and(|t| t.eq_ignore_ascii_case("cite")) || !style.contains("margin") || class.contains("quote") {
+                    new.quote = new.quote.saturating_add(1);
+                }
+                self.block(h, st, &new, depth);
+            }
+            "pre" | "listing" | "xmp" => {
+                new.pre = true;
+                self.block(h, st, &new, depth);
+            }
+            "ul" | "ol" | "menu" | "dir" => {
+                self.flush(st);
+                new.lists = new.lists.saturating_add(1);
+                let mut n = attr(h, "start").and_then(|s| s.parse().ok()).unwrap_or(1_u32);
+                for c in h.children.borrow().iter() {
+                    let item = matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "li");
+                    if item {
+                        self.marker = Some(if name == "ol" { format!("{n}.") } else { "•".into() });
+                        n = n.saturating_add(1);
+                    }
+                    self.walk(c, &new, depth + 1);
+                    if item {
+                        self.flush(&new);
+                        self.marker = None;
+                    }
+                }
+            }
+            "li" => {
+                let had = self.marker.take();
+                self.flush(st);
+                self.marker = had;
+                if new.lists == 0 {
+                    new.lists = 1;
+                    self.marker.get_or_insert("•".into());
+                }
+                self.children(h, &new, depth);
+                self.flush(&new);
+            }
+            "tr" => self.table_row(h, st, &new, depth),
+            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "nav" | "center" | "table" | "tbody" | "thead" | "tfoot"
+            | "td" | "caption" | "dl" | "dt" | "dd" | "figure" | "figcaption" | "fieldset" | "form" | "legend" | "details" | "summary" => {
+                // The number of an item stands before its first paragraph
+                let marker = if self.spans.is_empty() { self.marker.take() } else { None };
+                self.flush(st);
+                self.marker = marker;
+                self.children(h, &new, depth);
+                self.flush(&new);
+            }
+            _ => self.children(h, &new, depth),
+        }
+    }
+
+    /// A row in a table of figures stays on one line. Most tables in mail
+    /// only place things, and their cells come after each other.
+    fn table_row(&mut self, h: &Handle, before: &Style, st: &Style, depth: usize) {
+        self.flush(before);
+        let cells: Vec<Handle> = h
+            .children
+            .borrow()
+            .iter()
+            .filter(|c| matches!(&c.data, NodeData::Element { name, .. } if matches!(&*name.local, "td" | "th")))
+            .cloned()
+            .collect();
+        let short = cells.len() > 1 && cells.iter().all(|c| simple(c, 0).is_some_and(|n| n < 60));
+        if !short {
+            return self.children(h, st, depth);
+        }
+        let mut row: Vec<Span> = vec![];
+        for c in &cells {
+            let mut st = st.clone();
+            st.span.bold |= matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "th");
+            self.inline(c, &st, depth + 1);
+            let cell = std::mem::take(&mut self.spans);
+            if cell.iter().any(|s| !s.text.trim().is_empty()) {
+                if !row.is_empty() {
+                    row.push(Span { text: "  ·  ".into(), ..Span::default() });
+                }
+                row.extend(cell);
+            }
+        }
+        self.spans = row;
+        self.flush(st);
+    }
+
+    /// A cell without the breaks that its paragraphs would make.
+    fn inline(&mut self, h: &Handle, st: &Style, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for c in h.children.borrow().iter() {
+            match &c.data {
+                NodeData::Element { name, .. } if matches!(&*name.local, "p" | "div" | "center") => {
+                    if !hides(&attr(c, "style").unwrap_or_default()) {
+                        self.inline(c, st, depth + 1);
+                    }
+                }
+                NodeData::Element { name, .. } if &*name.local == "br" => self.write(" ", st),
+                _ => self.walk(c, st, depth + 1),
+            }
+        }
+    }
+
+    fn picture(&mut self, h: &Handle, st: &Style, style: &str, hidden: bool) {
+        let Some(src) = attr(h, "src").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { return };
+        let low = style.to_lowercase();
+        let side = |k: &str| css(&low, k).and_then(number).or_else(|| attr(h, k).as_deref().and_then(number));
+        let (w, height) = (side("width"), side("height"));
+        let remote = links::allowed(&src).filter(|u| u.scheme() != "mailto");
+        let tiny = [w, height].iter().flatten().any(|n| *n <= 3.0);
+        if hidden || tiny || remote.as_ref().is_some_and(|u| is_beacon(u.as_str())) {
+            if let Some(host) = remote.as_ref().and_then(|u| u.host_str()) {
+                let who = links::owner(host);
+                // A thin line is not a spy; one with an address of its own is
+                let line = tiny && [w, height].iter().flatten().any(|m| *m > 10.0);
+                if !line && !self.page.trackers.contains(&who) {
+                    self.page.trackers.push(who);
+                }
+            }
+            return;
+        }
+        let source = if let Some(id) = src.strip_prefix("cid:") {
+            Source::Cid(id.trim_matches(['<', '>']).to_string())
+        } else if let Some(d) = src.strip_prefix("data:") {
+            let Some(b) = data(d) else { return };
+            Source::Data(b)
+        } else if let Some(u) = remote {
+            Source::Remote(u.into())
+        } else {
+            return;
+        };
+        self.flush(st);
+        let alt = crate::address::clean(&attr(h, "alt").unwrap_or_default()).trim().chars().take(200).collect();
+        self.page.blocks.push(Block::Image { source, alt, link: st.span.link.clone(), width: w.filter(|w| *w > 3.0) });
+    }
+}
+
+/// How many letters a cell has, if it has only words.
+fn simple(h: &Handle, depth: usize) -> Option<usize> {
+    if depth > 12 {
+        return None;
+    }
+    let mut n = 0;
+    for c in h.children.borrow().iter() {
+        n += match &c.data {
+            NodeData::Text { contents } => contents.borrow().trim().chars().count(),
+            NodeData::Element { name, .. } => match &*name.local {
+                "img" | "table" | "ul" | "ol" | "h1" | "h2" | "h3" | "hr" | "blockquote" | "pre" => return None,
+                _ => simple(c, depth + 1)?,
+            },
+            _ => 0,
+        };
+    }
+    Some(n)
+}
+
+/// Rules for small screens and the like hide what others see.
+fn without_at_rules(sheet: &str) -> String {
+    let mut out = String::new();
+    let mut rest = sheet;
+    while let Some(i) = rest.find('@') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let Some(open) = rest.find(['{', ';']) else { return out };
+        if rest.as_bytes()[open] == b';' {
+            rest = &rest[open + 1..];
+            continue;
+        }
+        let mut depth = 0;
+        let end = rest.char_indices().find(|(_, c)| {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => return false,
+            }
+            depth == 0
+        });
+        let Some((end, _)) = end else { return out };
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
+fn data(d: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let (head, body) = d.split_once(',')?;
+    if !head.starts_with("image/") || !head.ends_with(";base64") {
+        return None;
+    }
+    let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD.decode(body).ok()
+}
+
+/// Addresses that the services for mass mail use to see who has read.
+fn is_beacon(url: &str) -> bool {
+    static KNOWN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(/track/open|/open\.aspx|/wf/open|/e/o/|/o\.gif|/open\.gif|/pixel(\.gif|\.png|/|\?)|/beacon|/trk\?|/oo/|list-manage\.com/track|mailtrack\.io|mandrillapp\.com/track|sendgrid\.net/(wf|ls)/|hubspotemail\.net/|t\.yesware\.com|mailstat\.us|getnotify\.com|pstmrk\.it/open|google-analytics\.com|/emimp/|awstrack\.me/i0|app\.link/.*open|streak\.com|sparkpostmail\.com/q/|customeriomail\.com/e/o|klclick\d*\.com/.*open|/spacer\.gif\?.)",
+        )
+        .expect("a rule")
+    });
+    KNOWN.is_match(url)
+}
+
+// ── As the sender made it ───────────────────────────────────────────────
+
+/// The message for the user's browser, where it can look as it was made: a
+/// page without scripts, forms and frames, and with rules that keep the
+/// browser from running or fetching anything.
+pub fn original(html: &str, title: &str, pictures: bool) -> String {
+    let html = if from_html(html).cut { "" } else { html };
+    let clean = ammonia::Builder::default()
+        .add_tags(["style", "font", "center"])
+        .rm_clean_content_tags(["style"])
+        .add_generic_attributes(["style", "class", "width", "height", "align", "valign", "bgcolor", "color", "border", "cellpadding", "cellspacing", "dir"])
+        .add_tag_attributes("font", ["face", "size"])
+        .url_schemes(["https", "http", "mailto", "data"].into())
+        .link_rel(Some("noopener noreferrer nofollow"))
+        .clean(html)
+        .to_string();
+    let esc = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let images = if pictures { "data: https:" } else { "data:" };
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src {images}; form-action 'none'; base-uri 'none'\"><meta name=\"referrer\" content=\"no-referrer\"><title>{esc}</title></head><body>{clean}</body></html>"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(html: &str) -> String {
+        from_html(html).words(false, true)
+    }
+
+    #[test]
+    fn paragraphs_lists_and_headings() {
+        let p = from_html("<h1>Hej</h1><p>En <b>fet</b>  och\n <i>lutad</i> rad.</p><ul><li>ett<li><p>två</p><ol><li>djupt</ol></ul><hr>");
+        assert_eq!(p.words(false, true), "Hej\n\nEn fet och lutad rad.\n\n• ett\n• två\n  1. djupt");
+        assert!(matches!(&p.blocks[0], Block::Text { kind: Kind::Heading(1), .. }));
+        let Block::Text { spans, .. } = &p.blocks[1] else { panic!() };
+        assert!(spans[1].bold && spans[3].italic && !spans[0].bold);
+        assert!(!matches!(p.blocks.last(), Some(Block::Rule)));
+    }
+
+    #[test]
+    fn nothing_runs() {
+        let s = words("<script>alert(1)</script><style>p{}</style><iframe src=x>i</iframe><svg><script>x</script></svg><form action=x><input value=hej><p onclick=x>Kvar</p></form><object>o</object>");
+        assert_eq!(s, "Kvar");
+        let p = from_html("<a href='javascript:alert(1)'>klicka</a> <a href=' HTTPS://A.se/x '>bra</a><img src='file:///etc/passwd'><img src='x.png'>");
+        assert_eq!(p.links(), [("https://a.se/x".to_string(), "bra".to_string())]);
+        assert!(p.remote().is_empty() && p.blocks.len() == 1);
+    }
+
+    #[test]
+    fn what_is_hidden_stays_hidden() {
+        for h in [
+            "<div style='display:none'>X</div>",
+            "<div style='Display : None !important;color:red'>X</div>",
+            "<span style='font-size:0px'>X</span>",
+            "<span style='font-size:1px;color:#fff'>X</span>",
+            "<div style='max-height:0;overflow:hidden'>X</div>",
+            "<p hidden>X</p>",
+            "<div style='opacity:0'>X</div>",
+            "<style>.pre, .y{display:none!important}</style><div class='a pre'>X</div>",
+        ] {
+            assert_eq!(words(&format!("{h}<p>Synligt</p>")), "Synligt", "{h}");
+        }
+        // Hidden only on small screens
+        assert_eq!(words("<style>@media (max-width:600px){.m{display:none}} .n{color:red}</style><p class=m>A</p>"), "A");
+        assert_eq!(words("<p>a\u{200B}b\u{202E}c</p>"), "abc");
+        assert_eq!(words("<p style='font-size:12px;opacity:0.9'>A</p>"), "A");
+    }
+
+    #[test]
+    fn spies_are_counted_and_never_shown() {
+        let p = from_html(
+            "<p>Hej</p><img src='https://t.spion.se/a?id=1' width=1 height=1><img src='https://x.list-manage.com/track/open.php?u=1'>
+             <img src='https://a.se/linje.png' width=600 height=1><img src='https://a.se/bild.png' width=300 alt='Ett\nhus'><img src='cid:<abc>'>
+             <img src='https://b.spion.se/x' style='display:none'>",
+        );
+        assert_eq!(p.trackers, ["spion.se", "list-manage.com"]);
+        assert_eq!(p.remote(), ["https://a.se/bild.png"]);
+        assert!(p.blocks.iter().any(|b| matches!(b, Block::Image { alt, width: Some(300.0), .. } if alt == "Ett hus")));
+        assert!(p.blocks.iter().any(|b| matches!(b, Block::Image { source: Source::Cid(c), .. } if c == "abc")));
+    }
+
+    #[test]
+    fn tables() {
+        assert_eq!(words("<table><tr><th>Vara</th><th>Pris</th></tr><tr><td>Kaffe</td><td><p>45 kr</p></td></tr></table>"), "Vara  ·  Pris\n\nKaffe  ·  45 kr");
+        let s = words("<table><tr><td><table><tr><td><p>Ett</p><p>Två</p></td></tr></table></td><td><img src='https://a.se/x.png'></td></tr></table>");
+        assert_eq!(s, "Ett\n\nTvå");
+    }
+
+    #[test]
+    fn what_was_answered() {
+        let gmail = "<div>Ja tack!</div><div class='gmail_quote'><div class=gmail_attr>On Mon Anna wrote:</div><blockquote class='gmail_quote'>Vill du?</blockquote></div>";
+        let p = from_html(gmail);
+        assert_eq!(p.words(false, false), "Ja tack!");
+        assert!(p.words(false, true).contains("> Vill du?"));
+        let outlook = "<div>Okej.</div><hr><div><b>Från:</b> Bo<br><b>Skickat:</b> den 1 maj<br></div><div>Gammalt</div>";
+        assert_eq!(from_html(outlook).words(false, false), "Okej.");
+        let p = from_text("Hej!\n\nDet låter bra.\n\nDen 1 maj 2026 kl. 10:00 skrev Anna Ek <a@b.se>:\n> Ska vi ses?\n> > Ja\n");
+        assert_eq!(p.words(false, false), "Hej!\n\nDet låter bra.");
+        // Nothing but a quote is all there is to read
+        assert!(from_text("> bara\n> citat").quoted.is_none());
+        // An answer between the lines is not hidden
+        assert_eq!(from_text("> fråga\n\nsvar\n\n> mer").quoted, Some(2));
+    }
+
+    #[test]
+    fn links_in_plain_text() {
+        let p = from_text("Se https://a.se/x(1). Eller (www.b.se/y), eller skriv till a@c.se!");
+        let l: Vec<String> = p.links().into_iter().map(|l| l.0).collect();
+        assert_eq!(l, ["https://a.se/x(1)", "https://www.b.se/y", "mailto:a@c.se"]);
+        assert_eq!(from_html("<a href='https://a.se/hemlig?nyckel=1'>Återställ</a>").words(true, true), format!("Återställ [{} a.se]", crate::tr("länk:", "link:")));
+    }
+
+    #[test]
+    fn deep_and_large_ones_do_no_harm() {
+        for (what, html) in [
+            ("deep", "<div>".repeat(100_000) + "x"),
+            ("bold", "<b>".repeat(20_000) + "x"),
+            ("links", "<a href='https://a.se'><p>".repeat(20_000)),
+            ("tables", "<table><tr><td>".repeat(20_000)),
+            ("large", "<p>å</p>".repeat(200_000)),
+            ("brackets", "https://a.se/((((((((((".to_string() + &"]".repeat(100_000)),
+        ] {
+            let t = std::time::Instant::now();
+            assert!(from_html(&html).blocks.len() <= MAX_BLOCKS, "{what}");
+            assert!(t.elapsed() < MAX_TIME * 4, "{what}: {:?}", t.elapsed());
+        }
+        for s in ["", "<", "<a href=", "\0", "<img src=data:image/png;base64,x>", "<style>@media{", "<style>@"] {
+            from_html(s);
+        }
+    }
+
+    #[test]
+    fn the_original_is_kept_in_check() {
+        let s = original("<html><head><meta http-equiv=refresh content='0;url=https://x'></head><script>x()</script><base href=//e><p style='color:red' onclick=y>Hej</p><img src=https://a.se/b.png><form><input></form>", "</title><script>", false);
+        assert!(s.contains("img-src data:;") && s.contains("color:red") && s.contains("default-src 'none'"));
+        for bad in ["<script", "onclick", "refresh", "<base", "<form", "<input"] {
+            assert!(!s.contains(bad), "{bad}");
+        }
+        assert!(original("", "", true).contains("img-src data: https:"));
+    }
+}

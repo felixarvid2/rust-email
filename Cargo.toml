@@ -1,0 +1,54 @@
+[workspace]
+members = [".", "crates/core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# What the LFS build has
+rust-version = "1.97"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/felixarvid2/rust-email"
+
+[package]
+name = "kuvert"
+description = "An e-mail program for the COSMIC desktop, with the AI agent of AI-native LFS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+futures = "0.3"
+kuvert-core = { path = "crates/core" }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+# The libcosmic of COSMIC epoch 1.12.0, the same as the other apps in the LFS
+# build (hylla, ai-store, cosmic-applet-ai), so they look and behave alike.
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic"
+rev = "be7937d5c2495d002311709d0e68c3f8f845265a"
+default-features = false
+features = ["advanced-shaping", "dbus-config", "markdown", "multi-window", "single-instance", "tokio", "wayland", "winit", "xdg-portal"]
+
+[features]
+default = ["wgpu"]
+# Draw with the graphics card. Without it everything is drawn by the CPU.
+wgpu = ["libcosmic/wgpu"]
+# Made-up mail to look at, without an account or a network. Never in a release.
+demo = ["kuvert-core/test-server"]
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
+strip = true
