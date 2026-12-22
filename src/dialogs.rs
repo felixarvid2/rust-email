@@ -161,7 +161,7 @@ impl App {
         // One folder cannot take what is in several accounts
         let Some(account) = self.one_account() else { return vec![] };
         // Where it is already
-        let here = Some(self.place).filter(|_| self.find.is_none());
+        let here = self.find.is_none().then_some(self.place);
         let mut v: Vec<(i32, &store::Folder)> = self
             .folders
             .iter()

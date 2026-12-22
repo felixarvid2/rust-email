@@ -1632,7 +1632,7 @@ impl Store {
     pub fn written(&self, account: i64, to: &str, most: usize) -> R<Vec<String>> {
         let c = self.r();
         let mut q = c
-            .prepare("SELECT b.raw FROM messages m JOIN folders f ON f.id = m.folder JOIN bodies b ON b.hash = m.hash WHERE f.role = 1 AND m.account = ?1 AND m.size < 2000000 ORDER BY json_extract(m.head, '$.to[0].email') = ?2 COLLATE NOCASE DESC, m.date DESC LIMIT 30")
+            .prepare("SELECT b.raw FROM (SELECT m.hash, m.head, m.date FROM messages m JOIN folders f ON f.id = m.folder WHERE f.role = 1 AND m.account = ?1 AND m.size < 2000000 ORDER BY m.date DESC LIMIT 400) m JOIN bodies b ON b.hash = m.hash ORDER BY json_extract(m.head, '$.to[0].email') = ?2 COLLATE NOCASE DESC, m.date DESC LIMIT 30")
             .map_err(e)?;
         let all = q.query_map(params![account, to], |r| r.get::<_, Vec<u8>>(0)).map_err(e)?;
         let mut v: Vec<String> = vec![];
