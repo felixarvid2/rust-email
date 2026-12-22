@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import grp
 import json
 import os
 import pwd
@@ -210,7 +211,7 @@ def dovecot(base, http, imap):
     plain = "" if root else f"""
 default_internal_user = {me}
 default_login_user = {me}
-default_internal_group = {pwd.getpwuid(os.getuid()).pw_gid}
+default_internal_group = {grp.getgrgid(os.getgid()).gr_name}
 service anvil {{
   chroot =
 }}

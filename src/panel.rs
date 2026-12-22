@@ -12,8 +12,8 @@ use cosmic::widget::{Id, button, checkbox, column, container, row, text, text_in
 use futures::SinkExt as _;
 use kuvert_core::agent::{self, Setup};
 use kuvert_core::ask::{self, Deed, Letter, Reply, Task as Ask};
-use kuvert_core::store::{Role, Row, View};
-use kuvert_core::{acp, mails, sv, tr, when};
+use kuvert_core::store::{Op, Role, Row, View};
+use kuvert_core::{acp, mails, store, sv, tr, when};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{App, Message, Task};
@@ -63,6 +63,15 @@ pub struct Planned {
     deed: Deed,
     why: String,
     on: bool,
+}
+
+/// What was changed when a plan was carried out, to be able to go back.
+#[derive(Debug, Clone, Default)]
+pub struct Tidied {
+    pub moved: Vec<(i64, Op)>,
+    pub starred: Vec<i64>,
+    pub read: Vec<i64>,
+    pub snoozed: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,7 +392,7 @@ impl App {
                 .iter()
                 .map(|r| Letter {
                     from: r.from.full(),
-                    date: when::long(r.date),
+                    date: when::full(r.date),
                     subject: r.subject.clone(),
                     text: r.preview.clone(),
                     ..Letter::default()
@@ -410,7 +419,7 @@ impl App {
             v.push(Letter {
                 from: m.head.from.full(),
                 to: to.join(", "),
-                date: when::long(m.head.date),
+                date: when::full(m.head.date),
                 subject: m.head.subject.clone(),
                 text,
                 notes,
@@ -493,26 +502,29 @@ impl App {
             move || {
                 let s = &post.store;
                 // Those in the inbox now: more may have come
-                let ids = |threads: &[i64]| -> Result<Vec<i64>, String> {
+                let inbox = |threads: &[i64]| -> Result<Vec<store::Message>, String> {
                     let mut v = vec![];
                     for t in threads {
-                        v.extend(s.thread(*t)?.into_iter().filter(|m| m.role == Role::Inbox).map(|m| m.id));
+                        v.extend(s.thread(*t)?.into_iter().filter(|m| m.role == Role::Inbox));
                     }
                     Ok(v)
                 };
+                let ids = |v: Vec<store::Message>| v.into_iter().map(|m| m.id).collect::<Vec<_>>();
+                let mut done = Tidied::default();
                 for t in &star {
-                    if let Some(m) = ids(&[*t])?.last() {
-                        s.mark(&[*m], true, true)?;
-                    }
+                    done.starred.extend(inbox(&[*t])?.last().filter(|m| !m.flags.starred).map(|m| m.id));
                 }
-                s.mark(&ids(&read)?, false, true)?;
+                s.mark(&done.starred, true, true)?;
+                done.read = ids(inbox(&read)?.into_iter().filter(|m| !m.flags.seen).collect());
+                s.mark(&done.read, false, true)?;
                 let (_, tomorrow) = when::later().into_iter().find(|(_, t)| *t > when::now() + 6 * 3600).ok_or("…")?;
-                s.snooze(&ids(&snooze)?, Some(tomorrow))?;
-                let undo = s.move_to(&ids(&archive)?, Role::Archive, 6)?;
+                done.snoozed = ids(inbox(&snooze)?);
+                s.snooze(&done.snoozed, Some(tomorrow))?;
+                done.moved = s.move_to(&ids(inbox(&archive)?), Role::Archive, crate::app::PATIENCE)?;
                 post.work(accounts);
-                Ok(undo)
+                Ok(done)
             },
-            move |result| Message::Moved { words, result },
+            move |result| Message::Tidied(words, result),
         )
     }
 

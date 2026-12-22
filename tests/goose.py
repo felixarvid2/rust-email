@@ -127,9 +127,10 @@ async def main():
     a = a.parse_args()
     log = open(a.log, "w")
 
-    async def check(conn, request):
-        if request.headers.get("X-Secret-Key") != "test":
-            return conn.respond(401, "no")
+    async def check(a, b):
+        # Older websockets give the path and the headers here
+        if getattr(b, "headers", b).get("X-Secret-Key") != "test":
+            return a.respond(401, "no") if hasattr(a, "respond") else (401, [], b"no")
 
     async with websockets.serve(lambda ws: serve(ws, log, a.slow), "127.0.0.1", 0, process_request=check) as s:
         print(s.sockets[0].getsockname()[1], flush=True)

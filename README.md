@@ -1,0 +1,132 @@
+# Kuvert
+
+Ett e-postprogram för skrivbordet COSMIC, skrivet i Rust med libcosmic. Logga in
+med Google eller med Hotmail/Outlook, och läs allt i en inkorg. Det hör ihop med
+[LFS-bygget](https://github.com/felixarvid2/LFS) och dess AI-agent, men fungerar
+utan agenten också. Kuvert följer skrivbordets färger och ljusa eller mörka
+läge, och talar svenska eller engelska.
+
+![Inkorgen med ett samtal öppet](docs/inkorgen.png)
+
+**Innan du loggar in första gången** behövs ett klient-id hos Google och
+Microsoft. Det är gratis och tar några minuter, se
+[docs/inloggning.md](docs/inloggning.md).
+
+## Vad som är lånat, och från vem
+
+| Funktion | Förebild | Tangent |
+|---|---|---|
+| Alla konton i en inkorg, med en färg för varje | Thunderbird, Apple Mail, Mimestream | |
+| Mejl från människor för sig, notiser och nyhetsbrev för sig | Gmail, Outlook, Superhuman | Ctrl+Tab |
+| Ångra skickat, 5 till 30 sekunder | Gmail | Ctrl+Z |
+| Snooza, och skicka senare | Gmail, Spark | Ctrl+B |
+| Allt i ett fält: kommandon, mappar och sökning | Superhuman | Ctrl+K |
+| En bokstav räcker: `e` arkiverar, `r` svarar, `j` och `k` bläddrar | Gmail | F1 visar alla |
+| Spårning stoppas, och spåraren nämns vid namn | HEY | |
+| Bilder på nätet hämtas först när du säger till | Apple Mail, Thunderbird | |
+| Första mejlet från en ny avsändare märks ut | HEY | |
+| Avanmälan med ett tryck | Gmail, Apple Mail | |
+| Sök med `från:anna har:bilaga efter:2026-01-01` | Gmail | Ctrl+F |
+| Sammanfatta, föreslå svar, skriv åt mig | Gmail, Superhuman, Spark | Ctrl+J |
+
+| Skriva | Ctrl+K |
+|---|---|
+| ![Agenten har skrivit ett utkast](docs/skriv.png) | ![Paletten](docs/palett.png) |
+
+## AI-agenten
+
+![Sammanfattning av ett samtal](docs/agenten.png)
+
+Finns agenten från LFS-bygget (`/etc/ai/agent.toml`) på datorn kan den:
+
+- **sammanfatta** ett samtal, med vad du ska göra och när
+- **föreslå tre svar** att välja mellan och ändra i
+- **skriva åt dig** från några ord, eller göra ditt utkast kortare, vänligare,
+  mer formellt eller rättstavat. Ångra tar tillbaka det gamla
+- **översätta** ett mejl
+- bedöma om ett mejl **är äkta**
+- berätta om **dagens post** i korthet
+- **städa inkorgen**: förslag för varje mejl, som du bockar av
+- **svara på frågor** om samtalet eller listan
+- **hitta** mejl utifrån vad du minns: skriv det i Ctrl+K eller i sökfältet
+
+![Förslag för hela inkorgen, att bocka av](docs/stada.png)
+
+Ett mejl kan vara skrivet för att lura en AI. Därför gäller det här:
+
+- **Agenten har inga verktyg här.** Varje fråga får en egen session utan
+  tillägg, filer eller terminal. Försöker den ändå använda något avbryts svaret.
+- **Den skickar och raderar aldrig.** Svar hamnar i ett utkast, och städningen
+  görs först när du trycker.
+- **Den läser bara det du frågar om**, och panelen säger hur många mejl det var
+  och vem som läste dem. Första gången, och varje gång det blir någon annan som
+  svarar, får du godkänna det först.
+- **Bara på den här datorn** är ett val i inställningarna: då läses mejl endast
+  när den lokala modellen är på (`ai-local on`).
+- Engångskoder, lösenord och det som står efter `?` i länkar tas bort innan
+  något skickas, liksom det som `[privacy]` i `agent.toml` nämner.
+- Länkar i agentens svar går inte att trycka på.
+
+## Säkerheten
+
+![Varning för ett mejl som inte är äkta](docs/varning.png)
+
+- **Inget lösenord.** Inloggningen sker i webbläsaren (OAuth 2 med PKCE), och
+  nyckeln ligger i nyckelringen. Utan nyckelring sparas inget.
+- **Mejlen på disken är krypterade** (SQLCipher), med en nyckel i nyckelringen.
+- **All trafik är krypterad**, och servrarnas certifikat kontrolleras.
+- **Ingen webbmotor.** HTML-mejl görs om till text, rubriker, listor och bilder
+  som Kuvert ritar själv. Skript och formulär kan inte köras. *Visa som
+  avsändaren ritat det* öppnar en tvättad kopia i webbläsaren, som bara hämtar
+  bilder om du har tillåtit det.
+- **Falska avsändare märks ut** med hjälp av SPF, DKIM och DMARC, liksom svar
+  som går någon annanstans och namn som ser ut som en annan adress.
+- **Länkar** visas med sin riktiga adress innan de öppnas, om något är konstigt.
+  Spårningsdelar i länken tas bort.
+- **Farliga bilagor** (program och skript) öppnas inte, bara sparas.
+- Mejlen du skickar avslöjar varken datorns namn eller vilket program du har.
+
+Kuvert skickar ingen statistik någonstans.
+
+## Bygg
+
+Rust 1.97 eller nyare, och utvecklingsfilerna till libxkbcommon, Wayland och
+OpenSSL:
+
+```bash
+cargo build --release --locked
+```
+
+I LFS: se [packaging/lfs](packaging/lfs/README.md).
+
+Titta på programmet med påhittade mejl, utan konto (behöver Dovecot och Pythons
+`websockets`):
+
+```bash
+tools/demo.sh
+```
+
+Alla kontroller:
+
+```bash
+tools/kontroll.sh
+```
+
+## Så är det byggt
+
+- `crates/core`: motorn, utan gränssnitt. OAuth, IMAP, SMTP, databasen, tolkning
+  av mejl och frågorna till agenten (ACP, som goose talar).
+- `src`: fönstret.
+- `tests`: en låtsas-Google och en låtsas-Microsoft framför en riktig
+  IMAP-server (Dovecot), en låtsasagent, och påhittade mejl.
+
+## Begränsningar
+
+- Snooze, utkast och *skicka senare* finns bara på den här datorn. Ett mejl som
+  ska skickas senare går iväg när Kuvert är igång.
+- Bara Google och Microsoft. Kalender och kontakter ingår inte.
+- Provat mot testservrarna, ännu inte mot riktiga konton hos Google och
+  Microsoft.
+
+Licens: GPL-3.0-or-later. Stil, ikoner och en del annat kommer från
+[Hylla](https://github.com/felixarvid2/Linux-file-manager).

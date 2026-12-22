@@ -121,8 +121,17 @@ impl App {
                 keys: "",
                 message: Message::Find(q.into()),
             });
+            if self.panel.installed {
+                v.push(Choice {
+                    icon: "kuvert:agent",
+                    title: format!("{} ”{q}”", tr("Låt agenten hitta", "Let the agent find")),
+                    more: String::new(),
+                    keys: "",
+                    message: Message::Panel(crate::panel::PanelMessage::Find(q.into())),
+                });
+            }
         }
-        v.truncate(SHOWN + 2);
+        v.truncate(SHOWN + 3);
         v
     }
 

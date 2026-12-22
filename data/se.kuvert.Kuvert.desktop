@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Name=Kuvert
+GenericName=E-mail
+GenericName[sv]=E-post
+Comment=Read and write mail from Google and Microsoft
+Comment[sv]=Läs och skriv mejl från Google och Microsoft
+Exec=kuvert %u
+Icon=se.kuvert.Kuvert
+Terminal=false
+StartupNotify=true
+Categories=Network;Email;
+Keywords=mail;e-mail;gmail;hotmail;outlook;inbox;
+Keywords[sv]=mejl;mail;e-post;epost;gmail;hotmail;outlook;inkorg;
+MimeType=x-scheme-handler/mailto;
+Actions=write;
+
+[Desktop Action write]
+Name=New message
+Name[sv]=Nytt mejl
+Exec=kuvert mailto:

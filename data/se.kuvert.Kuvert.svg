@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5a78e6"/><stop offset="1" stop-color="#2a2f86"/></linearGradient>
+    <linearGradient id="p" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d9e2f7"/></linearGradient>
+    <linearGradient id="f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#eaf0fd"/></linearGradient>
+    <linearGradient id="s" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb08a"/><stop offset="1" stop-color="#e8604c"/></linearGradient>
+  </defs>
+  <rect x="8" y="10" width="112" height="112" rx="27" fill="#000" opacity=".18"/>
+  <rect x="8" y="7" width="112" height="112" rx="27" fill="url(#g)"/>
+  <rect x="9" y="8" width="110" height="110" rx="26" fill="none" stroke="#fff" stroke-opacity=".16" stroke-width="2"/>
+  <!-- the envelope -->
+  <rect x="25" y="38" width="78" height="55" rx="9" fill="#000" opacity=".2"/>
+  <rect x="25" y="35" width="78" height="55" rx="9" fill="url(#p)"/>
+  <path d="M28 87l27-25M100 87L73 62" stroke="#a9b8dd" stroke-width="2.500" stroke-linecap="round" fill="none"/>
+  <!-- the flap, with its shadow -->
+  <path d="M27.500 41.500L58 69a9 9 0 0 0 12 0l30.500-27.500A9 9 0 0 0 94 38H34a9 9 0 0 0-6.500 3.500z" fill="#2a2f86" opacity=".22"/>
+  <path d="M27.500 38.500L58 65a9 9 0 0 0 12 0l30.500-26.500A9 9 0 0 0 94 35H34a9 9 0 0 0-6.500 3.500z" fill="url(#f)"/>
+  <!-- the seal -->
+  <circle cx="64" cy="66" r="10.500" fill="#2a2f86" opacity=".25"/>
+  <circle cx="64" cy="64.500" r="10.500" fill="url(#s)"/>
+  <path d="M59.500 64.700l3.200 3.200 5.900-6.300" stroke="#fff" stroke-width="2.800" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

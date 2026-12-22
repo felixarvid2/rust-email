@@ -33,7 +33,7 @@ pub type Task = cosmic::app::Task<Message>;
 
 /// Seconds that a moved message stays here only, so that it can be taken back
 /// before the server hears of it.
-const PATIENCE: i64 = 6;
+pub const PATIENCE: i64 = 6;
 const PAGE: usize = 60;
 
 #[derive(Debug, Clone, Default)]
@@ -110,6 +110,7 @@ pub enum Message {
         words: String,
         result: Result<Vec<(i64, Op)>, String>,
     },
+    Tidied(String, Result<crate::panel::Tidied, String>),
     Done(Result<(), String>),
     Menu(Option<Menu>),
     SnoozeUntil(i64),
@@ -162,6 +163,7 @@ pub enum Undo {
     Move(Vec<(i64, Op)>),
     Send(i64),
     Snooze(Vec<i64>),
+    Tidied(crate::panel::Tidied),
     /// The text of the draft before the agent changed it.
     Draft(String),
 }
@@ -328,8 +330,11 @@ impl Application for App {
                 cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, text, .. }) => {
                     let captured = status == event::Status::Captured;
                     let written = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)).map(|t| t.to_string());
-                    let always = key == Key::Named(Named::Escape) || (modifiers.control() && key == Key::Named(Named::Enter));
-                    (!captured || always).then_some(Message::Key(key, modifiers, captured, written))
+                    // What a field has no use for itself
+                    let shortcut = modifiers.control() && matches!(&key, Key::Character(c) if !"acvxyz".contains(&c.to_lowercase()));
+                    let enter = modifiers.control() && key == Key::Named(Named::Enter);
+                    let always = shortcut || enter || key == Key::Named(Named::Escape);
+                    (!captured || always).then_some(Message::Key(key, modifiers, captured && !shortcut, written))
                 }
                 cosmic::iced::Event::Window(window::Event::CloseRequested) => Some(Message::Quit),
                 cosmic::iced::Event::Window(window::Event::Focused) => Some(Message::Focused(true)),
@@ -849,6 +854,14 @@ impl App {
                 }
                 Task::batch([self.turn_page(), unfocus()])
             }
+            Message::Tidied(words, result) => {
+                let t = self.refresh();
+                let said = match result {
+                    Ok(d) => self.toast(words, Some(Undo::Tidied(d)), PATIENCE as u64),
+                    Err(e) => self.say(e),
+                };
+                Task::batch([t, said])
+            }
             Message::Moved { words, result } => {
                 let t = self.refresh();
                 let said = match result {
@@ -1020,6 +1033,18 @@ impl App {
                 let Some(post) = self.post.clone() else { return Task::none() };
                 self.write_down(move || post.store.snooze(&ids, None))
             }
+            Undo::Tidied(d) => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
+                self.write_down(move || {
+                    post.store.mark(&d.starred, true, false)?;
+                    post.store.mark(&d.read, false, false)?;
+                    post.store.snooze(&d.snoozed, None)?;
+                    post.store.undo(&d.moved)?;
+                    post.work(accounts);
+                    Ok(())
+                })
+            }
             Undo::Send(id) => self.take_back(id),
             Undo::Draft(text) => {
                 if let Some(w) = &mut self.writing {
@@ -1145,7 +1170,11 @@ impl App {
                 _ => {}
             }
         }
-        if captured || (self.accounts.is_empty() && !matches!(key, Key::Character(c) if c == "q")) {
+        // The way out is open whatever is in front
+        if Cmd::from_key(key, m) == Some(Cmd::Quit) {
+            return self.run(Cmd::Quit);
+        }
+        if captured || self.accounts.is_empty() {
             return Task::none();
         }
         if let Some(o) = &self.overlay {

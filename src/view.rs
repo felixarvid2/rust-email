@@ -71,9 +71,18 @@ impl App {
         }
         let text = self.find.as_ref().map_or("", |f| f.text.as_str());
         let hint = tr("Sök, till exempel från:anna har:bilaga", "Search, for example from:anna has:attachment");
-        let mut f = text_input::search_input(hint, text).id(find_id()).on_input(Message::Find).on_submit(|_| Message::FindSubmit);
+        let look = Look::now();
+        let glass = container(tinted("system-search-symbolic", 16, look.dim)).padding([0, 4, 0, 10]);
+        let mut f = text_input::text_input(hint, text)
+            .id(find_id())
+            .style(cosmic::theme::TextInput::Search)
+            .leading_icon(glass.into())
+            .on_input(Message::Find)
+            .on_submit(|_| Message::FindSubmit);
         if self.find.is_some() {
-            f = f.on_clear(Message::FindClose);
+            // Lower than the usual ones, as the field would grow with it
+            let end = button::custom(tinted("window-close-symbolic", 14, look.dim)).padding(3).class(look.flat(false, look.s));
+            f = f.trailing_icon(end.on_press(Message::FindClose).into());
         }
         vec![container(f).width((self.width * 0.36).clamp(150.0, 520.0)).into()]
     }

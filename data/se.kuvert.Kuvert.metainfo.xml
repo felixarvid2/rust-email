@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>se.kuvert.Kuvert</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Kuvert</name>
+  <summary>Read and write mail from Google and Microsoft</summary>
+  <summary xml:lang="sv">Läs och skriv mejl från Google och Microsoft</summary>
+  <developer id="se.kuvert"><name>Kuvert</name></developer>
+  <description>
+    <p>An e-mail program for the COSMIC desktop. All accounts are in one inbox, with mail from people by itself. A sent message can be taken back, and a message can be put off until later.</p>
+    <p xml:lang="sv">Ett e-postprogram för skrivbordet COSMIC. Alla konton ligger i en inkorg, med mejlen från människor för sig. Ett skickat mejl går att ångra, och ett mejl går att skjuta upp.</p>
+    <p>Trackers are stopped, and the program says when a sender is not who they claim to be. The AI agent of the computer can summarise, suggest replies and tidy, but never sends or deletes anything.</p>
+    <p xml:lang="sv">Spårning stoppas, och programmet säger till när en avsändare inte är den den utger sig för. Datorns AI-agent kan sammanfatta, föreslå svar och städa, men skickar eller raderar aldrig något.</p>
+  </description>
+  <launchable type="desktop-id">se.kuvert.Kuvert.desktop</launchable>
+  <url type="homepage">https://github.com/felixarvid2/rust-email</url>
+  <content_rating type="oars-1.1"/>
+  <provides><binary>kuvert</binary><mediatype>x-scheme-handler/mailto</mediatype></provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-22"/>
+  </releases>
+</component>

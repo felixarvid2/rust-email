@@ -21,6 +21,9 @@ pub enum Secrets {
 }
 
 fn explain(e: &oo7::Error) -> String {
+    if e.to_string().contains("dismissed") {
+        return tr("Nyckelringen är låst. Lås upp den för att läsa mejlen.", "The keyring is locked. Unlock it to read the mail.").into();
+    }
     format!(
         "{} ({e})",
         tr(
@@ -33,7 +36,7 @@ fn explain(e: &oo7::Error) -> String {
 impl Secrets {
     pub async fn open() -> Result<Self, String> {
         #[cfg(any(test, feature = "test-server"))]
-        if std::env::var_os("KUVERT_TEST_SERVER").is_some() || cfg!(test) {
+        if (std::env::var_os("KUVERT_TEST_SERVER").is_some() && std::env::var_os("KUVERT_TEST_KEYRING").is_none()) || cfg!(test) {
             return Ok(Self::Memory(std::sync::Arc::default()));
         }
         let ring = Keyring::new().await.map_err(|e| explain(&e))?;

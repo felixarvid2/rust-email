@@ -786,7 +786,7 @@ impl Sender {
         // An address without a name: what the computer is called is its own
         let me = ClientId::Ipv4(std::net::Ipv4Addr::LOCALHOST);
         let tls = TlsParameters::new(s.host.clone()).map_err(why)?;
-        let at_once = Some(tls.clone()).filter(|_| s.security == Security::Tls);
+        let at_once = (s.security == Security::Tls).then(|| tls.clone());
         let mut c = AsyncSmtpConnection::connect_tokio1((s.host.as_str(), s.port), Some(Duration::from_secs(90)), &me, at_once, None)
             .await
             .map_err(why)?;

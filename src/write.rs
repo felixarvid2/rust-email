@@ -40,6 +40,8 @@ pub enum WriteMessage {
     /// One of the suggested.
     Take(usize),
     Subject(String),
+    /// Tab, in one of the fields, or in the subject.
+    Next(Option<Field>),
     Body(text_editor::Action),
     MoreFields,
     From(i64),
@@ -59,7 +61,7 @@ pub enum WriteMessage {
     Queued(Result<i64, String>, Option<i64>),
     Close,
     Discard,
-    Ready(Draft, i64),
+    Ready(Box<Draft>, i64),
     /// The field for the agent.
     Agent,
     Wish(String),
@@ -264,7 +266,8 @@ impl App {
         let (head, account, own) = (l.m.head.clone(), l.m.account, self.own());
         let mut d = Draft::answer(kind, &head, &r.body.page.words(false, true), &own);
         d.body = self.signature(account);
-        let all: Vec<_> = r.body.attachments.iter().filter(|a| !a.inline).cloned().collect();
+        // Also those that stood in the text, as that is written anew
+        let all = r.body.attachments.clone();
         let Some(post) = self.post.clone().filter(|_| kind == Kind::Forward && !all.is_empty()) else {
             return self.edit(account, d, None);
         };
@@ -279,7 +282,7 @@ impl App {
                 }
                 (d, account)
             },
-            |(d, a)| say(WriteMessage::Ready(d, a)),
+            |(d, a)| say(WriteMessage::Ready(Box::new(d), a)),
         )
     }
 
@@ -326,7 +329,7 @@ impl App {
     #[allow(clippy::too_many_lines)]
     pub fn write_update(&mut self, m: WriteMessage) -> Task {
         if let WriteMessage::Ready(d, a) = m {
-            return self.edit(a, d, None);
+            return self.edit(a, *d, None);
         }
         let Some(w) = &mut self.writing else { return Task::none() };
         match m {
@@ -370,6 +373,15 @@ impl App {
             WriteMessage::Subject(s) => {
                 w.draft.subject = s;
                 self.changed()
+            }
+            WriteMessage::Next(f) => {
+                w.suggested.clear();
+                match f {
+                    Some(Field::To) if w.more => text_input::focus(Id::new("Cc")),
+                    Some(Field::Cc) => text_input::focus(Id::new("Bcc")),
+                    Some(_) => text_input::focus(subject_id()),
+                    None => to_body(),
+                }
             }
             WriteMessage::Body(a) => {
                 let edit = a.is_edit();
@@ -573,7 +585,7 @@ impl App {
             .align_y(Vertical::Center);
         let mut c = column::with_capacity(14).spacing(8);
         if self.accounts.len() > 1 {
-            c = c.push(labelled(look, tr("Från", "From"), self.from_field(look, w)));
+            c = c.push(labelled(look, tr("Från", "From"), self.sender_field(look, w)));
         }
         let mut to = row::with_capacity(2).push(who_field(look, w, Field::To)).spacing(6).align_y(Vertical::Center);
         if !w.more {
@@ -593,6 +605,8 @@ impl App {
         let subject = text_input::text_input("", w.draft.subject.as_str())
             .id(subject_id())
             .on_input(|s| say(WriteMessage::Subject(s)))
+            .on_submit(|_| say(WriteMessage::Next(None)))
+            .on_tab(say(WriteMessage::Next(None)))
             .width(Length::Fill);
         c = c.push(labelled(look, tr("Ämne", "Subject"), subject.into()));
         if w.agent {
@@ -633,7 +647,7 @@ impl App {
             .into()
     }
 
-    fn from_field(&self, look: Look, w: &Writing) -> Element<'_, Message> {
+    fn sender_field(&self, look: Look, w: &Writing) -> Element<'_, Message> {
         let Some(a) = self.account_of(w.account) else { return gap(1.0, 1.0) };
         let r = row::with_capacity(3)
             .push(dot(art::account_color(a.color), 10.0))
@@ -749,11 +763,13 @@ fn who_field(_: Look, w: &Writing, f: Field) -> Element<'_, Message> {
         Field::Bcc => (&w.draft.bcc, Id::new("Bcc")),
     };
     let first = w.field == f && !w.suggested.is_empty();
-    let mut t = text_input::text_input("", value.as_str()).id(id).on_input(move |s| say(WriteMessage::Who(f, s))).width(Length::Fill);
+    let mut t = text_input::text_input("", value.as_str())
+        .id(id)
+        .on_input(move |s| say(WriteMessage::Who(f, s)))
+        .on_tab(say(WriteMessage::Next(Some(f))))
+        .width(Length::Fill);
     // The first of the suggested is taken with Enter
-    if first {
-        t = t.on_submit(|_| say(WriteMessage::Take(0)));
-    }
+    t = t.on_submit(move |_| say(if first { WriteMessage::Take(0) } else { WriteMessage::Next(Some(f)) }));
     t.into()
 }
 

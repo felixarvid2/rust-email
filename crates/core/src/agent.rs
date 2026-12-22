@@ -69,6 +69,9 @@ impl Setup {
             _ if here => None,
             "anthropic" if base.is_empty() => Some("Anthropic".to_string()),
             _ if !server.is_empty() => Some(server.to_string()),
+            "openai" => Some("OpenAI".into()),
+            "openrouter" => Some("OpenRouter".into()),
+            "google" | "gemini" => Some("Google".into()),
             other => Some(other.to_string()),
         };
         Ok(Self {

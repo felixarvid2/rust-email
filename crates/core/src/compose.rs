@@ -77,7 +77,7 @@ impl Draft {
                 tr("Från", "From"),
                 h.from.full(),
                 tr("Datum", "Date"),
-                when::long(h.date),
+                when::full(h.date),
                 tr("Ämne", "Subject"),
                 h.subject,
                 tr("Till", "To"),
@@ -110,9 +110,9 @@ impl Draft {
             d.answers = h.message_id.clone();
             d.refs = h.refs.clone();
             d.quote_head = if sv() {
-                format!("Den {} skrev {}:", when::long(h.date), h.from.full())
+                format!("Den {} skrev {}:", when::full(h.date), h.from.full())
             } else {
-                format!("On {} {} wrote:", when::long(h.date), h.from.full())
+                format!("On {} {} wrote:", when::full(h.date), h.from.full())
             };
         }
         d.quote = words.trim().to_string();
@@ -177,6 +177,16 @@ impl Draft {
         }
         if self.body.trim().is_empty() && self.files.is_empty() && self.kind != Kind::Forward {
             v.push(tr("Mejlet är tomt.", "The message is empty.").into());
+        }
+        // Where the agent did not know, it leaves this for the user
+        if self.body.contains("[…]") || self.body.contains("[...]") {
+            v.push(
+                tr(
+                    "Det står […] kvar i mejlet, där något ska fyllas i.",
+                    "There is a […] left in the message, where something is to be filled in.",
+                )
+                .into(),
+            );
         }
         let seen: usize = self.people()[..2].iter().map(Vec::len).sum();
         if seen > 15 {
@@ -269,13 +279,7 @@ impl Draft {
                 s.push_str(&self.quote);
             } else {
                 for l in self.quote.lines() {
-                    s.push_str(if l.starts_with('>') {
-                        ">"
-                    } else if l.is_empty() {
-                        ">"
-                    } else {
-                        "> "
-                    });
+                    s.push_str(if l.starts_with('>') || l.is_empty() { ">" } else { "> " });
                     s.push_str(l);
                     s.push('\n');
                 }
@@ -431,6 +435,7 @@ mod tests {
         assert_eq!(d.doubts().len(), 1);
         d.body = "Hej".into();
         assert!(d.doubts().is_empty() && d.problem().is_none());
+        assert_eq!(Draft { body: "Ses vi […]?".into(), ..d.clone() }.doubts().len(), 1);
         d.to = (0..20).map(|n| format!("a{n}@b.se,")).collect();
         assert_eq!(d.doubts().len(), 1);
         d.to = "a@b.se, trasig".into();

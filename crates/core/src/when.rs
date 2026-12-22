@@ -65,6 +65,13 @@ pub fn long(t: i64) -> String {
     format!("{day} {}", clock(&z))
 }
 
+/// For those who read it another day: what is quoted, and the agent.
+pub fn full(t: i64) -> String {
+    let z = local(t);
+    let d = z.date();
+    format!("{} {} {} {}", d.day(), month(d), d.year(), clock(&z))
+}
+
 /// For a heading in the list.
 pub fn group(t: i64) -> &'static str {
     let (d, today) = (local(t).date(), Zoned::now().date());

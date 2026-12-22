@@ -1,0 +1,40 @@
+# Formatering, clippy och alla tester, vid varje push och pull request.
+name: kontroll
+
+on:
+  push:
+  pull_request:
+
+# Åtgärderna är låsta till commits, inte taggar, så att en flyttad tagg inte
+# kan ändra vad som körs.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  motorn:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: En riktig IMAP-server, och en låtsasagent
+        run: sudo apt-get update -q && sudo apt-get install -qy dovecot-imapd python3-websockets libssl-dev
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p kuvert-core --all-targets --features test-server -- -D warnings
+      - run: cargo test --locked -p kuvert-core --features test-server
+
+  appen:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Bibliotek och verktyg
+        run: sudo apt-get update -q && sudo apt-get install -qy libxkbcommon-dev libwayland-dev libssl-dev desktop-file-utils appstream
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - run: desktop-file-validate data/se.kuvert.Kuvert.desktop
+      - run: appstreamcli validate --no-net data/se.kuvert.Kuvert.metainfo.xml
+      - run: cargo clippy --locked -p kuvert --all-targets -- -D warnings
+      - run: cargo test --locked -p kuvert
