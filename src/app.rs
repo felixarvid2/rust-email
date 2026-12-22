@@ -125,7 +125,9 @@ pub enum Message {
     Teach(Category),
     /// An address, and the conversations that go to the spam with it.
     Block(String, Vec<i64>),
-    Blocked(String, Result<Vec<(i64, Op)>, String>),
+    /// Whether it was, and what was moved.
+    Blocked(String, Result<(bool, Vec<(i64, Op)>), String>),
+    Muted(Vec<i64>, Result<Vec<(i64, Op)>, String>),
     HideToast(u64),
     UndoToast,
     Tick,
@@ -180,6 +182,7 @@ pub enum Undo {
     Send(i64),
     Snooze(Vec<i64>),
     Block(String, Vec<(i64, Op)>),
+    Mute(Vec<i64>, Vec<(i64, Op)>),
     Tidied(crate::panel::Tidied),
     /// The text of the draft before the agent changed it.
     Draft(String),
@@ -961,18 +964,36 @@ impl App {
                 let shown = self.take_out(&threads);
                 let who = email.clone();
                 let work = move || {
-                    post.store.block(&who, true)?;
+                    // The address of somebody else, that was only borrowed:
+                    // the one who has it has done nothing wrong
+                    let borrowed = |id: &i64| {
+                        let m = post.store.message(*id).ok().flatten();
+                        m.is_some_and(|m| m.head.from.is(&who) && m.head.auth == kuvert_core::message::Auth::Fail)
+                    };
+                    let block = !ids.iter().any(borrowed);
+                    if block {
+                        post.store.block(&who, true)?;
+                    }
                     let v = post.store.move_to(&ids, Role::Junk, PATIENCE)?;
                     post.work(accounts);
-                    Ok(v)
+                    Ok((block, v))
                 };
                 Task::batch([shown, blocking(work, move |r| Message::Blocked(email, r))])
             }
             Message::Blocked(email, r) => {
-                let moves = match r {
+                let (block, moves) = match r {
                     Ok(v) => v,
                     Err(e) => return self.say(e),
                 };
+                if !block {
+                    let words = if sv() {
+                        format!("Mejlet kommer inte från {email}, så adressen blockeras inte. Det är flyttat till skräpposten.")
+                    } else {
+                        format!("The message is not from {email}, so the address is not blocked. It has been moved to the spam.")
+                    };
+                    let t = self.refresh();
+                    return Task::batch([t, self.toast(words, Some(Undo::Move(moves)), 10)]);
+                }
                 let words = if sv() {
                     format!("{email} är blockerad. Det som kommer därifrån hamnar i skräpposten.")
                 } else {
@@ -980,6 +1001,15 @@ impl App {
                 };
                 let t = self.refresh();
                 Task::batch([t, self.toast(words, Some(Undo::Block(email, moves)), 8)])
+            }
+            Message::Muted(ids, r) => {
+                let moves = match r {
+                    Ok(v) => v,
+                    Err(e) => return self.say(e),
+                };
+                let words = tr("Tystat: det som kommer till samtalet går till arkivet", "Muted: what comes to it goes to the archive");
+                let t = self.refresh();
+                Task::batch([t, self.toast(words.into(), Some(Undo::Mute(ids, moves)), 6)])
             }
             Message::HideToast(id) => {
                 self.toast = self.toast.take().filter(|t| t.id != id);
@@ -1130,6 +1160,16 @@ impl App {
                 let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
                 self.write_down(move || {
                     post.store.block(&email, false)?;
+                    post.store.undo(&moves)?;
+                    post.work(accounts);
+                    Ok(())
+                })
+            }
+            Undo::Mute(ids, moves) => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
+                self.write_down(move || {
+                    post.store.mute(&ids, false)?;
                     post.store.undo(&moves)?;
                     post.work(accounts);
                     Ok(())
@@ -1520,15 +1560,21 @@ impl App {
                 let Some(post) = self.post.clone() else { return Task::none() };
                 let on = !self.rows.iter().filter(|r| target.contains(&r.thread)).all(|r| r.muted);
                 let ids = self.messages_of(target);
-                let words = if on { tr("Tystat", "Muted") } else { tr("Inte tystat längre", "No longer muted") };
-                if on && here == Some(Role::Inbox) {
-                    return self.moving(target, words.into(), move |s, ids| {
-                        s.mute(ids, true)?;
-                        s.move_to(ids, Role::Archive, PATIENCE)
-                    });
+                if !on {
+                    let t = self.write_down(move || post.store.mute(&ids, false));
+                    return Task::batch([t, self.say(tr("Inte tystat längre", "No longer muted"))]);
                 }
-                let t = self.write_down(move || post.store.mute(&ids, on));
-                Task::batch([t, self.say(words)])
+                let accounts = self.accounts_of(target);
+                let inbox = here == Some(Role::Inbox);
+                let shown = if inbox { self.take_out(target) } else { Task::none() };
+                let all = ids.clone();
+                let work = move || {
+                    post.store.mute(&ids, true)?;
+                    let v = if inbox { post.store.move_to(&ids, Role::Archive, PATIENCE)? } else { vec![] };
+                    post.work(accounts);
+                    Ok(v)
+                };
+                Task::batch([shown, blocking(work, move |r| Message::Muted(all, r))])
             }
             Cmd::Block => match self.sender_of(target[0]) {
                 Some(e) => self.handle(Message::Block(e, target[..1].to_vec())),

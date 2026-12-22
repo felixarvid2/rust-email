@@ -697,7 +697,8 @@ impl App {
         if let Some(n) = self.notes(look, l, r) {
             c = c.push(n);
         }
-        if let Some(i) = &r.body.invitation {
+        // The user's own answer is said in words below
+        if let Some(i) = r.body.invitation.as_ref().filter(|i| l.m.role != Role::Sent || i.kind != calendar::Kind::Reply) {
             c = c.push(invitation(look, l, i, l.coming.or(r.coming)));
         }
         if r.body.encrypted {
@@ -974,7 +975,7 @@ fn invitation<'a>(look: Look, l: &'a Letter, i: &'a Invitation, coming: Option<c
             s.push_str(&if sv() {
                 format!(" · {n} bjudna, {yes} har tackat ja")
             } else {
-                format!(" · {n} invited, {yes} have accepted")
+                format!(" · {n} invited, {yes} accepted")
             });
         }
         c = c.push(small(s).class(color(look.dim)).wrapping(Wrapping::WordOrGlyph));

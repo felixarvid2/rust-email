@@ -807,7 +807,8 @@ fn is_beacon(url: &str) -> bool {
 /// page without scripts, forms and frames, and with rules that keep the
 /// browser from running or fetching anything.
 pub fn original(html: &str, title: &str, pictures: bool) -> String {
-    let html = if from_html(html).cut { "" } else { html };
+    // The cleaner takes four times as long for twice as many
+    let html = if html.matches('&').count() > 200_000 || from_html(html).cut { "" } else { html };
     let clean = ammonia::Builder::default()
         .add_tags(["style", "font", "center"])
         .rm_clean_content_tags(["style"])
