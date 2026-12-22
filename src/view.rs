@@ -75,7 +75,13 @@ impl App {
             return vec![];
         }
         let text = self.find.as_ref().map_or("", |f| f.text.as_str());
-        let hint = tr("Sök, till exempel från:anna har:bilaga", "Search, for example from:anna has:attachment");
+        let width = (self.width * 0.36).clamp(150.0, 520.0);
+        // Half an example helps nobody
+        let hint = if width < 380.0 {
+            tr("Sök", "Search")
+        } else {
+            tr("Sök, till exempel från:anna har:bilaga", "Search, for example from:anna has:attachment")
+        };
         let look = Look::now();
         let glass = container(tinted("system-search-symbolic", 16, look.dim)).padding([0, 4, 0, 10]);
         let mut f = text_input::text_input(hint, text)
@@ -89,7 +95,7 @@ impl App {
             let end = button::custom(tinted("window-close-symbolic", 14, look.dim)).padding(3).class(look.flat(false, look.s));
             f = f.trailing_icon(end.on_press(Message::FindClose).into());
         }
-        vec![container(f).width((self.width * 0.36).clamp(150.0, 520.0)).into()]
+        vec![container(f).width(width).into()]
     }
 
     pub fn header_right(&self) -> Vec<Element<'_, Message>> {
