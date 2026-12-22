@@ -310,7 +310,7 @@ impl App {
         let id = match self.open.as_ref().filter(|c| c.thread == thread && !c.letters.is_empty()) {
             Some(c) => c.answered(&own).map(|l| l.m.id),
             None => {
-                self.then = Some(kind);
+                self.then = Some((kind, thread));
                 return self.open_thread(thread);
             }
         };

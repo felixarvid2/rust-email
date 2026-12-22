@@ -117,7 +117,8 @@ impl Page {
                     let words = s.text.trim();
                     let bare = l.trim_start_matches("mailto:").trim_end_matches('/');
                     if !words.is_empty() && words.trim_end_matches('/') != bare {
-                        let link = format!("[{}]({})", words.replace(['[', ']'], ""), l.replace('(', "%28").replace(')', "%29"));
+                        let shown = if escape { words.to_string() } else { words.replace(['[', ']'], "") };
+                        let link = format!("[{shown}]({})", l.replace('(', "%28").replace(')', "%29"));
                         s.text = s.text.replacen(words, &link, 1);
                     }
                 }
@@ -295,7 +296,7 @@ fn plain_marks(s: &str) -> String {
         let first = l.len() - words.len() + digits;
         for (n, c) in l.char_indices() {
             let starts = n == first && if digits > 0 { matches!(c, '.' | ')') } else { matches!(c, '#' | '>' | '-' | '+' | '=') };
-            if starts || matches!(c, '\\' | '*' | '_' | '~' | '`' | '[' | ']' | '<') {
+            if starts || matches!(c, '\\' | '*' | '_' | '~' | '`' | '[' | ']' | '<' | '&') {
                 out.push('\\');
             }
             out.push(c);

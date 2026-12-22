@@ -1019,7 +1019,10 @@ impl Store {
         if let Some(n) = q.smaller {
             and.push(format!("m.size < {n}"));
         }
-        and.extend(q.outside.iter().map(|r| format!("f.role != {}", *r as i64)));
+        // Gmail has what is in the inbox among all the mail too
+        and.extend(q.outside.iter().map(|r| {
+            format!("NOT EXISTS(SELECT 1 FROM messages o JOIN folders g ON g.id = o.folder WHERE o.hash = m.hash AND o.account = m.account AND g.role = {})", *r as i64)
+        }));
         if let Some(t) = q.after {
             and.push(format!("m.date >= {t}"));
         }
@@ -2433,6 +2436,17 @@ mod tests {
         assert_eq!(v.len(), 3);
         assert_eq!(v[0], "Hej, det här är brev nummer 2.\n\n\nJa.");
         assert_eq!(s.written(a, "", 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_is_not_in_the_inbox() {
+        let (s, _, [inb, _, all, _]) = store();
+        let v = [arrived(1, "Bo <bo@b.se>", "Ett", "1", "", ""), arrived(2, "Bo <bo@b.se>", "Två", "2", "", "")];
+        s.arrived(inb, &v[..1]).unwrap();
+        s.arrived(all, &v).unwrap();
+        let mut f = Filter::new(View::Everywhere);
+        f.query = Query::parse("-i:inkorgen");
+        assert_eq!(s.list(&f).unwrap().iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), ["Två"]);
     }
 
     #[test]

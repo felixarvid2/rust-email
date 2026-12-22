@@ -40,6 +40,9 @@ pub struct Draft {
     pub subject: String,
     /// Markdown: **bold**, lists and links come out as such.
     pub body: String,
+    /// There are backslashes in it before what would else be taken for marks.
+    /// Otherwise a backslash is what the user has written, and nothing more.
+    pub escaped: bool,
     /// Who wrote what is answered, and when.
     pub quote_head: String,
     pub quote: String,
@@ -186,13 +189,15 @@ impl Draft {
         let mut refs = h.refs;
         let answers = refs.pop().unwrap_or_default();
         let [to, cc, bcc] = crate::message::addressed(raw);
+        let (words, escaped) = written(&body.page, body.has_html);
         Ok(Self {
             kind: if answers.is_empty() { Kind::New } else { Kind::Reply },
             to,
             cc,
             bcc,
             subject: h.subject,
-            body: written(&body.page, body.has_html),
+            body: words,
+            escaped,
             answers,
             refs,
             copy: copy.into(),
@@ -340,9 +345,9 @@ impl Draft {
     }
 
     fn plain(&self) -> String {
-        // A backslash before a mark is only there for the HTML
-        static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([\\*_~`\[\]<#>+=.)-])").expect("a rule"));
-        let mut s = ESCAPED.replace_all(self.body.trim_end(), "$1").into_owned();
+        static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([\\*_~`\[\]<&#>+=.)-])").expect("a rule"));
+        let body = self.body.trim_end();
+        let mut s = if self.escaped { ESCAPED.replace_all(body, "$1").into_owned() } else { body.to_string() };
         if !self.quote_head.is_empty() {
             s.push_str("\n\n");
             s.push_str(&self.quote_head);
@@ -365,7 +370,7 @@ impl Draft {
         let mut s = String::from(
             "<!doctype html><html><body style=\"font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:15px;line-height:1.5\">",
         );
-        s.push_str(&markdown(&self.body));
+        s.push_str(&markdown(&self.body, self.escaped));
         if !self.quote_head.is_empty() {
             let lines = |t: &str| escape(t).replace('\n', "<br>");
             s.push_str(&format!("<br><div class=\"gmail_quote\"><div>{}</div>", lines(&self.quote_head)));
@@ -391,23 +396,28 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// The words of a page to write on: as they are if they come out the same
-/// again when they are sent, and else with no more marks than do.
-fn written(p: &html::Page, marks: bool) -> String {
+/// The words of a page to write on, and whether some are escaped: with no
+/// more of that, and no fewer marks, than what comes out the same again when
+/// it is sent.
+fn written(p: &html::Page, marks: bool) -> (String, bool) {
     let as_is = p.words(false, true);
     // Two stars in a text without other marks are meant to be bold
     let tight = |s: &str| if marks { s.to_string() } else { s.replace("**", "") }.split_whitespace().collect::<String>();
     let want = tight(&as_is);
-    let same = |s: &String| tight(&html::from_html(&markdown(s)).words(false, true)) == want;
+    let same = |(s, escaped): &(String, bool)| tight(&html::from_html(&markdown(s, *escaped)).words(false, true)) == want;
     let first = if marks { p.markdown(true, false) } else { as_is.clone() };
-    let others = [(true, true), (false, true)].into_iter().map(|(m, e)| p.markdown(m && marks, e));
-    std::iter::once(first).chain(others).find(same).unwrap_or(as_is)
+    let others = [true, false].into_iter().filter(|m| marks || !m).map(|m| (p.markdown(m, true), true));
+    // Rather a mark too many than that the links are gone
+    let last = if marks { (p.markdown(true, true), true) } else { (as_is, false) };
+    std::iter::once((first, false)).chain(others).find(same).unwrap_or(last)
 }
 
 /// What is written, as HTML. HTML in it is only text, and line breaks stay.
-fn markdown(s: &str) -> String {
-    let mut skipped = 0;
-    let events = Parser::new_ext(s, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES).filter_map(|e| match e {
+fn markdown(s: &str, escaped: bool) -> String {
+    // One that nobody uses stands for the backslashes meanwhile
+    const SLASH: &str = "\u{f8f0}";
+    let (mut skipped, plain) = (0, if escaped { s.to_string() } else { s.replace('\\', SLASH) });
+    let events = Parser::new_ext(&plain, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES).filter_map(|e| match e {
         Event::Html(t) | Event::InlineHtml(t) => Some(Event::Text(t)),
         Event::SoftBreak => Some(Event::HardBreak),
         // A picture elsewhere would tell its owner who opened the message
@@ -424,7 +434,7 @@ fn markdown(s: &str) -> String {
     });
     let mut out = String::new();
     pulldown_cmark::html::push_html(&mut out, events);
-    out
+    if escaped { out } else { out.replace(SLASH, "\\") }
 }
 
 #[cfg(test)]
@@ -546,7 +556,7 @@ mod tests {
         assert_eq!(d.body, "## Hej\n\nLäs [avtalet](https://docs.example.com/d/a%28b%29) **nu** och *noga*.\n\n- ett\n\nhttps://a.example");
         assert_eq!(d.to, "bo@b.se, Eva, Kalle <kalle@c.se>");
         assert!(d.problem().unwrap().contains("Eva"));
-        let sent = markdown(&d.body);
+        let sent = markdown(&d.body, d.escaped);
         assert!(
             sent.contains("<a href=\"https://docs.example.com/d/a%28b%29\">avtalet</a> <strong>nu</strong> och <em>noga</em>"),
             "{sent}"
@@ -558,13 +568,28 @@ mod tests {
             ("<p><b>Tid:</b>14.00</p>", false),
             ("<p><b>Tid</b> 2*3*4</p>", true),
             ("<p>Anna &lt;a@b.se&gt; [x](y)</p>", false),
+            ("<p>&lt;b&gt; och &amp;amp;</p>", false),
+            ("<p>Se <a href=\"https://a.se/x\">[1]</a> och <b>nu</b></p>", true),
         ] {
             let d = Draft::from_server(format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{page}").as_bytes(), "x").unwrap();
-            let sent = markdown(&d.body);
+            let sent = markdown(&d.body, d.escaped);
             let words = |h: &str| html::from_html(h).words(false, true);
             assert_eq!(words(&sent), words(page), "{} {sent}", d.body);
             assert_eq!(sent.contains("<strong>"), bold, "{sent}");
-            assert_eq!(d.plain().trim().replace("**", ""), words(page));
+            if !page.contains("href") {
+                assert_eq!(d.plain().trim().replace("**", ""), words(page));
+            }
+            assert_eq!(sent.contains("href=\"https://a.se/x\""), page.contains("href"), "{sent}");
+        }
+        // The links stay, also when it does not come out quite the same
+        let nested = "<ol><li>ett<ol><li><a href=\"https://a.se/x\">två</a></li></ol></li><li>tre</li></ol>";
+        let d = Draft::from_server(format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{nested}").as_bytes(), "x").unwrap();
+        assert!(d.body.contains("](https://a.se/x)"), "{}", d.body);
+        // A backslash that the user writes is one
+        for typed in [r"\\server\share\x", r"C:\_arkiv\#1", r"^\d+\.\d$", r"`a\_b`"] {
+            let d = Draft { body: typed.into(), ..Draft::default() };
+            assert_eq!(d.plain().trim(), typed);
+            assert_eq!(html::from_html(&d.html()).words(false, true), typed.replace('`', ""));
         }
         // Not one that would lose its end, or that is locked
         let long = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{}", "<p>rad</p>".repeat(8000));

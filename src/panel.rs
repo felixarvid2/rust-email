@@ -39,6 +39,10 @@ pub enum PanelMessage {
     Agree,
     Decline,
     Text(u64, String),
+    /// The conversations that the numbers in the answer stand for.
+    Rows(u64, Vec<(i64, String, String)>),
+    /// One of those that somebody waits for an answer in.
+    Show(i64),
     Done(u64, Result<String, String>),
     Stop,
     Clear,
@@ -91,6 +95,43 @@ impl Style {
         }
         v
     }
+}
+
+/// What people have written in the last month, that the user has not
+/// answered: the last letter of each conversation.
+#[allow(clippy::type_complexity)]
+fn unanswered(store: &store::Store, account: Option<i64>, own: &[String]) -> Result<(Vec<Letter>, Vec<(i64, String, String)>), String> {
+    let mut f = store::Filter::new(View::Role(Role::Inbox));
+    (f.account, f.category, f.limit) = (account, Some(kuvert_core::message::Category::Main), 150);
+    let since = when::now() - 30 * 86_400;
+    let (mut letters, mut rows) = (vec![], vec![]);
+    for r in store.list(&f)?.into_iter().filter(|r| r.date > since) {
+        let Some(m) = store.thread(r.thread)?.pop() else { continue };
+        if m.head.auto || m.flags.answered || own.iter().any(|o| m.head.from.is(o)) {
+            continue;
+        }
+        // Those with large files take long to get
+        let raw = if m.size < 500_000 { store.body(m.id)? } else { None };
+        let text = raw.map_or(r.preview, |raw| kuvert_core::message::body(&raw).page.words_for_agent(false));
+        letters.push(Letter {
+            from: m.head.from.full(),
+            date: when::full(m.head.date),
+            subject: r.subject.clone(),
+            text,
+            ..Letter::default()
+        });
+        rows.push((r.thread, r.people, r.subject));
+        if rows.len() == TIDY {
+            break;
+        }
+    }
+    if rows.is_empty() {
+        return Err(tr("Allt är besvarat.", "Everything is answered.").into());
+    }
+    // The newest last: if it is too much, it is the oldest that is left out
+    letters.reverse();
+    rows.reverse();
+    Ok((letters, rows))
 }
 
 /// What was changed when a plan was carried out, to be able to go back.
@@ -264,6 +305,13 @@ impl App {
                 }
                 Task::none()
             }
+            PanelMessage::Rows(turn, rows) => {
+                if let Some(r) = self.panel.running.as_mut().filter(|r| r.turn == turn) {
+                    r.rows = rows;
+                }
+                Task::none()
+            }
+            PanelMessage::Show(thread) => self.open_thread(thread),
             PanelMessage::Done(turn, r) => self.answered(turn, r),
             PanelMessage::Stop => {
                 if let Some(s) = self.panel.running.as_mut().and_then(|r| r.stop.take()) {
@@ -376,6 +424,8 @@ impl App {
             }));
             let to = who(setup.provider.as_deref());
             let mut words = match (letters.0.len(), sv()) {
+                _ if task == Ask::Waiting && sv() => format!("Obesvarade mejl från den senaste månaden läses av {to}."),
+                _ if task == Ask::Waiting => format!("Unanswered messages from the last month are read by {to}."),
                 (0, true) => format!("Frågan går till {to}."),
                 (0, false) => format!("The question goes to {to}."),
                 (n, true) => format!("{} läses av {to}.", mails(n)),
@@ -398,16 +448,23 @@ impl App {
         let turn = self.panel.turn;
         let (stop, stopped) = oneshot::channel();
         self.panel.running = Some(Running { turn, task: task.clone(), place, rows: letters.1, text: String::new(), stop: Some(stop) });
-        let letters = letters.0;
+        let (mut letters, account, own) = (letters.0, self.account, self.own());
         cosmic::task::stream(cosmic::iced::stream::channel(
             100,
             async move |mut out: cosmic::iced::futures::channel::mpsc::Sender<cosmic::Action<Message>>| {
                 let made = tokio::task::spawn_blocking(move || {
+                    let mut rows = vec![];
+                    if let (Ask::Waiting, Some(p)) = (&task, &post) {
+                        (letters, rows) = unanswered(&p.store, account, &own)?;
+                    }
                     let style = post.zip(style).map(|(p, s)| s.letters(&p.store)).unwrap_or_default();
-                    ask::prompt(&task, &letters, &style, &setup.redactor()?).map(|p| (p, setup.url))
+                    ask::prompt(&task, &letters, &style, &setup.redactor()?).map(|p| (p, setup.url, rows))
                 });
                 let result = match made.await {
-                    Ok(Ok((prompt, url))) => {
+                    Ok(Ok((prompt, url, rows))) => {
+                        if !rows.is_empty() {
+                            let _ = out.send(cosmic::Action::App(say(PanelMessage::Rows(turn, rows)))).await;
+                        }
                         let (parts, mut coming) = mpsc::unbounded_channel();
                         let asked = acp::ask(&url, &secret, &prompt, parts, stopped);
                         tokio::pin!(asked);
@@ -429,42 +486,6 @@ impl App {
                 let _ = out.send(cosmic::Action::App(say(PanelMessage::Done(turn, result)))).await;
             },
         ))
-    }
-
-    /// What people have written in the last month, that the user has not
-    /// answered: the last letter of each conversation.
-    #[allow(clippy::type_complexity)]
-    fn unanswered(&self) -> Result<(Vec<Letter>, Vec<(i64, String, String)>), String> {
-        let store = &self.post.as_ref().ok_or("…")?.store;
-        let own = self.own();
-        let mut f = store::Filter::new(View::Role(Role::Inbox));
-        (f.account, f.category, f.limit) = (self.account, Some(kuvert_core::message::Category::Main), 150);
-        let since = when::now() - 30 * 86_400;
-        let (mut letters, mut rows) = (vec![], vec![]);
-        for r in store.list(&f)?.into_iter().filter(|r| r.date > since) {
-            let Some(m) = store.thread(r.thread)?.pop() else { continue };
-            if m.head.auto || m.flags.answered || own.iter().any(|o| m.head.from.is(o)) {
-                continue;
-            }
-            // Those with large files take long to get, and are waited for here
-            let raw = if m.size < 500_000 { store.body(m.id)? } else { None };
-            let text = raw.map_or(r.preview, |raw| kuvert_core::message::body(&raw).page.words_for_agent(false));
-            letters.push(Letter {
-                from: m.head.from.full(),
-                date: when::full(m.head.date),
-                subject: r.subject.clone(),
-                text,
-                ..Letter::default()
-            });
-            rows.push((r.thread, r.people, r.subject));
-            if rows.len() == TIDY {
-                break;
-            }
-        }
-        if rows.is_empty() {
-            return Err(tr("Allt är besvarat.", "Everything is answered.").into());
-        }
-        Ok((letters, rows))
     }
 
     /// Whose letters to look for, when what is written is to sound like the user.
@@ -505,7 +526,8 @@ impl App {
             return Ok((vec![l], vec![]));
         }
         if matches!(task, Ask::Waiting) {
-            return self.unanswered();
+            // They are looked for later: it takes a while
+            return none;
         }
         if matches!(task, Ask::Brief | Ask::Sort) || self.open.is_none() {
             let store = &self.post.as_ref().ok_or("…")?.store;
@@ -957,7 +979,7 @@ fn said(look: Look, i: usize, s: &Said) -> Element<'_, Message> {
                     .spacing(1)
                     .width(Length::Fill);
                 let b = button::custom(words).padding([8, 10]).width(Length::Fill).class(look.flat(false, look.m));
-                c = c.push(b.on_press(Message::Open(*thread)));
+                c = c.push(b.on_press(say(PanelMessage::Show(*thread))));
             }
             container(c).padding(4).width(Length::Fill).class(look.framed(look.raised()[0], look.m + 2.0, look.line, 1.0)).into()
         }

@@ -102,6 +102,7 @@ pub enum DialogMessage {
 pub enum Setting {
     Undo(u32),
     Split(bool),
+    Dense(bool),
     Letters(bool),
     Notify(bool),
     Background(bool),
@@ -214,6 +215,7 @@ impl App {
                 match s {
                     Setting::Undo(n) => c.undo_seconds = n,
                     Setting::Split(on) => c.split = on,
+                    Setting::Dense(on) => c.dense = on,
                     Setting::Letters(on) => c.letter_keys = on,
                     Setting::Notify(on) => c.notify = on,
                     Setting::Background(on) => {
@@ -812,6 +814,12 @@ impl App {
             ),
             c.split,
             Setting::Split,
+        ));
+        all = all.push(on(
+            tr("Tätare lista", "A denser list"),
+            tr("Avsändare och ämne, men inte början av mejlet.", "The sender and the subject, without the first words."),
+            c.dense,
+            Setting::Dense,
         ));
         let mut undo = row::with_capacity(5).spacing(2);
         for n in [0, 5, 10, 20, 30] {

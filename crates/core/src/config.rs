@@ -67,6 +67,8 @@ pub struct Config {
     pub undo_seconds: u32,
     /// Important, notices and newsletters apart in the inbox.
     pub split: bool,
+    /// Two rows for each conversation in the list, and not three.
+    pub dense: bool,
     /// Single letters do things, as in Gmail.
     pub letter_keys: bool,
     pub notify: bool,
@@ -101,6 +103,7 @@ impl Default for Config {
             background: true,
             background_told: false,
             text_size: 100,
+            dense: false,
             pictures_from: vec![],
             no_smtp: vec![],
             agent_reader: None,

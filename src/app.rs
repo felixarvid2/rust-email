@@ -254,7 +254,7 @@ pub struct App {
     pub hover: Option<i64>,
     pub open: Option<Conversation>,
     /// To be done when the conversation is there.
-    pub then: Option<compose::Kind>,
+    pub then: Option<(compose::Kind, i64)>,
     /// A draft on the server that is being fetched, to be opened.
     pub going_on: Option<i64>,
     pub writing: Option<Writing>,
@@ -602,6 +602,7 @@ impl App {
         if f.turn == self.turn {
             (self.rows, self.saved, self.loaded) = (f.rows, f.saved, true);
             self.chosen.retain(|t| self.rows.iter().any(|r| r.thread == *t));
+            self.menu.take_if(|m| matches!(m, Menu::Row(t) if !self.rows.iter().any(|r| r.thread == *t)));
         }
         if self.accounts.is_empty() {
             (self.open, self.writing) = (None, None);
@@ -649,6 +650,7 @@ impl App {
         let at = self.rows.iter().position(|r| threads.contains(&r.thread));
         self.rows.retain(|r| !threads.contains(&r.thread));
         self.chosen.clear();
+        self.menu.take_if(|m| matches!(m, Menu::Row(t) if threads.contains(t)));
         let next = at.and_then(|i| self.rows.get(i).or(self.rows.last())).map(|r| r.thread);
         let was_open = self.open.as_ref().is_some_and(|c| threads.contains(&c.thread));
         if self.cursor.is_some_and(|c| threads.contains(&c)) || was_open {
@@ -748,12 +750,13 @@ impl App {
 
     /// Scrolls so that the line of the cursor is seen.
     fn show_cursor(&self) -> Task {
-        let Some(y) = self.cursor.and_then(|c| view::place_of(&self.rows, c)) else { return Task::none() };
+        let height = view::row_height(self.config.dense);
+        let Some(y) = self.cursor.and_then(|c| view::place_of(&self.rows, c, height)) else { return Task::none() };
         let (top, seen, _) = self.scrolled;
         let to = if y < top {
             y
-        } else if y + view::ROW > top + seen {
-            y + view::ROW - seen
+        } else if y + height > top + seen {
+            y + height - seen
         } else {
             return Task::none();
         };
@@ -1737,12 +1740,12 @@ impl App {
         match s {
             // What it is there already
             Spot::Do(Cmd::ToInbox) if self.place == INBOX && self.find.is_none() => Task::none(),
-            Spot::Do(Cmd::Spam) if self.place == Place::Mail(View::Role(Role::Junk)) => Task::none(),
-            Spot::Do(Cmd::Delete) if self.place == Place::Mail(View::Role(Role::Trash)) => Task::none(),
+            Spot::Do(Cmd::Spam) if self.place == Place::Mail(View::Role(Role::Junk)) && self.find.is_none() => Task::none(),
+            Spot::Do(Cmd::Delete) if self.place == Place::Mail(View::Role(Role::Trash)) && self.find.is_none() => Task::none(),
             // It would take the star away from one that has it
             Spot::Do(Cmd::Star) => self.mark(all, true, true),
             Spot::Do(c) => self.run_on(c, all),
-            Spot::Folder(id) if self.place == Place::Mail(View::Folder(id)) => Task::none(),
+            Spot::Folder(id) if self.place == Place::Mail(View::Folder(id)) && self.find.is_none() => Task::none(),
             Spot::Folder(id) => {
                 let Some(f) = self.folders.iter().find(|f| f.id == id) else { return Task::none() };
                 if self.accounts_of(all).iter().any(|a| *a != f.account) {

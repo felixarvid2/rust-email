@@ -19,13 +19,17 @@ use crate::style::{Look, act, alpha, color, dot, fill, gap, icon_button, line, m
 
 /// Under this only one thing at a time has room.
 pub const NARROW: f32 = 860.0;
-pub const ROW: f32 = 82.0;
+/// How high a conversation in the list is.
+pub fn row_height(dense: bool) -> f32 {
+    if dense { 60.0 } else { 82.0 }
+}
+
 const HEAD: f32 = 32.0;
 const SIDEBAR: f32 = 228.0;
 const PANEL: f32 = 372.0;
 
 /// How far down in the list a conversation is.
-pub fn place_of(rows: &[Row], thread: i64) -> Option<f32> {
+pub fn place_of(rows: &[Row], thread: i64, height: f32) -> Option<f32> {
     let (mut y, mut group) = (0.0, "");
     for r in rows {
         let g = when::group(r.date);
@@ -36,7 +40,7 @@ pub fn place_of(rows: &[Row], thread: i64) -> Option<f32> {
         if r.thread == thread {
             return Some(y);
         }
-        y += ROW;
+        y += height;
     }
     None
 }
@@ -510,15 +514,21 @@ impl App {
         if r.starred {
             second = second.push(tinted("kuvert:starred", 15, look.warn));
         }
+        let dense = self.config.dense;
         let mut third = row::with_capacity(2).spacing(7).align_y(Vertical::Center);
         if self.accounts.len() > 1
             && self.account.is_none()
             && let Some(a) = self.account_of(r.account)
         {
-            third = third.push(dot(art::account_color(a.color), 7.0));
+            let mark = dot(art::account_color(a.color), 7.0);
+            if dense {
+                second = second.push(mark);
+            } else {
+                third = third.push(mark);
+            }
         }
         third = third.push(small(r.preview.as_str()).size(12.5).class(color(look.dim)).width(Length::Fill));
-        let words = column::with_capacity(3).push(first).push(second).push(third).spacing(2).width(Length::Fill);
+        let words = column::with_capacity(3).push(first).push(second).push_maybe((!dense).then_some(third)).spacing(2).width(Length::Fill);
         let unread = container(gap(3.0, 30.0)).class(look.plate(if r.unread { look.accent } else { Color::TRANSPARENT }, 1.5));
         let all = row::with_capacity(3).push(unread).push(face).push(words).spacing(9).align_y(Vertical::Center).height(Length::Fill);
         let on = open || chosen;
@@ -530,7 +540,12 @@ impl App {
         } else {
             look.flat(false, look.m)
         };
-        let b = button::custom(all).padding([6, 10, 6, 4]).width(Length::Fill).height(ROW).class(class).on_press(Message::Open(r.thread));
+        let b = button::custom(all)
+            .padding([6, 10, 6, 4])
+            .width(Length::Fill)
+            .height(row_height(self.config.dense))
+            .class(class)
+            .on_press(Message::Open(r.thread));
         let menu = Menu::Row(r.thread);
         let b = mouse_area(b)
             .on_enter(Message::Hover(r.thread, true))
@@ -591,9 +606,12 @@ impl App {
         if !many {
             all.push(Cmd::Block);
         }
+        // As it is decided when it is done: for all of them
+        let acted = self.rows.iter().filter(|o| if many { self.chosen.contains(&o.thread) } else { o.thread == r.thread });
+        let (starred, muted) = (acted.clone().all(|o| o.starred), acted.clone().all(|o| o.muted));
         let words = |c| match c {
-            Cmd::Star if r.starred => tr("Ta bort stjärnan", "Remove the star"),
-            Cmd::Mute if r.muted => tr("Sluta tysta samtalet", "Unmute the conversation"),
+            Cmd::Star if starred => tr("Ta bort stjärnan", "Remove the star"),
+            Cmd::Mute if muted => tr("Sluta tysta samtalet", "Unmute the conversation"),
             c => c.title(),
         };
         let mut items: Vec<_> = all.into_iter().map(|c| (c.icon(), words(c).to_string(), Message::DoTo(c, r.thread))).collect();
@@ -795,10 +813,11 @@ mod tests {
             muted: false,
         };
         let now = when::now();
+        let row_h = row_height(true);
         let rows = [row(1, now), row(2, now), row(3, now - 400 * 86400)];
-        assert_eq!(place_of(&rows, 1), Some(HEAD));
-        assert_eq!(place_of(&rows, 2), Some(HEAD + ROW));
-        assert_eq!(place_of(&rows, 3), Some(2.0 * HEAD + 2.0 * ROW));
-        assert_eq!(place_of(&rows, 4), None);
+        assert_eq!(place_of(&rows, 1, row_h), Some(HEAD));
+        assert_eq!(place_of(&rows, 2, row_h), Some(HEAD + row_h));
+        assert_eq!(place_of(&rows, 3, row_h), Some(2.0 * HEAD + 2.0 * row_h));
+        assert_eq!(place_of(&rows, 4, row_h), None);
     }
 }

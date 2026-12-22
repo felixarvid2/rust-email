@@ -266,7 +266,7 @@ impl App {
             .map(|l| l.m.id)
             .collect();
         tasks.extend(trusted.into_iter().map(|id| message(say(ReaderMessage::Pictures(id)))));
-        if first && let Some(kind) = self.then.take() {
+        if first && let Some((kind, _)) = self.then.take_if(|(_, t)| *t == thread) {
             tasks.push(self.answer(kind, thread));
         }
         Task::batch(tasks)
