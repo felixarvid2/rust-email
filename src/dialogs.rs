@@ -48,7 +48,8 @@ pub struct Always {
     pub account: i64,
     pub email: String,
     pub on: bool,
-    pub was: bool,
+    /// The folder it goes to already.
+    pub was: Option<i64>,
 }
 
 /// One of them, and what the user has done about it just now. It stays where
@@ -57,7 +58,8 @@ pub struct List {
     of: Subscription,
     asked: bool,
     left: bool,
-    pub thrown: bool,
+    /// What was done to throw them away, to know it by if it is undone.
+    thrown: Option<Vec<i64>>,
 }
 
 /// An account whose name and signature are being changed.
@@ -93,6 +95,7 @@ pub enum DialogMessage {
     Leave(i64),
     HasLeft(i64, Result<(), String>),
     ThrowAll(i64),
+    Thrown(i64, String, Result<Vec<(i64, store::Op)>, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +239,14 @@ impl App {
             }
             DialogMessage::EditDone => {
                 let Some(Dialog::Settings(e)) = self.dialog() else { return Task::none() };
+                let aliases = e.as_ref().map(|e| e.account.aliases.clone()).unwrap_or_default();
+                let all = kuvert_core::address::parse_list(&aliases);
+                if let Some(bad) = all.iter().find(|a| !kuvert_core::address::valid(&a.email)) {
+                    let words =
+                        tr("Det här är ingen adress. Skriv komma mellan adresserna:", "This is no address. Write a comma between them:");
+                    let words = format!("{words} {}", if bad.email.is_empty() { &bad.name } else { &bad.email });
+                    return self.say(words);
+                }
                 let (Some(e), Some(post)) = (e.take(), self.post.clone()) else { return Task::none() };
                 let mut a = e.account;
                 a.signature = e.signature.text().trim_end().to_string();
@@ -291,6 +302,14 @@ impl App {
                 self.look_up();
                 r.map_or_else(|e| self.say(e), |()| Task::none())
             }
+            DialogMessage::Thrown(id, words, result) => {
+                if let (Some(Dialog::Lists(Some(all))), Ok(v)) = (self.dialog(), &result)
+                    && let Some(l) = all.iter_mut().find(|l| l.of.newest.id == id && !v.is_empty())
+                {
+                    l.thrown = Some(v.iter().map(|(n, _)| *n).collect());
+                }
+                self.handle(Message::Moved { words, result })
+            }
             DialogMessage::Unblock(s) => {
                 let r = self.post.as_ref().map_or(Ok(()), |p| p.store.block(&s, false));
                 self.look_up();
@@ -323,7 +342,7 @@ impl App {
         };
         let id = match m {
             DialogMessage::Lists(Ok(v)) => {
-                *all = Some(v.into_iter().map(|of| List { of, asked: false, left: false, thrown: false }).collect());
+                *all = Some(v.into_iter().map(|of| List { of, asked: false, left: false, thrown: None }).collect());
                 return Task::none();
             }
             DialogMessage::Lists(Err(e)) => return self.say(e),
@@ -351,7 +370,6 @@ impl App {
                 r.map_or_else(|e| self.say(e), |()| Task::none())
             }
             _ => {
-                l.thrown = true;
                 let m = l.of.newest.clone();
                 let Some(post) = self.post.clone() else { return Task::none() };
                 let words = format!("{}: {}", tr("Till papperskorgen", "To the trash"), m.head.from.short());
@@ -362,16 +380,18 @@ impl App {
                         post.work([m.account]);
                         r
                     },
-                    move |result| Message::Moved { words, result },
+                    move |r| say(DialogMessage::Thrown(id, words, r)),
                 )
             }
         }
     }
 
     /// What was thrown away from the list has come back.
-    pub fn thrown_back(&mut self) {
+    pub fn thrown_back(&mut self, undone: &[(i64, store::Op)]) {
         if let Some(Dialog::Lists(Some(all))) = self.dialog() {
-            all.iter_mut().for_each(|l| l.thrown = false);
+            for l in all {
+                l.thrown.take_if(|t| t.iter().any(|n| undone.iter().any(|(u, _)| u == n)));
+            }
         }
     }
 
@@ -394,7 +414,7 @@ impl App {
             let (m, from) = (&s.newest, &s.newest.head.from);
             let all = kuvert_core::mails(usize::try_from(s.count).unwrap_or(0));
             let counted = match (s.unread, sv()) {
-                _ if l.thrown => tr("I papperskorgen", "In the trash").into(),
+                _ if l.thrown.is_some() => tr("I papperskorgen", "In the trash").into(),
                 (0, true) => format!("{all}, {}", if s.count == 1 { "läst" } else { "alla lästa" }),
                 (0, false) => format!("{all}, {}", if s.count == 1 { "read" } else { "all read" }),
                 (n, true) => format!("{all}, {n} {}", if n == 1 { "oläst" } else { "olästa" }),
@@ -410,7 +430,7 @@ impl App {
             } else {
                 act(look, None, tr("Avanmäl", "Unsubscribe"), false, Some(say(DialogMessage::Leave(m.id))))
             };
-            let bin = (!l.thrown).then(|| say(DialogMessage::ThrowAll(m.id)));
+            let bin = l.thrown.is_none().then(|| say(DialogMessage::ThrowAll(m.id)));
             let throw = tr("Kasta alla från avsändaren", "Throw away all from the sender");
             let r = row::with_capacity(4)
                 .push(art::face(look, &from.name, &from.email, 34.0))
@@ -480,16 +500,18 @@ impl App {
         if let Some(url) = u.one_click.clone().filter(|_| sure) {
             return future(async move { Message::Reader(ReaderMessage::Unsubscribed(remote::unsubscribe(&url).await)) });
         }
-        if let (Some(d), Some(a), Some(post)) =
+        if let (Some(mut d), Some(a), Some(post)) =
             (u.mail.as_deref().and_then(Draft::leave), self.account_of(m.account).cloned(), self.post.clone())
         {
+            // The list only knows the address that it writes to
+            d.from = a.reached(&m.head);
             if !sure {
                 // The user sees it first, and sends it or not
                 return self.edit(a.id, d, None);
             }
             return blocking(
                 move || {
-                    let built = d.build(&a.address())?;
+                    let built = d.build(&a.address_of(&d.from))?;
                     post.store.send(a.id, &d, &built, when::now())?;
                     post.work([a.id]);
                     Ok(())

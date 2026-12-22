@@ -351,6 +351,7 @@ CREATE TABLE muted(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCAD
 CREATE TABLE awaits(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, message_id TEXT NOT NULL, at INTEGER NOT NULL, subject TEXT, PRIMARY KEY(account, message_id)) WITHOUT ROWID;
 CREATE TABLE templates(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, body TEXT NOT NULL);
 CREATE TABLE rules(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, email TEXT NOT NULL COLLATE NOCASE, folder INTEGER NOT NULL REFERENCES folders ON DELETE CASCADE, since INTEGER NOT NULL, PRIMARY KEY(account, email)) WITHOUT ROWID;
+CREATE TABLE sorted(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, hash TEXT NOT NULL, PRIMARY KEY(account, hash)) WITHOUT ROWID;
 CREATE TABLE replies(uid TEXT PRIMARY KEY, answer INTEGER NOT NULL) WITHOUT ROWID;
 ALTER TABLE ops ADD COLUMN begun INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outbox ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
@@ -370,6 +371,9 @@ PRAGMA user_version = 2;
 /// Drafts have files from messages, that are to be found also when the server
 /// has no such message any more.
 const ORPHANS: &str = "DELETE FROM bodies WHERE hash NOT IN (SELECT hash FROM messages UNION SELECT COALESCE(json_extract(draft, '$.source'), '') FROM drafts UNION SELECT COALESCE(json_extract(draft, '$.source'), '') FROM outbox)";
+
+/// So far back the newsletters are counted.
+const HALF_A_YEAR: i64 = 183 * 86_400;
 
 /// What is waiting for the user to log in again, to go the other way.
 pub const NO_SMTP: &str = "no-smtp";
@@ -788,7 +792,10 @@ impl Store {
                     .filter(|_| (first || only_archived) && head.auth != message::Auth::Fail);
                 if is("SELECT 1 FROM senders WHERE email = ?1 AND blocked = 1", &[&head.from.email])? {
                     away.push((id, Role::Junk));
-                } else if let Some(to) = ruled {
+                } else if let Some(to) = ruled
+                    // Once: whoever puts it back in the inbox wants it there
+                    && t.execute("INSERT OR IGNORE INTO sorted(account, hash) VALUES(?1, ?2)", params![account, hash]).map_err(e)? == 1
+                {
                     sorted.push((id, to));
                 } else if is("SELECT 1 FROM muted WHERE account = ?1 AND thread = ?2", &[&account, &thread])? {
                     away.push((id, Role::Archive));
@@ -1009,6 +1016,10 @@ impl Store {
         if let Some(n) = q.larger {
             and.push(format!("m.size >= {n}"));
         }
+        if let Some(n) = q.smaller {
+            and.push(format!("m.size < {n}"));
+        }
+        and.extend(q.outside.iter().map(|r| format!("f.role != {}", *r as i64)));
         if let Some(t) = q.after {
             and.push(format!("m.date >= {t}"));
         }
@@ -1587,7 +1598,7 @@ impl Store {
             let mut q = c
                 .prepare(&format!("SELECT id, COUNT(*), SUM(NOT seen), MAX(date) FROM (SELECT m.id, m.account, m.from_email, m.seen, m.date FROM messages m JOIN folders f ON f.id = m.folder WHERE m.category = ?1 AND m.date > ?2 AND f.role NOT IN (1, 3, 4, 5) AND {NOT_THROWN} GROUP BY m.account, m.hash) GROUP BY account, from_email"))
                 .map_err(e)?;
-            let since = when::now() - 183 * 86_400;
+            let since = when::now() - HALF_A_YEAR;
             let v = q.query_map(params![Category::News.number(), since], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]));
             v.map_err(e)?.collect::<Result<_, _>>().map_err(e)?
         };
@@ -1601,14 +1612,15 @@ impl Store {
         Ok(all)
     }
 
-    /// All newsletters from there that are not thrown away yet.
+    /// The newsletters from there that `subscriptions` counted.
     /// One of each: Gmail takes away the others itself.
     pub fn letters_from(&self, account: i64, email: &str) -> R<Vec<i64>> {
+        let since = when::now() - HALF_A_YEAR;
         let c = self.r();
         let mut q = c
-            .prepare(&format!("SELECT m.id, MIN(f.role) FROM messages m JOIN folders f ON f.id = m.folder WHERE m.account = ?1 AND m.from_email = ?2 AND m.category = ?3 AND m.starred = 0 AND f.role NOT IN (1, 3, 4, 5) AND {NOT_THROWN} GROUP BY m.hash"))
+            .prepare(&format!("SELECT m.id, MIN(f.role) FROM messages m JOIN folders f ON f.id = m.folder WHERE m.account = ?1 AND m.from_email = ?2 AND m.category = ?3 AND m.date > ?4 AND m.starred = 0 AND f.role NOT IN (1, 3, 4, 5) AND {NOT_THROWN} GROUP BY m.hash"))
             .map_err(e)?;
-        let v = q.query_map(params![account, email, Category::News.number()], |r| r.get(0));
+        let v = q.query_map(params![account, email.to_lowercase(), Category::News.number(), since], |r| r.get(0));
         v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
@@ -1630,20 +1642,26 @@ impl Store {
     /// What the user has written before, without what was quoted: first to the
     /// same person, and then the newest.
     pub fn written(&self, account: i64, to: &str, most: usize) -> R<Vec<String>> {
-        let c = self.r();
-        let mut q = c
-            .prepare("SELECT b.raw FROM (SELECT m.hash, m.head, m.date FROM messages m JOIN folders f ON f.id = m.folder WHERE f.role = 1 AND m.account = ?1 AND m.size < 2000000 ORDER BY m.date DESC LIMIT 400) m JOIN bodies b ON b.hash = m.hash ORDER BY json_extract(m.head, '$.to[0].email') = ?2 COLLATE NOCASE DESC, m.date DESC LIMIT 30")
-            .map_err(e)?;
-        let all = q.query_map(params![account, to], |r| r.get::<_, Vec<u8>>(0)).map_err(e)?;
+        let ids: Vec<i64> = {
+            let c = self.r();
+            let mut q = c
+                .prepare("SELECT id FROM (SELECT m.id, m.hash, m.head, m.date FROM messages m JOIN folders f ON f.id = m.folder WHERE f.role = 1 AND m.account = ?1 AND m.worded = 1 AND m.size < 2000000 ORDER BY m.date DESC LIMIT 400) ORDER BY json_extract(head, '$.to[0].email') = ?2 COLLATE NOCASE DESC, date DESC LIMIT 30")
+                .map_err(e)?;
+            let v = q.query_map(params![account, to], |r| r.get(0)).map_err(e)?;
+            v.collect::<Result<_, _>>().map_err(e)?
+        };
         let mut v: Vec<String> = vec![];
-        for raw in all {
-            let words = message::body(&raw.map_err(e)?).page.words(false, false);
+        for id in ids {
+            if v.len() == most {
+                break;
+            }
+            let Some(raw) = self.body(id)? else { continue };
+            // Answers written between the lines have the words of others there
+            let words = message::body(&raw).page.words(false, false);
+            let words = words.lines().filter(|l| !l.trim_start().starts_with('>')).collect::<Vec<_>>().join("\n").trim().to_string();
             // "Ok" says nothing of how somebody writes
             if words.len() > 25 && !v.contains(&words) {
                 v.push(words);
-            }
-            if v.len() == most {
-                break;
             }
         }
         Ok(v)
@@ -1964,8 +1982,8 @@ mod tests {
         let (s, a, [inb, _, all, trash]) = store();
         let list = "List-Unsubscribe: <https://b.se/x>\r\nList-ID: <x.b.se>\r\n";
         let v = [
-            arrived(1, "Rea <rea@b.se>", "Ett", "1", "", list),
-            arrived(2, "Rea <rea@b.se>", "Två", "2", "", list),
+            arrived(1, "Rea <Rea@B.se>", "Ett", "1", "", list),
+            arrived(2, "Rea <Rea@B.se>", "Två", "2", "", list),
             arrived(3, "Blad <blad@c.se>", "Tre", "3", "", list),
             arrived(4, "Eva <eva@d.se>", "Fyra", "4", "", ""),
         ];
@@ -1975,11 +1993,11 @@ mod tests {
         s.c().execute("UPDATE messages SET date = ?1 + uid", [when::now() - 1000]).unwrap();
         let got = s.subscriptions().unwrap();
         let said: Vec<_> = got.iter().map(|x| (x.newest.head.from.email.as_str(), x.count, x.unread)).collect();
-        assert_eq!(said, [("rea@b.se", 2, 2), ("blad@c.se", 1, 0)]);
+        assert_eq!(said, [("Rea@B.se", 2, 2), ("blad@c.se", 1, 0)]);
         assert_eq!(got[0].newest.head.subject, "Två");
         // One with a star stays
         s.mark(&ids[..1], true, true).unwrap();
-        let undo = s.move_to(&s.letters_from(a, "rea@b.se").unwrap(), Role::Trash, 6).unwrap();
+        let undo = s.move_to(&s.letters_from(a, "Rea@B.se").unwrap(), Role::Trash, 6).unwrap();
         let here = |f: i64| s.c().query_row("SELECT COUNT(*) FROM messages WHERE folder = ?1", [f], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!((here(inb), here(trash)), (3, 1));
         assert_eq!(s.subscriptions().unwrap()[0].count, 1);
@@ -2395,13 +2413,15 @@ mod tests {
             let words = if n == 4 {
                 "Ok".into()
             } else {
-                format!("Hej, det här är brev nummer {n}.\r\n\r\nDen 1 maj 2026 skrev Bo:\r\n> gammalt")
+                format!(
+                    "Hej, det här är brev nummer {n}.\r\n\r\n> HEMLIGT från Bo?\r\n\r\nJa.\r\n\r\nDen 1 maj 2026 skrev Bo:\r\n> gammalt"
+                )
             };
             s.set_body(id, format!("Subject: nr {n}\r\n\r\n{words}\r\n").as_bytes()).unwrap();
         }
         let v = s.written(a, "ANNA@b.se", 5).unwrap();
         assert_eq!(v.len(), 3);
-        assert_eq!(v[0], "Hej, det här är brev nummer 2.");
+        assert_eq!(v[0], "Hej, det här är brev nummer 2.\n\n\nJa.");
         assert_eq!(s.written(a, "", 1).unwrap().len(), 1);
     }
 
@@ -2422,6 +2442,13 @@ mod tests {
         assert_eq!(told.len(), 2);
         assert_eq!(s.list(&Filter::new(View::Folder(all))).unwrap()[0].subject, "nr 2");
         assert_eq!(s.rules().unwrap(), [(a, "Bo@bosse.se".to_string(), all)]);
+        // Put back in another program, it stays
+        let mut again = get(2, "Bo <bo@bosse.se>", "");
+        s.c().execute("DELETE FROM ops", []).unwrap();
+        s.arrived(all, std::slice::from_ref(&again)).unwrap();
+        again.uid = 20;
+        s.arrived(inb, &[again]).unwrap();
+        assert!(inbox(&s).iter().any(|r| r.subject == "nr 2"));
         s.set_rule(a, "bo@bosse.se", None).unwrap();
         assert_eq!(s.arrived(inb, &[get(4, "Bo <bo@bosse.se>", "")]).unwrap().len(), 1);
     }

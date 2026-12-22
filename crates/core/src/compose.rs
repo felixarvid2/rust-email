@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::address::{Address, parse_list, valid, write_list};
 use crate::message::Head;
-use crate::{files, links, secrets, sv, tr, when};
+use crate::{files, html, links, secrets, sv, tr, when};
 
 /// What both providers take, before it grows by a third on the way.
 pub const MAX_FILES: u64 = 20_000_000;
@@ -192,7 +192,7 @@ impl Draft {
             cc,
             bcc,
             subject: h.subject,
-            body: if body.has_html { body.page.markdown() } else { body.page.words(false, true) },
+            body: written(&body.page, body.has_html),
             answers,
             refs,
             copy: copy.into(),
@@ -340,7 +340,9 @@ impl Draft {
     }
 
     fn plain(&self) -> String {
-        let mut s = self.body.trim_end().to_string();
+        // A backslash before a mark is only there for the HTML
+        static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([\\*_~`\[\]<#>+=.)-])").expect("a rule"));
+        let mut s = ESCAPED.replace_all(self.body.trim_end(), "$1").into_owned();
         if !self.quote_head.is_empty() {
             s.push_str("\n\n");
             s.push_str(&self.quote_head);
@@ -387,6 +389,19 @@ pub fn envelope(from: &str, to: &[String]) -> Result<lettre::address::Envelope, 
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The words of a page to write on: as they are if they come out the same
+/// again when they are sent, and else with no more marks than do.
+fn written(p: &html::Page, marks: bool) -> String {
+    let as_is = p.words(false, true);
+    // Two stars in a text without other marks are meant to be bold
+    let tight = |s: &str| if marks { s.to_string() } else { s.replace("**", "") }.split_whitespace().collect::<String>();
+    let want = tight(&as_is);
+    let same = |s: &String| tight(&html::from_html(&markdown(s)).words(false, true)) == want;
+    let first = if marks { p.markdown(true, false) } else { as_is.clone() };
+    let others = [(true, true), (false, true)].into_iter().map(|(m, e)| p.markdown(m && marks, e));
+    std::iter::once(first).chain(others).find(same).unwrap_or(as_is)
 }
 
 /// What is written, as HTML. HTML in it is only text, and line breaks stay.
@@ -536,6 +551,21 @@ mod tests {
             sent.contains("<a href=\"https://docs.example.com/d/a%28b%29\">avtalet</a> <strong>nu</strong> och <em>noga</em>"),
             "{sent}"
         );
+        // The words are the same when it is sent
+        for (page, bold) in [
+            ("<p>2*3*4 och C:\\*mapp\\_x</p>", false),
+            ("<p># 1 i listan</p><p>1. x</p><p>- y</p>", false),
+            ("<p><b>Tid:</b>14.00</p>", false),
+            ("<p><b>Tid</b> 2*3*4</p>", true),
+            ("<p>Anna &lt;a@b.se&gt; [x](y)</p>", false),
+        ] {
+            let d = Draft::from_server(format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{page}").as_bytes(), "x").unwrap();
+            let sent = markdown(&d.body);
+            let words = |h: &str| html::from_html(h).words(false, true);
+            assert_eq!(words(&sent), words(page), "{} {sent}", d.body);
+            assert_eq!(sent.contains("<strong>"), bold, "{sent}");
+            assert_eq!(d.plain().trim().replace("**", ""), words(page));
+        }
         // Not one that would lose its end, or that is locked
         let long = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{}", "<p>rad</p>".repeat(8000));
         assert!(Draft::from_server(long.as_bytes(), "x").is_err());

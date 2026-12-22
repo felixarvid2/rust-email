@@ -17,8 +17,10 @@ pub struct Query {
     pub unread: Option<bool>,
     pub starred: Option<bool>,
     pub place: Option<Role>,
+    pub outside: Vec<Role>,
     /// In bytes.
     pub larger: Option<u64>,
+    pub smaller: Option<u64>,
     pub after: Option<i64>,
     pub before: Option<i64>,
 }
@@ -29,6 +31,17 @@ pub enum Column {
     From,
     To,
     Subject,
+}
+
+fn place(s: &str) -> Option<Role> {
+    Some(match s {
+        "inkorgen" | "inkorg" | "inbox" => Role::Inbox,
+        "skickat" | "sent" => Role::Sent,
+        "arkivet" | "arkiv" | "archive" => Role::Archive,
+        "skräpposten" | "skräppost" | "spam" | "junk" => Role::Junk,
+        "papperskorgen" | "trash" => Role::Trash,
+        _ => return None,
+    })
 }
 
 impl Column {
@@ -110,14 +123,21 @@ impl Query {
                 ("är" | "is", "oläst" | "olästa" | "unread") => q.unread = Some(!not),
                 ("är" | "is", "läst" | "lästa" | "read") => q.unread = Some(not),
                 ("är" | "is", "stjärnmärkt" | "stjärnmärkta" | "starred" | "viktigt") => q.starred = Some(!not),
-                ("efter" | "after", d) if !not && when::parse_day(d).is_some() => q.after = when::parse_day(d),
-                ("före" | "before" | "innan", d) if !not && when::parse_day(d).is_some() => q.before = when::parse_day(d),
-                ("större" | "larger", n) if !not && size(n).is_some() => q.larger = size(n),
-                ("i" | "in", "inkorgen" | "inkorg" | "inbox") if !not => q.place = Some(Role::Inbox),
-                ("i" | "in", "skickat" | "sent") if !not => q.place = Some(Role::Sent),
-                ("i" | "in", "arkivet" | "arkiv" | "archive") if !not => q.place = Some(Role::Archive),
-                ("i" | "in", "skräpposten" | "skräppost" | "spam" | "junk") if !not => q.place = Some(Role::Junk),
-                ("i" | "in", "papperskorgen" | "trash") if !not => q.place = Some(Role::Trash),
+                ("efter" | "after", d) if when::parse_day(d).is_some() => {
+                    *(if not { &mut q.before } else { &mut q.after }) = when::parse_day(d)
+                }
+                ("före" | "before" | "innan", d) if when::parse_day(d).is_some() => {
+                    *(if not { &mut q.after } else { &mut q.before }) = when::parse_day(d);
+                }
+                ("större" | "larger", n) if size(n).is_some() => *(if not { &mut q.smaller } else { &mut q.larger }) = size(n),
+                ("mindre" | "smaller", n) if size(n).is_some() => *(if not { &mut q.larger } else { &mut q.smaller }) = size(n),
+                ("i" | "in", r) if place(r).is_some() => {
+                    if not {
+                        q.outside.extend(place(r));
+                    } else {
+                        q.place = place(r);
+                    }
+                }
                 _ => add(Column::Any, &p),
             }
         }
@@ -178,6 +198,9 @@ impl Query {
         if let Some(n) = self.larger {
             add(&format!("LARGER {n}"), None);
         }
+        if let Some(n) = self.smaller {
+            add(&format!("SMALLER {n}"), None);
+        }
         if let Some(t) = self.after {
             add(&format!("SINCE {}", when::imap_day(t)), None);
         }
@@ -236,6 +259,10 @@ mod tests {
         assert_eq!(q.fts_not().unwrap(), "\"påminnelse\"* OR people_from:\"bo\"* OR \"god jul\"*");
         assert_eq!(Query::parse("a -b -från:c larger:10k").imap(), ["TEXT \"a\" NOT TEXT \"b\" NOT FROM \"c\" LARGER 10000"]);
         assert_eq!(Query::parse("segelbåten -möte -x").plain().unwrap().imap(), ["TEXT \"segelb\" NOT TEXT \"x\""]);
+        let q = Query::parse("-i:papperskorgen -större:5M -före:2026-01-01 -efter:2026-02-01");
+        assert!(q.words.is_empty() && q.not.is_empty() && q.larger.is_none() && q.place.is_none());
+        assert_eq!((q.outside, q.smaller), (vec![Role::Trash], Some(5_000_000)));
+        assert_eq!((q.after, q.before), (when::parse_day("2026-01-01"), when::parse_day("2026-02-01")));
         assert_eq!(Query::parse("i:köket större:x - --a").words, ["i:köket", "större:x"]);
     }
 

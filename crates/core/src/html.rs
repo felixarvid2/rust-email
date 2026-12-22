@@ -98,8 +98,9 @@ impl Page {
     }
 
     /// The words as they are written here, for one that is to be written on:
-    /// with the links, and what is bold or leaning.
-    pub fn markdown(&self) -> String {
+    /// with the links, and with `marks` also what is bold or leaning. With
+    /// `escape` nothing in the words is taken for marks.
+    pub fn markdown(&self, marks: bool, escape: bool) -> String {
         let mut page = self.clone();
         for b in &mut page.blocks {
             let Block::Text { spans, kind, .. } = b else { continue };
@@ -109,6 +110,9 @@ impl Page {
                     let words = t.trim();
                     if words.is_empty() { t.to_string() } else { t.replacen(words, &format!("{m}{words}{m}"), 1) }
                 };
+                if escape {
+                    s.text = plain_marks(&s.text);
+                }
                 if let Some(l) = s.link.as_deref().filter(|l| links::allowed(l).is_some()) {
                     let words = s.text.trim();
                     let bare = l.trim_start_matches("mailto:").trim_end_matches('/');
@@ -116,6 +120,9 @@ impl Page {
                         let link = format!("[{}]({})", words.replace(['[', ']'], ""), l.replace('(', "%28").replace(')', "%29"));
                         s.text = s.text.replacen(words, &link, 1);
                     }
+                }
+                if !marks {
+                    continue;
                 }
                 if s.italic {
                     s.text = mark(&s.text, "*");
@@ -274,6 +281,27 @@ pub fn link_words(spans: &[Span], at: usize) -> String {
     let same = |s: &&Span| s.link == spans[at].link;
     let start = at - spans[..at].iter().rev().take_while(same).count();
     spans[start..].iter().take_while(same).map(|s| s.text.as_str()).collect()
+}
+
+/// With a backslash before all that would mean something in markdown.
+fn plain_marks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for (i, l) in s.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let words = l.trim_start();
+        let digits = words.len() - words.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let first = l.len() - words.len() + digits;
+        for (n, c) in l.char_indices() {
+            let starts = n == first && if digits > 0 { matches!(c, '.' | ')') } else { matches!(c, '#' | '>' | '-' | '+' | '=') };
+            if starts || matches!(c, '\\' | '*' | '_' | '~' | '`' | '[' | ']' | '<') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub fn from_text(text: &str) -> Page {

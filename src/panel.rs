@@ -73,6 +73,26 @@ pub struct Planned {
     on: bool,
 }
 
+struct Style {
+    account: i64,
+    to: String,
+    signature: String,
+}
+
+impl Style {
+    /// What the user has sent before. It takes a while when it is much.
+    fn letters(self, store: &store::Store) -> Vec<String> {
+        let mut v = store.written(self.account, &self.to, ask::MOST_STYLE).unwrap_or_default();
+        for s in &mut v {
+            // It is put there anyway
+            if let Some(t) = s.trim_end().strip_suffix(self.signature.as_str()).filter(|_| !self.signature.is_empty()) {
+                *s = t.trim_end().trim_end_matches("--").trim_end().to_string();
+            }
+        }
+        v
+    }
+}
+
 /// What was changed when a plan was carried out, to be able to go back.
 #[derive(Debug, Clone, Default)]
 pub struct Tidied {
@@ -264,7 +284,7 @@ impl App {
                 };
                 let (Some(words), Some(thread)) = (words, self.open.as_ref().map(|c| c.thread)) else { return Task::none() };
                 let t = self.answer(kuvert_core::compose::Kind::Reply, thread);
-                Task::batch([t, self.written_by_agent(&words)])
+                Task::batch([t, self.written_by_agent(&words, false)])
             }
             PanelMessage::Tick(i, n, on) => {
                 if let Some(Said::Plan(v, false)) = self.panel.said.get_mut(i)
@@ -348,18 +368,28 @@ impl App {
             Err(e) => return self.trouble(place, e),
         };
         let style = self.style_for(&task, place);
+        let post = self.post.clone();
         if place == For::Panel {
             self.panel.said.push(Said::You(match &task {
                 Ask::Ask(q, _) => q.clone(),
                 t => t.title().into(),
             }));
             let to = who(setup.provider.as_deref());
-            self.panel.said.push(Said::Note(match (letters.0.len() + style.len(), sv()) {
+            let mut words = match (letters.0.len(), sv()) {
                 (0, true) => format!("Frågan går till {to}."),
                 (0, false) => format!("The question goes to {to}."),
                 (n, true) => format!("{} läses av {to}.", mails(n)),
                 (n, false) => format!("{} read by {to}.", mails(n)),
-            }));
+            };
+            if style.is_some() {
+                let most = ask::MOST_STYLE;
+                words.push_str(&if sv() {
+                    format!(" Upp till {most} som du har skrivit följer med, för tonens skull.")
+                } else {
+                    format!(" Up to {most} that you have written go along, for the tone.")
+                });
+            }
+            self.panel.said.push(Said::Note(words));
         }
         if let Some(w) = self.writing.as_mut().filter(|_| place == For::Draft) {
             w.busy = true;
@@ -372,8 +402,10 @@ impl App {
         cosmic::task::stream(cosmic::iced::stream::channel(
             100,
             async move |mut out: cosmic::iced::futures::channel::mpsc::Sender<cosmic::Action<Message>>| {
-                let made =
-                    tokio::task::spawn_blocking(move || ask::prompt(&task, &letters, &style, &setup.redactor()?).map(|p| (p, setup.url)));
+                let made = tokio::task::spawn_blocking(move || {
+                    let style = post.zip(style).map(|(p, s)| s.letters(&p.store)).unwrap_or_default();
+                    ask::prompt(&task, &letters, &style, &setup.redactor()?).map(|p| (p, setup.url))
+                });
                 let result = match made.await {
                     Ok(Ok((prompt, url))) => {
                         let (parts, mut coming) = mpsc::unbounded_channel();
@@ -414,7 +446,9 @@ impl App {
             if m.head.auto || m.flags.answered || own.iter().any(|o| m.head.from.is(o)) {
                 continue;
             }
-            let text = store.body(m.id)?.map_or(r.preview, |raw| kuvert_core::message::body(&raw).page.words_for_agent(false));
+            // Those with large files take long to get, and are waited for here
+            let raw = if m.size < 500_000 { store.body(m.id)? } else { None };
+            let text = raw.map_or(r.preview, |raw| kuvert_core::message::body(&raw).page.words_for_agent(false));
             letters.push(Letter {
                 from: m.head.from.full(),
                 date: when::full(m.head.date),
@@ -433,30 +467,23 @@ impl App {
         Ok((letters, rows))
     }
 
-    /// What the user has sent before, when what is written is to sound so.
-    fn style_for(&self, task: &Ask, place: For) -> Vec<String> {
+    /// Whose letters to look for, when what is written is to sound like the user.
+    fn style_for(&self, task: &Ask, place: For) -> Option<Style> {
         if !self.config.agent_style || !matches!(task, Ask::Write(..) | Ask::Replies) {
-            return vec![];
+            return None;
         }
         let (account, to) = match (place, &self.writing, &self.open) {
             (For::Draft, Some(w), _) => (w.account, w.draft.to.clone()),
             (_, _, Some(c)) => {
                 let own = self.own();
-                let Some(l) = c.answered(&own) else { return vec![] };
+                let l = c.answered(&own)?;
                 (l.m.account, l.m.head.from.email.clone())
             }
-            _ => return vec![],
+            _ => return None,
         };
         let to = kuvert_core::address::parse_list(&to).into_iter().next().map(|a| a.email).unwrap_or_default();
         let signature = self.account_of(account).map(|a| a.signature.trim().to_string()).unwrap_or_default();
-        let mut v = self.post.as_ref().and_then(|p| p.store.written(account, &to, ask::MOST_STYLE).ok()).unwrap_or_default();
-        for s in &mut v {
-            // It is put there anyway
-            if let Some(t) = s.trim_end().strip_suffix(signature.as_str()).filter(|_| !signature.is_empty()) {
-                *s = t.trim_end().trim_end_matches("--").trim_end().to_string();
-            }
-        }
-        v
+        Some(Style { account, to, signature })
     }
 
     /// What is sent along: the open conversation, or the lines of the list.
@@ -559,7 +586,7 @@ impl App {
         }
         let odd = || tr("Svaret gick inte att tolka. Försök igen.", "The answer could not be understood. Try again.").to_string();
         match (run.place, &run.task) {
-            (For::Draft, _) => self.written_by_agent(&ask::draft(&answer)),
+            (For::Draft, t) => self.written_by_agent(&ask::draft(&answer), matches!(t, Ask::Write(_, true))),
             (For::Search, _) => {
                 let q = ask::search(&answer);
                 crate::app::message(Message::Find(q))

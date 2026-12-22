@@ -15,6 +15,7 @@ use cosmic::widget::{Id, button, checkbox, column, container, popover, row, text
 use kuvert_core::address::Address;
 use kuvert_core::ask::Tone;
 use kuvert_core::compose::{self, Draft, Kind};
+use kuvert_core::html::{Block, Source};
 use kuvert_core::{files, size, sv, tr, when};
 
 use crate::app::{App, Menu, Message, Overlay, Task, Undo, blocking, future};
@@ -71,6 +72,8 @@ pub enum WriteMessage {
     Close,
     Discard,
     Ready(Box<Draft>, i64),
+    /// One from the server, and what the user has to know of it.
+    GoOn(Box<Draft>, i64, String),
     /// All of a draft on the server has to be fetched first.
     NotHere(i64, i64),
     /// The field for the agent.
@@ -339,20 +342,37 @@ impl App {
     pub fn go_on(&mut self, id: i64, account: i64) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
         let store = post.store.clone();
+        let me = self.account_of(account).cloned();
         let read = move || {
             let Some(mut d) = store.draft_from(id)? else { return Ok(None) };
             let raw = store.body(id)?.unwrap_or_default();
-            for a in kuvert_core::message::body(&raw).attachments {
+            let body = kuvert_core::message::body(&raw);
+            let mut lost = vec![];
+            if let Some(me) = me {
+                let from = kuvert_core::message::head(&raw).from;
+                d.from = me.others().into_iter().find(|o| from.is(o)).unwrap_or_default();
+                if d.from.is_empty() && !from.email.is_empty() && !from.is(&me.email) {
+                    lost.push(if sv() {
+                        format!("Utkastet skrevs från {}, men skickas från {}.", from.email, me.email)
+                    } else {
+                        format!("The draft was written from {}, but is sent from {}.", from.email, me.email)
+                    });
+                }
+            }
+            if body.page.blocks.iter().any(|b| matches!(b, Block::Image { source: Source::Remote(_), .. })) {
+                lost.push(tr("Bilderna i texten följer inte med.", "The pictures in the text do not come along.").into());
+            }
+            for a in body.attachments {
                 // One that is left out here would be missing when it is sent
                 let b = kuvert_core::message::attachment(&raw, a.index).ok_or_else(|| a.name.clone())?;
                 let p = files::temporary(&a.name, &b)?;
                 d.carried.push((p.clone(), id, a.index));
                 d.files.push(p);
             }
-            Ok(Some(d))
+            Ok(Some((d, lost.join(" "))))
         };
-        blocking(read, move |r: Result<Option<Draft>, String>| match r {
-            Ok(Some(d)) => say(WriteMessage::Ready(Box::new(d), account)),
+        blocking(read, move |r: Result<Option<(Draft, String)>, String>| match r {
+            Ok(Some((d, lost))) => say(WriteMessage::GoOn(Box::new(d), account, lost)),
             Ok(None) => say(WriteMessage::NotHere(id, account)),
             Err(e) => Message::Done(Err(e)),
         })
@@ -427,6 +447,10 @@ impl App {
     pub fn write_update(&mut self, m: WriteMessage) -> Task {
         if let WriteMessage::Ready(d, a) = m {
             return self.edit(a, *d, None);
+        }
+        if let WriteMessage::GoOn(d, a, lost) = m {
+            let t = self.edit(a, *d, None);
+            return if lost.is_empty() { t } else { Task::batch([t, self.say(lost)]) };
         }
         if let WriteMessage::NotHere(id, account) = m {
             self.going_on = Some(id);
@@ -660,7 +684,7 @@ impl App {
                 }
                 self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Rewrite(t, words)))
             }
-            WriteMessage::Ready(..) | WriteMessage::NotHere(..) | WriteMessage::Queued(..) => Task::none(),
+            WriteMessage::Ready(..) | WriteMessage::GoOn(..) | WriteMessage::NotHere(..) | WriteMessage::Queued(..) => Task::none(),
         }
     }
 
@@ -1116,16 +1140,17 @@ fn quote(look: Look, w: &Writing) -> Element<'_, Message> {
 
 impl App {
     /// The agent has written a draft: it takes the place of the words, and
-    /// what was there can come back.
-    pub fn written_by_agent(&mut self, words: &str) -> Task {
+    /// what was there can come back. `named`: it was asked for a subject too.
+    pub fn written_by_agent(&mut self, words: &str, named: bool) -> Task {
         let Some(account) = self.writing.as_ref().map(|w| w.account) else { return Task::none() };
         let signature = self.signature(account);
         let Some(w) = &mut self.writing else { return Task::none() };
         let old = w.body.text();
         let words = words.trim();
-        let (subject, words) = if w.draft.subject.trim().is_empty() { kuvert_core::ask::subject(words) } else { (None, words) };
+        let (subject, words) = if named { kuvert_core::ask::subject(words) } else { (None, words) };
         let before = Undo::Draft(w.id, w.draft.subject.clone(), old.clone());
-        if let Some(s) = subject {
+        // Or the user has thought of one meanwhile
+        if let Some(s) = subject.filter(|_| w.draft.subject.trim().is_empty()) {
             w.draft.subject = s;
         }
         // The signature stays where it was

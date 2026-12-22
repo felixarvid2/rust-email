@@ -194,7 +194,7 @@ pub enum Undo {
     Snooze(Vec<i64>),
     Block(String, Vec<(i64, Op)>),
     /// A sender whose mail always goes to a folder.
-    Rule(i64, String, Vec<(i64, Op)>),
+    Rule(i64, String, Option<i64>, Vec<(i64, Op)>),
     Mute(Vec<i64>, Vec<(i64, Op)>),
     /// A draft that was thrown away, and what it was begun from.
     Discard(i64, Option<Box<compose::Draft>>, Vec<(i64, Op)>),
@@ -770,7 +770,7 @@ impl App {
     // ── Messages ────────────────────────────────────────────────────────
 
     #[allow(clippy::too_many_lines)]
-    fn handle(&mut self, m: Message) -> Task {
+    pub fn handle(&mut self, m: Message) -> Task {
         match m {
             Message::Nothing => Task::none(),
             Message::Ready(p, put_aside) => {
@@ -1012,30 +1012,29 @@ impl App {
                 let threads = self.target();
                 let name = self.folders.iter().find(|f| f.id == folder).map(|f| f.words().to_string()).unwrap_or_default();
                 let words = if sv() { format!("Flyttat till {name}") } else { format!("Moved to {name}") };
-                let Some(Always { account, email, on, was }) = always.filter(|a| a.on || a.was) else {
+                // In the inbox is where all goes without a rule
+                let inbox = self.folders.iter().any(|f| f.id == folder && f.role == Role::Inbox);
+                let now = always.as_ref().and_then(|a| (a.on && !inbox).then_some(folder));
+                let Some(Always { account, email, was, .. }) = always.filter(|a| a.was != now) else {
                     return self.moving(&threads, words, move |s, ids| s.move_to_folder(ids, folder, PATIENCE));
                 };
-                // In the inbox is where all goes without one
-                let on = on && !self.folders.iter().any(|f| f.id == folder && f.role == Role::Inbox);
-                let words = match (on, sv()) {
-                    (false, _) => words,
-                    (_, true) => format!("{words}. Dit går nu allt från {email}"),
-                    (_, false) => format!("{words}. All from {email} goes there now"),
+                let words = match (now.is_some(), sv()) {
+                    (true, true) => format!("{words}. Dit går nu allt från {email}"),
+                    (true, false) => format!("{words}. All from {email} goes there now"),
+                    (false, true) => format!("{words}. Det från {email} stannar nu i inkorgen"),
+                    (false, false) => format!("{words}. What comes from {email} stays in the inbox now"),
                 };
                 let who = email.clone();
                 let work = move |s: &store::Store, ids: &[i64]| {
-                    s.set_rule(account, &who, on.then_some(folder))?;
-                    s.move_to_folder(ids, folder, PATIENCE)
+                    let v = s.move_to_folder(ids, folder, PATIENCE)?;
+                    s.set_rule(account, &who, now)?;
+                    Ok(v)
                 };
-                if on && !was {
-                    let done = move |r: Result<_, String>| match r {
-                        Ok(v) => Message::Ruled(words, Undo::Rule(account, email, v)),
-                        Err(e) => Message::Moved { words, result: Err(e) },
-                    };
-                    self.moving_then(&threads, work, done)
-                } else {
-                    self.moving(&threads, words, work)
-                }
+                let done = move |r: Result<_, String>| match r {
+                    Ok(v) => Message::Ruled(words, Undo::Rule(account, email, was, v)),
+                    Err(e) => Message::Moved { words, result: Err(e) },
+                };
+                self.moving_then(&threads, work, done)
             }
             Message::Teach(k) => {
                 self.menu = None;
@@ -1271,7 +1270,7 @@ impl App {
         let Some(u) = self.toast.take().and_then(|t| t.undo) else { return Task::none() };
         match u {
             Undo::Move(v) => {
-                self.thrown_back();
+                self.thrown_back(&v);
                 let Some(post) = self.post.clone() else { return Task::none() };
                 let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
                 self.write_down(move || {
@@ -1294,10 +1293,10 @@ impl App {
                     Ok(())
                 })
             }
-            Undo::Rule(account, email, moves) => {
+            Undo::Rule(account, email, was, moves) => {
                 let Some(post) = self.post.clone() else { return Task::none() };
                 self.write_down(move || {
-                    post.store.set_rule(account, &email, None)?;
+                    post.store.set_rule(account, &email, was)?;
                     post.store.undo(&moves)?;
                     post.work([account]);
                     Ok(())
@@ -1779,8 +1778,8 @@ impl App {
                 let who = self.post.as_ref().filter(|_| target.len() == 1).and_then(|p| p.store.sender_in(target[0], &self.own()).ok()?);
                 let account = self.accounts_of(target).into_iter().next();
                 let always = who.zip(account).map(|(email, account)| {
-                    let was = self.rules.iter().any(|(a, e, _)| *a == account && e.eq_ignore_ascii_case(&email));
-                    Always { account, email, on: was, was }
+                    let was = self.rules.iter().find(|(a, e, _)| *a == account && e.eq_ignore_ascii_case(&email)).map(|r| r.2);
+                    Always { account, email, on: was.is_some(), was }
                 });
                 self.ask(Dialog::Folders(String::new(), always))
             }
