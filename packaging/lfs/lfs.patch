@@ -1,0 +1,112 @@
+diff --git a/README.md b/README.md
+index 7f6364c..49d5997 100644
+--- a/README.md
++++ b/README.md
+@@ -34,7 +34,7 @@ LFS 13.1 + BLFS · Linux 7.3 + NVIDIA open modules · AMD iGPU för skärmen
+ | [`docs/containrar.md`](docs/containrar.md) | Andra distributioners paket: distrobox (apt, dnf, pacman i en container med podman utan root) och Nix (nixpkgs per användare) |
+ | [`docs/att-prova.md`](docs/att-prova.md) | **Checklista:** allt som ska provas på laptopen, nu under Pop!_OS och sedan på LFS |
+ | `lpkg/` | Pakethanteraren `lpkg` (Python, bara standardbiblioteket) och tester |
+-| `recipes/` | Recept: `linux`, `linux-firmware`, `libglvnd`, `nvidia-open`, `nvidia-utils`, `switcheroo-control`, `goose`, `shaderc` och `llama-cpp` (den lokala modellen), `just`, `greetd`, `kladd`, skrivbordsprogrammen `lfs-programs` (med `leptonica` och `tesseract`), brandväggen (`libmnl`, `libnftnl`, `nftables`), Flatpak (`pyparsing`, `libostree`, `flatpak`), containrar (`go`, `conmon`, `crun`, `passt`, `catatonit`, `netavark`, `podman`, `distrobox`), `nix`, vardagsinställningarna `desktop-defaults` (minne och btrfs scrub), emoji-typsnittet `noto-emoji`, svenska och engelska ordlistor (`hunspell-dicts`), Android-telefoner i filhanteraren (`libmtp`), TPM2-stödet för systemd (`tpm2-tss`), Steams udev-regler för handkontroller (`steam-devices`), `cosmic-applet-ai`, startprogrammet `ai-launcher`, Systempanelen `ai-monitor`, Programbutiken `ai-store`, filhanteraren `hylla`, terminalen `ai-terminal`, installationsprogrammet `ai-installer`, COSMIC (`cosmic-*`, `pop-launcher`, `xdg-desktop-portal-cosmic`, metapaketet `cosmic-desktop`) och säkerhetsuppdateringar av LFS-paket (`openssl`, `expat`, `pcre2`, `util-linux`, `vim`, `xz`, `zlib`, `d-bus`, `libffi`, `patch`, `pkgconf`, `shadow`) |
++| `recipes/` | Recept: `linux`, `linux-firmware`, `libglvnd`, `nvidia-open`, `nvidia-utils`, `switcheroo-control`, `goose`, `shaderc` och `llama-cpp` (den lokala modellen), `just`, `greetd`, `kladd`, skrivbordsprogrammen `lfs-programs` (med `leptonica` och `tesseract`), brandväggen (`libmnl`, `libnftnl`, `nftables`), Flatpak (`pyparsing`, `libostree`, `flatpak`), containrar (`go`, `conmon`, `crun`, `passt`, `catatonit`, `netavark`, `podman`, `distrobox`), `nix`, vardagsinställningarna `desktop-defaults` (minne och btrfs scrub), emoji-typsnittet `noto-emoji`, svenska och engelska ordlistor (`hunspell-dicts`), Android-telefoner i filhanteraren (`libmtp`), TPM2-stödet för systemd (`tpm2-tss`), Steams udev-regler för handkontroller (`steam-devices`), `cosmic-applet-ai`, startprogrammet `ai-launcher`, Systempanelen `ai-monitor`, Programbutiken `ai-store`, filhanteraren `hylla`, e-postprogrammet `kuvert`, terminalen `ai-terminal`, installationsprogrammet `ai-installer`, COSMIC (`cosmic-*`, `pop-launcher`, `xdg-desktop-portal-cosmic`, metapaketet `cosmic-desktop`) och säkerhetsuppdateringar av LFS-paket (`openssl`, `expat`, `pcre2`, `util-linux`, `vim`, `xz`, `zlib`, `d-bus`, `libffi`, `patch`, `pkgconf`, `shadow`) |
+ | `agent/` | Python-paketet `ai-agent`: MCP-servrarna för systemd, paket, nätverk, hårdvara, snapshots, omstarter och nätverk (`actions`) och filer och paket (`changes`), snapshot- och ändringshjälparna, hälsokollen, den lokala modellen (`ai-local`), maskering av känslig data, startskriptet för goose, klienten `ai` och pluginet till COSMIC:s launcher. I `agent/cosmic-applet-ai` finns panel-appleten, i `agent/ai-launcher` startprogrammet, i `agent/ai-monitor` Systempanelen, i `agent/ai-store` Programbutiken och i `agent/ai-installer` installationsprogrammet (Rust) |
+ | `tools/kontroll.sh` | Kör alla tester och kontrollerar recepten, skalskripten, systemd-enheterna och udev-reglerna. GitHub Actions kör det vid varje push |
+ | `tools/cosmic/` | `gen-recipes.py` som skapar COSMIC-recepten ur cosmic-epoch, och `install-all.sh` som bygger allt |
+diff --git a/docs/agent.md b/docs/agent.md
+index 3ab56ee..da583eb 100644
+--- a/docs/agent.md
++++ b/docs/agent.md
+@@ -35,6 +35,7 @@
+ | Panel-applet | `cosmic-applet-ai` (`agent/cosmic-applet-ai`, Rust och libcosmic) | Samtal med agenten och knappar för godkännanden i COSMIC-panelen, via ACP |
+ | Terminalen | `ai-terminal` ([eget repo](https://github.com/felixarvid2/terminal), Rust och wgpu) | Förklarar kommandon som misslyckas och föreslår nya, via ACP. Se [Terminalen](#terminalen) |
+ | Filhanteraren | `hylla` ([eget repo](https://github.com/felixarvid2/Linux-file-manager), Rust och libcosmic) | Svarar på frågor om filerna du ser och föreslår ändringar som du godkänner, via ACP. Se [Filhanteraren](#filhanteraren) |
++| E-posten | `kuvert` ([eget repo](https://github.com/felixarvid2/rust-email), Rust och libcosmic) | Sammanfattar mejl, föreslår svar och städar inkorgen, via ACP och utan verktyg. Du godkänner först vem som får läsa, och inget skickas eller raderas av agenten |
+ | Systempanelen | `ai-monitor` (`agent/ai-monitor`, Rust och libcosmic) | Hälsokollens fynd, program, tjänster och resurser i ett fönster, i stället för COSMIC Monitor |
+ | Programbutiken | `ai-store` (`agent/ai-store`, Rust och libcosmic) | Program från Flathub, i stället för COSMIC Store. *Fråga agenten* om ett program innan du installerar det. Se [flatpak.md](flatpak.md#programbutiken) |
+ 
+diff --git a/docs/bygglista.md b/docs/bygglista.md
+index 0e22617..a340e87 100644
+--- a/docs/bygglista.md
++++ b/docs/bygglista.md
+@@ -199,7 +199,7 @@ Detaljerna finns i [nvidia-hybrid.md](nvidia-hybrid.md).
+      - Hunspell-ordlistor i `/usr/share/hunspell` för stavningskontroll. Svenska och amerikansk engelska kommer med `hunspell-dicts`, som `install-all.sh` installerar. Andra språk: lägg `.dic`- och `.aff`-filerna från [LibreOffices ordlistor](https://github.com/LibreOffice/dictionaries) i samma katalog
+    - **Firefox:** använd Mozillas egen Flatpak, `flatpak install flathub org.mozilla.firefox` efter steg 12. Firefox får säkerhetsrättningar ofta, ibland flera gånger i månaden, och Flatpaken uppdateras utan ombygge.
+      - Om du hellre bygger [Firefox](https://www.linuxfromscratch.org/blfs/view/stable-systemd/xsoft/firefox.html) själv tar det några timmar varje gång. Utöver Rust, LLVM med Clang, [Node.js](https://www.linuxfromscratch.org/blfs/view/stable-systemd/general/nodejs.html) och [cbindgen](https://www.linuxfromscratch.org/blfs/view/stable-systemd/general/cbindgen.html) kräver den [GTK-3](https://www.linuxfromscratch.org/blfs/view/stable-systemd/x/gtk3.html) (med at-spi2-core och libepoxy), [PulseAudio](https://www.linuxfromscratch.org/blfs/view/stable-systemd/multimedia/pulseaudio.html) med libsndfile (libpulse, som går via PipeWire), [startup-notification](https://www.linuxfromscratch.org/blfs/view/stable-systemd/x/startup-notification.html), libnotify och libarchive.
+-   - **E-post:** Thunderbird som Flatpak, `flatpak install flathub org.mozilla.Thunderbird`, av samma skäl som Firefox.
++   - **E-post:** [Kuvert](https://github.com/felixarvid2/rust-email) (`recipes/kuvert`) för Gmail och Hotmail/Outlook, ett eget program som `install-all.sh` installerar, eller separat med `lpkg install kuvert`. Första gången behövs ett klient-id hos Google och Microsoft, se [inloggning.md](https://github.com/felixarvid2/rust-email/blob/HEAD/docs/inloggning.md). För andra konton, eller kalender: Thunderbird som Flatpak, `flatpak install flathub org.mozilla.Thunderbird`, av samma skäl som Firefox.
+    - COSMIC har bildvisare och mediaspelare, och egen terminal, filhanterare och texteditor som reserv.
+ 
+ 11. **Utskrift:**
+diff --git a/recipes/kuvert/recipe.toml b/recipes/kuvert/recipe.toml
+new file mode 100644
+index 0000000..6ae4e84
+--- /dev/null
++++ b/recipes/kuvert/recipe.toml
+@@ -0,0 +1,45 @@
++# Kuvert: our own e-mail program for COSMIC, with libcosmic.
++# https://github.com/felixarvid2/rust-email
++# To upgrade: new version and commit here, then `lpkg install kuvert`.
++#
++# Google and Microsoft only let in programs with a client ID. Without one built
++# in, Kuvert asks for it the first time: see docs/inloggning.md in its repo.
++
++[package]
++name = "kuvert"
++version = "0.1.0"
++description = "E-mail with Google and Microsoft, undo send, tracker blocking and the AI agent"
++
++[[source]]
++git = "https://github.com/felixarvid2/rust-email"
++commit = "d3eb179a03b88ca5cb71e68a6928b423244de705"
++
++[depends]
++# Wayland, Vulkan and OpenGL are opened at run time (phase 4).
++build = ["rustc", "libxkbcommon"]
++
++[build]
++# OpenSSL's libcrypto is from phase 2, and encrypts the mail on the disk. At
++# run time gnome-keyring keeps the key and the logins: without it nothing is
++# remembered. The AI agent (goose serve, /etc/ai/agent.toml) is used if it is
++# there.
++script = '''
++grep -qx "version = \"$VERSION\"" Cargo.toml
++cargo build --release --locked
++install -Dm755 target/release/kuvert "$PKG/usr/bin/kuvert"
++install -Dm644 data/se.kuvert.Kuvert.desktop "$PKG/usr/share/applications/se.kuvert.Kuvert.desktop"
++install -Dm644 data/se.kuvert.Kuvert.metainfo.xml "$PKG/usr/share/metainfo/se.kuvert.Kuvert.metainfo.xml"
++install -Dm644 data/se.kuvert.Kuvert.svg \
++    "$PKG/usr/share/icons/hicolor/scalable/apps/se.kuvert.Kuvert.svg"
++install -Dm644 data/se.kuvert.Kuvert-symbolic.svg \
++    "$PKG/usr/share/icons/hicolor/symbolic/apps/se.kuvert.Kuvert-symbolic.svg"
++install -Dm644 README.md "$PKG/usr/share/doc/kuvert/README.md"
++install -Dm644 docs/inloggning.md "$PKG/usr/share/doc/kuvert/inloggning.md"
++install -Dm644 LICENSE "$PKG/usr/share/doc/kuvert/LICENSE"
++'''
++
++[hooks]
++post_install = '''
++command -v update-desktop-database >/dev/null && update-desktop-database -q "$LPKG_ROOT/usr/share/applications" || true
++command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -qtf "$LPKG_ROOT/usr/share/icons/hicolor" || true
++'''
+diff --git a/tools/cosmic/install-all.sh b/tools/cosmic/install-all.sh
+index e0ca3dd..75271f5 100755
+--- a/tools/cosmic/install-all.sh
++++ b/tools/cosmic/install-all.sh
+@@ -3,7 +3,8 @@
+ # every component cosmic-desktop depends on, then cosmic-desktop itself, and
+ # last the desktop's own programs (the launcher ai-launcher, the AI agent's
+ # panel applet, the system panel ai-monitor, the file manager Hylla, the
+-# terminal ai-terminal, Kladd with Swedish and English spelling dictionaries,
++# terminal ai-terminal, the e-mail program Kuvert, Kladd with Swedish and
++# English spelling dictionaries,
+ # and lfs-programs: calculator, pictures, screenshots, clipboard history and
+ # music), and the app store ai-store when Flatpak is installed.
+ # Already installed packages at the recipe's version are skipped, so the
+@@ -54,7 +55,7 @@ store=""
+ launcher=ai-launcher
+ [ -n "$(installed_version cosmic-launcher)" ] && launcher=""
+ 
+-for pkg in just greetd $components cosmic-desktop $launcher cosmic-applet-ai ai-monitor hylla ai-terminal kladd hunspell-dicts leptonica tesseract lfs-programs $store; do
++for pkg in just greetd $components cosmic-desktop $launcher cosmic-applet-ai ai-monitor hylla ai-terminal kuvert kladd hunspell-dicts leptonica tesseract lfs-programs $store; do
+     if [ "$(installed_version "$pkg")" = "$(recipe_version "$pkg")" ]; then
+         echo "== $pkg: already installed"
+         continue
