@@ -9,6 +9,7 @@ use cosmic::iced::advanced::text::Wrapping;
 use cosmic::iced::advanced::widget::Operation;
 use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
 use cosmic::iced::alignment::Vertical;
+use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::{Length, Rectangle};
 use cosmic::widget::{Id, button, column, container, popover, row, text, text_editor, text_input};
 use kuvert_core::address::Address;
@@ -50,6 +51,9 @@ pub enum WriteMessage {
     List,
     AddFiles,
     Added(Vec<PathBuf>),
+    /// Files are held over the window, or no longer.
+    Over(bool),
+    Dropped(Vec<u8>),
     DropFile(usize),
     NoQuote,
     ShowQuote,
@@ -90,6 +94,8 @@ pub struct Writing {
     suggested: Vec<Address>,
     field: Field,
     sending: bool,
+    /// Files are held over it.
+    over: bool,
     /// The agent's field is open, and what is written in it.
     pub agent: bool,
     pub wish: String,
@@ -266,6 +272,7 @@ impl App {
             suggested: vec![],
             field: Field::To,
             sending: false,
+            over: false,
             agent: false,
             wish: String::new(),
             busy: false,
@@ -338,22 +345,26 @@ impl App {
 
     /// Throws a draft away, here and on the server, where it can be found in
     /// the trash.
-    pub fn discard(&mut self, saved: Option<i64>, account: i64, copy: String, message: Option<i64>) -> Task {
+    pub fn discard(&mut self, saved: Option<i64>, account: i64, draft: Draft, message: Option<i64>) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
-        if saved.is_none() && copy.is_empty() && message.is_none() {
+        if saved.is_none() && draft.is_empty() && draft.copy.is_empty() && message.is_none() {
             return Task::none();
         }
-        self.write_down(move || {
-            if let Some(id) = saved {
-                post.store.drop_draft(id)?;
-            }
-            if let Some(id) = message {
-                post.store.move_to(&[id], kuvert_core::store::Role::Trash, 0)?;
-            }
-            post.store.trash_copy(&copy)?;
-            post.work([account]);
-            Ok(())
-        })
+        blocking(
+            move || {
+                if let Some(id) = saved {
+                    post.store.drop_draft(id)?;
+                }
+                let mut moves = post.store.trash_copy(&draft.copy)?;
+                if let Some(id) = message {
+                    moves.extend(post.store.move_to(&[id], kuvert_core::store::Role::Trash, crate::app::PATIENCE)?);
+                }
+                post.work([account]);
+                // One that is only on the server comes back by itself
+                Ok((message.is_none().then(|| Box::new(draft)), moves))
+            },
+            move |r| Message::Discarded(account, r),
+        )
     }
 
     /// Something was changed: kept when it has been quiet for a while.
@@ -521,6 +532,21 @@ impl App {
                 }
                 self.changed()
             }
+            WriteMessage::Over(on) => {
+                w.over = on;
+                Task::none()
+            }
+            WriteMessage::Dropped(list) => {
+                w.over = false;
+                let v = files::dropped(&list);
+                if v.is_empty() {
+                    return self.say(tr(
+                        "Bara filer på datorn kan bifogas, inte mappar.",
+                        "Only files on the computer can be attached, not folders.",
+                    ));
+                }
+                self.write_update(WriteMessage::Added(v))
+            }
             WriteMessage::DropFile(i) => {
                 if i < w.draft.files.len() {
                     w.draft.files.remove(i);
@@ -578,10 +604,10 @@ impl App {
             }
             WriteMessage::Close => self.put_away(),
             WriteMessage::Discard => {
-                let (saved, account, copy) = (w.saved, w.account, w.draft.copy.clone());
+                let (saved, account, draft) = (w.saved, w.account, w.now());
                 self.writing = None;
                 self.panel.stop_draft();
-                self.discard(saved, account, copy, None)
+                self.discard(saved, account, draft, None)
             }
             WriteMessage::Agent => {
                 w.agent = !w.agent;
@@ -781,13 +807,27 @@ impl App {
             c = c.push(quote(look, w));
         }
         // The place of the editor among these stays the same
-        column::with_capacity(5)
+        let all = column::with_capacity(5)
             .push(container(top).padding([8, 10]))
             .push(container(above).padding([0, 18]))
             .push(editor)
             .push(container(c).padding([0, 18]))
             .push(self.write_foot(look, w))
-            .height(Length::Fill)
+            .height(Length::Fill);
+        let all = container(all).class(if w.over {
+            look.framed(crate::style::alpha(look.accent, 0.08), look.m, look.accent, 2.0)
+        } else {
+            look.plate(cosmic::iced::Color::TRANSPARENT, look.m)
+        });
+        cosmic::widget::dnd_destination(all, vec!["text/uri-list".into()])
+            // The same every time: the one that came with the widget is new
+            // whenever it is drawn, and what is held over it was given the old
+            .drag_id(0x6b75_7665_7274)
+            // Never as if the files were moved here: then they would be gone
+            .action(DndAction::Copy)
+            .preferred_action(DndAction::Copy)
+            .on_enter(|_, _, _| say(WriteMessage::Over(true)))
+            .on_finish(|_, data, _, _, _| say(WriteMessage::Dropped(data)))
             .into()
     }
 

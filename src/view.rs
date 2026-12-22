@@ -544,7 +544,11 @@ impl App {
 fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {
     let to = if s.draft.to.trim().is_empty() { tr("(ingen mottagare)", "(no recipient)") } else { s.draft.to.as_str() };
     let subject = if s.draft.subject.trim().is_empty() { tr("(inget ämne)", "(no subject)") } else { s.draft.subject.as_str() };
-    let body = s.draft.body.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
+    let mut body = s.draft.body.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
+    if body.is_empty() {
+        let names = s.draft.files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        body = names.collect::<Vec<_>>().join(", ");
+    }
     let c = column::with_capacity(4)
         .push(
             row::with_capacity(2)

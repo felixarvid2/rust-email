@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use cosmic::app::Core;
 use cosmic::app::CosmicFlags;
+use cosmic::iced::clipboard::dnd::{DndEvent, OfferEvent};
 use cosmic::iced::keyboard::key::Named;
 use cosmic::iced::keyboard::{self, Key, Modifiers};
 use cosmic::iced::widget::scrollable::AbsoluteOffset;
@@ -127,6 +128,7 @@ pub enum Message {
     Block(String, Vec<i64>),
     /// Whether it was, and what was moved.
     Blocked(String, Result<(bool, Vec<(i64, Op)>), String>),
+    Discarded(i64, Result<(Option<Box<compose::Draft>>, Vec<(i64, Op)>), String>),
     Muted(Vec<i64>, Result<Vec<(i64, Op)>, String>),
     HideToast(u64),
     UndoToast,
@@ -183,6 +185,8 @@ pub enum Undo {
     Snooze(Vec<i64>),
     Block(String, Vec<(i64, Op)>),
     Mute(Vec<i64>, Vec<(i64, Op)>),
+    /// A draft that was thrown away, and what it was begun from.
+    Discard(i64, Option<Box<compose::Draft>>, Vec<(i64, Op)>),
     Tidied(crate::panel::Tidied),
     /// The text of the draft before the agent changed it.
     Draft(String),
@@ -371,6 +375,10 @@ impl Application for App {
                     let enter = modifiers.control() && key == Key::Named(Named::Enter);
                     let always = shortcut || enter || key == Key::Named(Named::Escape);
                     (!captured || always).then_some(Message::Key(key, modifiers, captured && !shortcut, written))
+                }
+                // The fields keep this to themselves
+                cosmic::iced::Event::Dnd(DndEvent::Offer(_, OfferEvent::Leave)) => {
+                    Some(Message::Write(crate::write::WriteMessage::Over(false)))
                 }
                 cosmic::iced::Event::Window(window::Event::CloseRequested) => Some(Message::Close),
                 cosmic::iced::Event::Window(window::Event::Closed) => Some(Message::Closed(id)),
@@ -863,7 +871,7 @@ impl App {
             Message::DropSaved(id) => {
                 let Some(i) = self.saved.iter().position(|s| s.id == id) else { return Task::none() };
                 let s = self.saved.remove(i);
-                self.discard((!s.elsewhere).then_some(id), s.account, s.draft.copy, s.elsewhere.then_some(id))
+                self.discard((!s.elsewhere).then_some(id), s.account, s.draft, s.elsewhere.then_some(id))
             }
             Message::TakeBack(id) => self.take_back(id),
             Message::SendNow(id) => {
@@ -994,6 +1002,16 @@ impl App {
                 };
                 let t = self.refresh();
                 Task::batch([t, self.toast(words, Some(Undo::Block(email, moves)), 8)])
+            }
+            Message::Discarded(account, r) => {
+                let t = self.refresh();
+                let said = match r {
+                    Ok((d, moves)) => {
+                        self.toast(tr("Utkastet är kastat", "The draft is discarded").into(), Some(Undo::Discard(account, d, moves)), 8)
+                    }
+                    Err(e) => self.say(e),
+                };
+                Task::batch([t, said])
             }
             Message::Muted(ids, r) => {
                 let moves = match r {
@@ -1174,6 +1192,17 @@ impl App {
                     post.store.mute(&ids, false)?;
                     post.store.undo(&moves)?;
                     post.work(accounts);
+                    Ok(())
+                })
+            }
+            Undo::Discard(account, draft, moves) => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                self.write_down(move || {
+                    if let Some(d) = draft {
+                        post.store.save_draft(None, account, &d)?;
+                    }
+                    post.store.undo(&moves)?;
+                    post.work([account]);
                     Ok(())
                 })
             }

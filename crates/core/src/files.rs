@@ -155,6 +155,13 @@ fn downloads() -> PathBuf {
 }
 
 /// Among the downloads, beside what is there already.
+/// Files that are dropped on the window, as a list of links.
+pub fn dropped(list: &[u8]) -> Vec<PathBuf> {
+    let list = String::from_utf8_lossy(list);
+    let all = list.lines().map(|l| l.trim_matches(['\0', ' ', '\r'])).filter(|l| !l.starts_with('#'));
+    all.filter_map(|l| url::Url::parse(l).ok().filter(|u| u.scheme() == "file")?.to_file_path().ok()).filter(|p| p.is_file()).collect()
+}
+
 pub fn save(name: &str, data: &[u8]) -> Result<PathBuf, String> {
     save_in(&downloads(), name, data)
 }
@@ -263,5 +270,17 @@ mod tests {
         assert!(save_in(d.path(), "l.txt", b"x").unwrap().ends_with("l (2).txt"));
         assert!(!d.path().join("mål").exists());
         assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn dropped_on_the_window() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("en fil å.txt");
+        std::fs::write(&p, "x").unwrap();
+        let link = url::Url::from_file_path(&p).unwrap();
+        let list =
+            format!("# tre\r\n{link}\r\nhttps://a.example/x\r\nfile:///finns/inte\r\n{}\r\n", url::Url::from_file_path(d.path()).unwrap());
+        assert_eq!(dropped(list.as_bytes()), [p]);
+        assert!(dropped(b"\xff\0").is_empty());
     }
 }
