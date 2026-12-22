@@ -39,6 +39,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Arkivera eller markera som läst direkt i notisen | Gmail på Android | |
 | Dra in filer i mejlet, eller spara ett mejl som fil | Thunderbird, Apple Mail | |
 | Högerklick för allt som går att göra, Skift och Ctrl för att markera flera | Thunderbird, Outlook, Apple Mail | |
+| Dra mejl till en mapp, arkivet eller papperskorgen | Alla stora klienter | |
 | Större eller mindre text i mejlen | Thunderbird, Outlook | Ctrl +/− |
 | Mejl hämtas och skickas när fönstret är stängt | Thunderbird, Outlook | |
 
@@ -61,6 +62,7 @@ Finns agenten från LFS-bygget (`/etc/ai/agent.toml`) på datorn kan den:
 - **översätta** ett mejl
 - bedöma om ett mejl **är äkta**
 - berätta om **dagens post** i korthet
+- ta reda på **vem som väntar på svar**, det mest brådskande först
 - **hitta datum och tider** i ett mejl och göra dem till händelser, som du
   lägger i Google Kalender eller Outlook med ett tryck, eller sparar som fil
 - **städa inkorgen**: förslag för varje mejl, som du bockar av
@@ -157,8 +159,8 @@ tools/kontroll.sh
 
 ## Begränsningar
 
-- Snooze, påminnelser, mallar, blockeringar och *skicka senare* finns bara på
-  den här datorn. Ett mejl som ska skickas senare går iväg när Kuvert är igång,
+- Snooze, påminnelser, mallar, blockeringar, *skicka senare* och vad som alltid
+  går till en mapp finns bara på den här datorn, och sköts när Kuvert är igång,
   med eller utan fönster.
 - Utkast som du börjat på i telefonen syns här, men de du börjar på här syns
   inte där.

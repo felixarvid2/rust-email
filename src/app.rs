@@ -27,6 +27,7 @@ use crate::palette::{Palette, PaletteMessage};
 use crate::panel::{Panel, PanelMessage};
 use crate::post::{Job, Parcel, Post};
 use crate::reader::{Conversation, ReadLetter, ReaderMessage};
+use crate::view::Spot;
 use crate::write::{WriteMessage, Writing};
 use crate::{notify, view};
 
@@ -105,6 +106,11 @@ pub enum Message {
     Open(i64),
     Choose(i64),
     ChooseNone,
+    /// A line in the list is dragged, to one of the places in the sidebar.
+    Drag(i64),
+    DragOver(Spot, bool),
+    DropOn(Spot),
+    DragEnd,
     Held(keyboard::Modifiers),
     Hover(i64, bool),
     Scrolled(f32, f32, f32),
@@ -239,6 +245,8 @@ pub struct App {
     pub scrolled: (f32, f32, f32),
     pub find: Option<Find>,
     pub chosen: HashSet<i64>,
+    dragged: Vec<i64>,
+    pub over: Option<Spot>,
     /// The keys that are held down when something is pressed.
     held: keyboard::Modifiers,
     pub cursor: Option<i64>,
@@ -352,6 +360,8 @@ impl Application for App {
             find: None,
             chosen: HashSet::new(),
             held: keyboard::Modifiers::empty(),
+            dragged: vec![],
+            over: None,
             cursor: None,
             hover: None,
             open: None,
@@ -872,6 +882,29 @@ impl App {
             }
             Message::Open(t) if self.held.control() => self.handle(Message::Choose(t)),
             Message::Open(t) => self.open_thread(t),
+            Message::Drag(t) => {
+                self.menu = None;
+                self.dragged = if self.chosen.contains(&t) { self.target() } else { vec![t] };
+                Task::none()
+            }
+            Message::DragOver(s, on) => {
+                if on {
+                    self.over = (!self.dragged.is_empty()).then_some(s);
+                } else if self.over == Some(s) {
+                    self.over = None;
+                }
+                Task::none()
+            }
+            Message::DragEnd => {
+                // Nobody tells what the pointer has left meanwhile
+                (self.over, self.hover) = (None, None);
+                Task::none()
+            }
+            Message::DropOn(s) => {
+                (self.over, self.hover) = (None, None);
+                let all = std::mem::take(&mut self.dragged);
+                self.dropped(s, &all)
+            }
             Message::Held(m) => {
                 self.held = m;
                 Task::none()
@@ -1689,6 +1722,28 @@ impl App {
     }
 
     /// What is done with conversations.
+    fn dropped(&mut self, s: Spot, all: &[i64]) -> Task {
+        match s {
+            // What it is there already
+            Spot::Do(Cmd::ToInbox) if self.place == INBOX && self.find.is_none() => Task::none(),
+            Spot::Do(Cmd::Spam) if self.place == Place::Mail(View::Role(Role::Junk)) => Task::none(),
+            Spot::Do(Cmd::Delete) if self.place == Place::Mail(View::Role(Role::Trash)) => Task::none(),
+            // It would take the star away from one that has it
+            Spot::Do(Cmd::Star) => self.mark(all, true, true),
+            Spot::Do(c) => self.run_on(c, all),
+            Spot::Folder(id) if self.place == Place::Mail(View::Folder(id)) => Task::none(),
+            Spot::Folder(id) => {
+                let Some(f) = self.folders.iter().find(|f| f.id == id) else { return Task::none() };
+                if self.accounts_of(all).iter().any(|a| *a != f.account) {
+                    return self.say(tr("Mappen hör till ett annat konto.", "The folder belongs to another account."));
+                }
+                let name = f.words();
+                let words = if sv() { format!("Flyttat till {name}") } else { format!("Moved to {name}") };
+                self.moving(all, words, move |s, ids| s.move_to_folder(ids, id, PATIENCE))
+            }
+        }
+    }
+
     fn run_on(&mut self, c: Cmd, target: &[i64]) -> Task {
         if target.is_empty() {
             return Task::none();

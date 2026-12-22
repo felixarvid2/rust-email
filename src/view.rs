@@ -2,8 +2,9 @@
 
 use cosmic::Element;
 use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::widget::{opaque, stack};
-use cosmic::iced::{Color, Length};
+use cosmic::iced::{Color, Length, Vector};
 use cosmic::widget::{self, button, column, container, mouse_area, row, text, text_input};
 use kuvert_core::engine::State;
 use kuvert_core::message::Category;
@@ -206,15 +207,9 @@ impl App {
         let mut place = |p: Place, icon, label: &'static str, count: usize, strong: bool| {
             let on = self.place == p && self.find.is_none();
             let c2 = std::mem::replace(&mut c, column::with_capacity(0));
-            c = c2.push(side_row(
-                look,
-                tinted(icon, 18, if on { look.accent_text } else { look.dim }),
-                label,
-                count,
-                strong,
-                on,
-                Message::Go(p),
-            ));
+            let e =
+                side_row(look, tinted(icon, 18, if on { look.accent_text } else { look.dim }), label, count, strong, on, Message::Go(p));
+            c = c2.push(self.droppable(look, p, e));
         };
         place(INBOX, "kuvert:inbox", tr("Inkorgen", "Inbox"), n.inbox, true);
         place(Place::Mail(View::Starred), "kuvert:star", tr("Stjärnmärkt", "Starred"), 0, false);
@@ -284,7 +279,7 @@ impl App {
                     on,
                     Message::Go(p),
                 );
-                c = c.push(container(e).padding([0, 0, 0, 16]));
+                c = c.push(container(self.droppable(look, p, e)).padding([0, 0, 0, 16]));
             }
         }
         c = c.push(gap(1.0, 4.0)).push(side_row(
@@ -541,11 +536,43 @@ impl App {
             .on_enter(Message::Hover(r.thread, true))
             .on_exit(Message::Hover(r.thread, false))
             .on_right_press(Message::Menu(Some(menu.clone())));
+        let many = if chosen { self.chosen.len() } else { 1 };
+        let b = widget::dnd_source::<Message, Dragged>(b)
+            .action(DndAction::Move)
+            .drag_content(|| Dragged)
+            .drag_icon(move |_| (dragged(many), cosmic::iced::core::widget::tree::State::None, Vector::new(-14.0, -10.0)))
+            .on_start(Some(Message::Drag(r.thread)))
+            .on_cancel(Some(Message::DragEnd))
+            .on_finish(Some(Message::DragEnd));
         let mut p = widget::popover(b).on_close(Message::Menu(None)).position(widget::popover::Position::Bottom);
         if self.menu == Some(menu) {
             p = p.popup(self.row_menu(look, r));
         }
         p.into()
+    }
+
+    /// A place in the sidebar that conversations can be dropped on.
+    fn droppable<'a>(&self, look: Look, p: Place, e: Element<'a, Message>) -> Element<'a, Message> {
+        let Some(s) = spot(p) else { return e };
+        let over = self.over == Some(s);
+        let e = container(e).class(if over {
+            look.framed(alpha(look.accent, 0.15), look.m, look.accent, 1.5)
+        } else {
+            look.plate(Color::TRANSPARENT, look.m)
+        });
+        // The same every time, as what is held over it was given the old one
+        let id = match s {
+            Spot::Do(c) => 0x6b75_0000 + c as u64,
+            Spot::Folder(id) => 0x6b76_0000_0000 + id.unsigned_abs(),
+        };
+        widget::dnd_destination(e, vec![DRAGGED.into()])
+            .drag_id(id)
+            .action(DndAction::Move)
+            .preferred_action(DndAction::Move)
+            .on_enter(move |_, _, _| Message::DragOver(s, true))
+            .on_leave(move || Message::DragOver(s, false))
+            .on_finish(move |_, _, _, _, _| Message::DropOn(s))
+            .into()
     }
 
     /// For all that are chosen, when it is one of them.
@@ -645,6 +672,53 @@ fn tab<'a>(look: Look, k: Category, n: usize, on: bool) -> Element<'a, Message> 
         r = r.push(small(n.to_string()).size(11.5).width(Length::Shrink).class(color(ink)));
     }
     button::custom(r).padding([6, 10]).class(look.flat(on, look.m)).on_press(Message::Tab(k)).into()
+}
+
+/// What is dragged from the list. Other programs are told nothing of it, and
+/// what they drag here themselves moves nothing.
+struct Dragged;
+
+const DRAGGED: &str = "application/x-kuvert-conversations";
+
+impl cosmic::iced::clipboard::mime::AsMimeTypes for Dragged {
+    fn available(&self) -> std::borrow::Cow<'static, [String]> {
+        vec![DRAGGED.to_string()].into()
+    }
+
+    fn as_bytes(&self, mime: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+        (mime == DRAGGED).then(|| b"1".as_slice().into())
+    }
+}
+
+fn dragged(n: usize) -> Element<'static, ()> {
+    let look = Look::now();
+    let words = if sv() { format!("{n} samtal") } else { format!("{n} {}", if n == 1 { "conversation" } else { "conversations" }) };
+    let r = row::with_capacity(2)
+        .push(art::icon("kuvert:mail", 16))
+        .push(text::body(words).font(cosmic::font::semibold()))
+        .spacing(9)
+        .align_y(Vertical::Center);
+    container(r).padding([8, 14]).class(look.framed(look.raised()[1], look.m, look.accent, 1.0)).into()
+}
+
+/// Where in the sidebar conversations can be dropped, and what comes of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spot {
+    Do(Cmd),
+    Folder(i64),
+}
+
+fn spot(p: Place) -> Option<Spot> {
+    Some(match p {
+        Place::Mail(View::Role(Role::Inbox)) => Spot::Do(Cmd::ToInbox),
+        Place::Mail(View::Role(Role::Archive)) => Spot::Do(Cmd::Archive),
+        Place::Mail(View::Role(Role::Junk)) => Spot::Do(Cmd::Spam),
+        Place::Mail(View::Role(Role::Trash)) => Spot::Do(Cmd::Delete),
+        Place::Mail(View::Starred) => Spot::Do(Cmd::Star),
+        Place::Mail(View::Snoozed) => Spot::Do(Cmd::Snooze),
+        Place::Mail(View::Folder(id)) => Spot::Folder(id),
+        _ => return None,
+    })
 }
 
 fn side_row<'a>(
