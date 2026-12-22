@@ -196,7 +196,8 @@ pub type Discarded = (Option<Box<compose::Draft>>, Vec<(i64, Op)>);
 #[derive(Debug, Clone)]
 pub enum Undo {
     Move(Vec<(i64, Op)>),
-    Send(i64),
+    /// And what was archived with it.
+    Send(i64, Vec<(i64, Op)>),
     Snooze(Vec<i64>),
     Block(String, Vec<(i64, Op)>),
     /// A sender whose mail always goes to a folder.
@@ -1368,7 +1369,17 @@ impl App {
                     Ok(())
                 })
             }
-            Undo::Send(id) => self.take_back(id),
+            Undo::Send(id, moves) => {
+                let t = self.take_back(id);
+                let (false, Some(post)) = (moves.is_empty(), self.post.clone()) else { return t };
+                let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
+                let back = self.write_down(move || {
+                    post.store.undo(&moves)?;
+                    post.work(accounts);
+                    Ok(())
+                });
+                Task::batch([t, back])
+            }
             Undo::Draft(which, subject, text) => {
                 // Not into another that has been opened since
                 if let Some(w) = self.writing.as_mut().filter(|w| w.id == which) {
@@ -1548,7 +1559,7 @@ impl App {
             match n {
                 Named::Escape => return self.escape(),
                 Named::Enter if m.control() && self.writing.is_some() && self.overlay.is_none() => {
-                    return self.write_update(WriteMessage::Send(None));
+                    return self.write_update(if m.shift() { WriteMessage::SendArchive } else { WriteMessage::Send(None) });
                 }
                 _ => {}
             }

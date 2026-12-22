@@ -1590,6 +1590,16 @@ impl Store {
         self.r().query_row("SELECT 1 FROM muted WHERE thread = ?1", [thread], |_| Ok(())).optional().map(|r| r.is_some()).map_err(e)
     }
 
+    /// What is in the inbox of the conversation that a message is an answer in.
+    pub fn answered_in(&self, account: i64, answers: &str) -> R<Vec<i64>> {
+        let c = self.r();
+        let mut q = c
+            .prepare("SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder WHERE f.role = 0 AND m.account = ?1 AND m.thread = (SELECT thread FROM refs WHERE account = ?1 AND message_id = ?2)")
+            .map_err(e)?;
+        let v = q.query_map(params![account, answers], |r| r.get(0));
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
     /// The newsletters that come, those that nobody reads first.
     pub fn subscriptions(&self) -> R<Vec<Subscription>> {
         let v: Vec<[i64; 3]> = {
@@ -2423,6 +2433,21 @@ mod tests {
         assert_eq!(v.len(), 3);
         assert_eq!(v[0], "Hej, det här är brev nummer 2.\n\n\nJa.");
         assert_eq!(s.written(a, "", 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_an_answer_is_about() {
+        let (s, a, [inb, sent, ..]) = store();
+        let v = [
+            arrived(1, "Bo <bo@b.se>", "Ett", "1", "", ""),
+            arrived(2, "Bo <bo@b.se>", "Re: Ett", "2", "<1>", ""),
+            arrived(3, "Bo <bo@b.se>", "Två", "3", "", ""),
+        ];
+        let ids = s.arrived(inb, &v).unwrap();
+        s.arrived(sent, &[arrived(1, "Jag <jag@exempel.se>", "Re: Ett", "4", "<2>", "")]).unwrap();
+        let answers = s.message(ids[1]).unwrap().unwrap().head.message_id;
+        assert_eq!(s.answered_in(a, &answers).unwrap(), ids[..2]);
+        assert!(s.answered_in(a, "").unwrap().is_empty() && s.answered_in(a + 1, &answers).unwrap().is_empty());
     }
 
     #[test]

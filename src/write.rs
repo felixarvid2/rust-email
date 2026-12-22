@@ -20,6 +20,7 @@ use kuvert_core::{files, size, sv, tr, when};
 
 use crate::app::{App, Menu, Message, Overlay, Task, Undo, blocking, future};
 use crate::art;
+use crate::cmd::Cmd;
 use crate::dialogs::Dialog;
 use crate::panel::PanelMessage;
 use crate::reader::{menu, paper, plate};
@@ -34,6 +35,9 @@ pub enum Field {
     Cc,
     Bcc,
 }
+
+/// What was put in the archive when an answer was sent.
+type Moves = Vec<(i64, kuvert_core::store::Op)>;
 
 #[derive(Debug, Clone)]
 pub enum WriteMessage {
@@ -62,9 +66,11 @@ pub enum WriteMessage {
     Save(u64),
     /// At once, or at a time.
     Send(Option<i64>),
+    /// At once, and the conversation leaves the inbox.
+    SendArchive,
     /// The user has seen what there is to doubt.
     SendAnyway(Option<i64>),
-    Queued(u64, Result<i64, String>, Option<i64>),
+    Queued(u64, Result<(i64, Moves), String>, Option<i64>),
     /// Days until the user wants to know that nobody has answered.
     Remind(Option<u32>),
     Template(i64),
@@ -100,6 +106,8 @@ pub struct Writing {
     suggested: Vec<Address>,
     field: Field,
     sending: bool,
+    /// What it answers goes to the archive when it is sent.
+    archive: bool,
     /// Files are held over it.
     over: bool,
     /// The agent's field is open, and what is written in it.
@@ -287,6 +295,7 @@ impl App {
             suggested: vec![],
             field: Field::To,
             sending: false,
+            archive: false,
             over: false,
             agent: false,
             wish: String::new(),
@@ -615,8 +624,10 @@ impl App {
                     Task::none()
                 }
             }
-            WriteMessage::Send(at) => {
+            WriteMessage::Send(_) | WriteMessage::SendArchive => {
                 let d = w.now();
+                w.archive = matches!(m, WriteMessage::SendArchive);
+                let at = if let WriteMessage::Send(at) = m { at } else { None };
                 self.menu = None;
                 if let Some(p) = d.problem() {
                     return self.say(p);
@@ -690,9 +701,9 @@ impl App {
 
     /// A message has been made ready to go, or could not be. The user may have
     /// left it by then, and begun with another.
-    fn queued(&mut self, which: u64, r: Result<i64, String>, at: Option<i64>) -> Task {
+    fn queued(&mut self, which: u64, r: Result<(i64, Moves), String>, at: Option<i64>) -> Task {
         let here = self.writing.as_mut().filter(|w| w.id == which);
-        let id = match (r, here) {
+        let (id, moves) = match (r, here) {
             (Ok(id), here) => {
                 if here.is_some() {
                     self.writing = None;
@@ -710,16 +721,20 @@ impl App {
             }
         };
         let words = match at {
+            None if !moves.is_empty() => tr("Skickar, och arkiverar samtalet …", "Sending, and archiving the conversation …").into(),
             Some(t) if sv() => format!("Skickas {}", when::long(t)),
             Some(t) => format!("Will be sent {}", when::long(t)),
             None => tr("Skickar …", "Sending …").into(),
         };
         let seconds = if at.is_some() { 6 } else { u64::from(self.config.undo_seconds) };
+        if !moves.is_empty() {
+            self.open = None;
+        }
         let t = self.refresh();
         if seconds == 0 {
             return t;
         }
-        Task::batch([t, self.toast(words, Some(Undo::Send(id)), seconds)])
+        Task::batch([t, self.toast(words, Some(Undo::Send(id, moves)), seconds)])
     }
 
     pub fn save_template(&mut self, name: &str) -> Task {
@@ -759,7 +774,7 @@ impl App {
         let Some(w) = &mut self.writing else { return Task::none() };
         let which = w.id;
         w.sending = true;
-        let (draft, account, saved) = (w.now(), w.account, w.saved);
+        let (draft, account, saved, archive) = (w.now(), w.account, w.saved, w.archive);
         let wait = i64::from(self.config.undo_seconds);
         blocking(
             move || {
@@ -768,8 +783,11 @@ impl App {
                 if let Some(s) = saved {
                     post.store.drop_draft(s)?;
                 }
+                // It is on its way, whatever comes of this
+                let old = if archive { post.store.answered_in(account, &draft.answers).unwrap_or_default() } else { vec![] };
+                let moves = post.store.move_to(&old, kuvert_core::store::Role::Archive, wait.max(crate::app::PATIENCE)).unwrap_or_default();
                 post.work([account]);
-                Ok(id)
+                Ok((id, moves))
             },
             move |r| say(WriteMessage::Queued(which, r, at)),
         )
@@ -961,17 +979,26 @@ impl App {
             true,
             (!w.sending && !w.busy).then(|| say(WriteMessage::Send(None))),
         );
-        let send = cosmic::widget::tooltip(send, text::caption("Ctrl+Enter"), cosmic::widget::tooltip::Position::Top);
+        let answer = !w.draft.answers.is_empty();
+        let keys = if answer {
+            tr("Ctrl+Enter, och med Skift arkiveras samtalet också", "Ctrl+Enter, and with Shift the conversation is archived too")
+        } else {
+            "Ctrl+Enter"
+        };
+        let send = cosmic::widget::tooltip(send, text::caption(keys), cosmic::widget::tooltip::Position::Top);
         let later = icon_button(
             look,
             "kuvert:snooze",
-            tr("Skicka senare", "Send later").into(),
+            if answer { tr("Fler sätt att skicka", "More ways to send") } else { tr("Skicka senare", "Send later") }.into(),
             self.menu == Some(Menu::Later),
             Some(Message::Menu(Some(Menu::Later))),
         );
         let mut later = popover(later).on_close(Message::Menu(None)).position(popover::Position::Top);
         if self.menu == Some(Menu::Later) {
-            let items = when::later().into_iter().map(|(s, t)| ("kuvert:snooze", s, say(WriteMessage::Send(Some(t))))).collect();
+            let archive =
+                answer.then(|| (Cmd::Archive.icon(), tr("Skicka och arkivera", "Send and archive").into(), say(WriteMessage::SendArchive)));
+            let times = when::later().into_iter().map(|(s, t)| ("kuvert:snooze", s, say(WriteMessage::Send(Some(t)))));
+            let items = archive.into_iter().chain(times).collect();
             later = later.popup(menu(look, items));
         }
         let days = |n: u32| match (n, sv()) {

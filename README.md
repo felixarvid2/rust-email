@@ -19,6 +19,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Alla konton i en inkorg, med en färg för varje | Thunderbird, Apple Mail, Mimestream | |
 | Mejl från människor för sig, notiser och nyhetsbrev för sig | Gmail, Outlook, Superhuman | Ctrl+Tab |
 | Ångra skickat, 5 till 30 sekunder | Gmail | Ctrl+Z |
+| Skicka och arkivera samtalet på en gång | Gmail, Superhuman | Ctrl+Skift+Enter |
 | Snooza, och skicka senare | Gmail, Spark | Ctrl+B |
 | Allt i ett fält: kommandon, mappar och sökning | Superhuman | Ctrl+K |
 | En bokstav räcker: `e` arkiverar, `r` svarar, `j` och `k` bläddrar | Gmail | F1 visar alla |
