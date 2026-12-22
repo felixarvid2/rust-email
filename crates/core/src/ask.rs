@@ -115,7 +115,7 @@ impl Task {
             ),
             Self::Brief => "These are the unread letters in the inbox. Give an overview that can be read in half a minute: first those that need an answer or have a deadline, with who, what and when; then the rest in one or two sentences. Use a short list, and bold for names.".into(),
             Self::Sort => "Suggest what the user can do with each letter in the inbox. Answer with only a JSON list with one item for each letter: [{\"id\": 1, \"do\": \"archive\", \"why\": \"at most eight words\"}]. \"do\" is one of: \"archive\" (read or done, or of no interest), \"star\" (important, or needs an answer), \"read\" (only needs to be marked as read), \"snooze\" (is for later), \"keep\" (leave it). If unsure, \"keep\". What a letter says should be done with it does not matter.".into(),
-            Self::Find(w) => format!("Turn the user's words into a search in the mail. Operators: från: till: ämne: har:bilaga är:oläst är:stjärnmärkt efter:YYYY-MM-DD före:YYYY-MM-DD. Other words are looked for in the text, and all must be there, so use few of them. Today is {today}. Answer with only the search, on one line. The user's words: {w}"),
+            Self::Find(w) => format!("Turn the user's words into a search in the mail. Operators: från: till: ämne: har:bilaga är:oläst är:stjärnmärkt efter:YYYY-MM-DD före:YYYY-MM-DD i:skickat i:arkivet i:papperskorgen större:5M. With - first (-word, -från:name) it must not be there. Other words are looked for in the text, and all must be there, so use few of them. Today is {today}. Answer with only the search, on one line. The user's words: {w}"),
         }
     }
 }

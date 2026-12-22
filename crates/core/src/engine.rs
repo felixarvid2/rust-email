@@ -637,10 +637,10 @@ impl Reader {
         // Gmail has everything in one place
         let roles: &[Role] =
             if self.login.provider == Provider::Google { &[Role::Archive] } else { &[Role::Inbox, Role::Archive, Role::Sent] };
-        for r in roles {
+        for r in q.place.as_ref().map_or(roles, std::slice::from_ref) {
             folders.extend(self.store.folder_of(self.account, *r)?);
         }
-        if self.login.provider != Provider::Google {
+        if self.login.provider != Provider::Google && q.place.is_none() {
             folders.extend(
                 self.store.folders()?.into_iter().filter(|f| f.account == self.account && f.role == Role::Other).map(|f| f.id).take(15),
             );

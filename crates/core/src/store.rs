@@ -919,6 +919,8 @@ impl Store {
         let mut args: Vec<Value> = vec![];
         let mut and = vec![];
         match f.view {
+            // Asked for by its name, it is looked in whatever it is
+            View::Everywhere if f.query.place.is_some() => and.push(format!("f.role = {}", f.query.place.unwrap_or(Role::Inbox) as i64)),
             // Asked for only when there are any: it costs the use of the index
             View::Role(Role::Inbox) if self.any_back()? => and.push("(f.role = 0 OR m.back = 1)".into()),
             View::Role(r) => and.push(format!("f.role = {}", r as i64)),
@@ -942,11 +944,14 @@ impl Store {
         } else if q.unread == Some(false) {
             and.push("m.seen = 1".into());
         }
-        if q.files {
-            and.push("m.files = 1".into());
+        if let Some(is) = q.files {
+            and.push(format!("m.files = {}", i64::from(is)));
         }
-        if q.starred {
-            and.push("m.starred = 1".into());
+        if let Some(is) = q.starred {
+            and.push(format!("m.starred = {}", i64::from(is)));
+        }
+        if let Some(n) = q.larger {
+            and.push(format!("m.size >= {n}"));
         }
         if let Some(t) = q.after {
             and.push(format!("m.date >= {t}"));
@@ -959,6 +964,10 @@ impl Store {
             args.push(w.into());
         } else if !q.words.is_empty() {
             return Ok(vec![]);
+        }
+        if let Some(w) = q.fts_not() {
+            and.push("m.id NOT IN (SELECT rowid FROM words WHERE words MATCH ?)".into());
+            args.push(w.into());
         }
         let sql = format!(
             "SELECT m.thread, MAX(m.sort), group_concat(m.id), MIN(m.seen), MAX(m.starred), MAX(m.files), MIN({KIND}), MIN(m.snoozed), m.id, MAX(m.back AND f.role = 1), EXISTS(SELECT 1 FROM muted u WHERE u.account = m.account AND u.thread = m.thread) FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN senders s ON s.email = m.from_email WHERE {} GROUP BY m.thread ORDER BY MAX(m.sort) DESC, m.thread DESC LIMIT {}",
@@ -1970,6 +1979,8 @@ mod tests {
         assert_eq!(find("STATION"), ["Annat"]);
         assert_eq!(find("från:anna"), ["Räksmörgås"]);
         assert_eq!(find("från:anna@b.se is:unread"), ["Räksmörgås"]);
+        assert!(find("räksmörgås -från:anna").is_empty() && find("i:skickat räksmörgås").is_empty() && find("större:9M").is_empty());
+        assert_eq!(find("räksmörgås -från:bo i:inkorgen"), ["Räksmörgås"]);
         assert!(find("från:bo räksmörgås").is_empty() && find("har:bilaga").is_empty());
         assert_eq!(find("\"stationen klockan\" efter:2026-01-01"), ["Annat"]);
         assert_eq!(inbox(&s)[0].preview, "Vi ses på stationen klockan tre.");
