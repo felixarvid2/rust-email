@@ -21,7 +21,7 @@ use kuvert_core::store::{self, Account, Counts, Filter, Folder, Op, Outgoing, Ro
 use kuvert_core::{compose, mails, sv, tr, when};
 
 use crate::cmd::Cmd;
-use crate::dialogs::{Dialog, DialogMessage};
+use crate::dialogs::{Always, Dialog, DialogMessage};
 use crate::login::{LoginMessage, LoginPage};
 use crate::palette::{Palette, PaletteMessage};
 use crate::panel::{Panel, PanelMessage};
@@ -119,6 +119,7 @@ pub enum Message {
         result: Result<Vec<(i64, Op)>, String>,
     },
     Tidied(String, Result<crate::panel::Tidied, String>),
+    Ruled(String, Undo),
     Done(Result<(), String>),
     Menu(Option<Menu>),
     SnoozeUntil(i64),
@@ -189,6 +190,8 @@ pub enum Undo {
     Send(i64),
     Snooze(Vec<i64>),
     Block(String, Vec<(i64, Op)>),
+    /// A sender whose mail always goes to a folder.
+    Rule(i64, String, Vec<(i64, Op)>),
     Mute(Vec<i64>, Vec<(i64, Op)>),
     /// A draft that was thrown away, and what it was begun from.
     Discard(i64, Option<Box<compose::Draft>>, Vec<(i64, Op)>),
@@ -257,6 +260,7 @@ pub struct App {
     /// Those that are to go before the end.
     quitting: Option<Vec<i64>>,
     pub blocked: Vec<kuvert_core::address::Address>,
+    pub rules: Vec<(i64, String, i64)>,
     pub templates: Vec<store::Template>,
     pub autostart: bool,
     /// When the clocks were last looked at, to notice that the computer has slept.
@@ -361,6 +365,7 @@ impl Application for App {
             focused: true,
             quitting: None,
             blocked: vec![],
+            rules: vec![],
             templates: vec![],
             autostart: kuvert_core::config::autostart(),
             clocks: (when::now(), std::time::Instant::now()),
@@ -656,13 +661,22 @@ impl App {
         words: String,
         f: impl FnOnce(&store::Store, &[i64]) -> Result<Vec<(i64, Op)>, String> + Send + 'static,
     ) -> Task {
+        let words = if threads.len() > 1 { format!("{words}: {}", mails(threads.len())) } else { words };
+        self.moving_then(threads, f, move |result| Message::Moved { words, result })
+    }
+
+    fn moving_then(
+        &mut self,
+        threads: &[i64],
+        f: impl FnOnce(&store::Store, &[i64]) -> Result<Vec<(i64, Op)>, String> + Send + 'static,
+        then: impl FnOnce(Result<Vec<(i64, Op)>, String>) -> Message + Send + 'static,
+    ) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
         let ids = self.messages_of(threads);
         if ids.is_empty() {
             return Task::none();
         }
         let accounts = self.accounts_of(threads);
-        let words = if threads.len() > 1 { format!("{words}: {}", mails(threads.len())) } else { words };
         let shown = self.take_out(threads);
         let work = blocking(
             move || {
@@ -670,7 +684,7 @@ impl App {
                 post.work(accounts);
                 r
             },
-            move |result| Message::Moved { words, result },
+            then,
         );
         Task::batch([shown, work])
     }
@@ -937,6 +951,10 @@ impl App {
                 };
                 Task::batch([t, said])
             }
+            Message::Ruled(words, undo) => {
+                let t = self.refresh();
+                Task::batch([t, self.toast(words, Some(undo), 8)])
+            }
             Message::Done(r) => {
                 let t = self.refresh();
                 match r {
@@ -961,11 +979,40 @@ impl App {
             }
             Message::MoveInto(folder) => {
                 self.menu = None;
-                self.overlay = None;
+                let always = match self.overlay.take() {
+                    Some(Overlay::Dialog(d)) => match *d {
+                        Dialog::Folders(_, a) => a,
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let threads = self.target();
-                let name = self.folders.iter().find(|f| f.id == folder).map(|f| f.title.clone()).unwrap_or_default();
+                let name = self.folders.iter().find(|f| f.id == folder).map(|f| f.words().to_string()).unwrap_or_default();
                 let words = if sv() { format!("Flyttat till {name}") } else { format!("Moved to {name}") };
-                self.moving(&threads, words, move |s, ids| s.move_to_folder(ids, folder, PATIENCE))
+                let Some(Always { account, email, on, was }) = always.filter(|a| a.on || a.was) else {
+                    return self.moving(&threads, words, move |s, ids| s.move_to_folder(ids, folder, PATIENCE));
+                };
+                // In the inbox is where all goes without one
+                let on = on && !self.folders.iter().any(|f| f.id == folder && f.role == Role::Inbox);
+                let words = match (on, sv()) {
+                    (false, _) => words,
+                    (_, true) => format!("{words}. Dit går nu allt från {email}"),
+                    (_, false) => format!("{words}. All from {email} goes there now"),
+                };
+                let who = email.clone();
+                let work = move |s: &store::Store, ids: &[i64]| {
+                    s.set_rule(account, &who, on.then_some(folder))?;
+                    s.move_to_folder(ids, folder, PATIENCE)
+                };
+                if on && !was {
+                    let done = move |r: Result<_, String>| match r {
+                        Ok(v) => Message::Ruled(words, Undo::Rule(account, email, v)),
+                        Err(e) => Message::Moved { words, result: Err(e) },
+                    };
+                    self.moving_then(&threads, work, done)
+                } else {
+                    self.moving(&threads, words, work)
+                }
             }
             Message::Teach(k) => {
                 self.menu = None;
@@ -1220,6 +1267,15 @@ impl App {
                     post.store.block(&email, false)?;
                     post.store.undo(&moves)?;
                     post.work(accounts);
+                    Ok(())
+                })
+            }
+            Undo::Rule(account, email, moves) => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                self.write_down(move || {
+                    post.store.set_rule(account, &email, None)?;
+                    post.store.undo(&moves)?;
+                    post.work([account]);
                     Ok(())
                 })
             }
@@ -1584,6 +1640,7 @@ impl App {
     pub fn look_up(&mut self) {
         if let Some(p) = &self.post {
             self.blocked = p.store.blocked().unwrap_or_default();
+            self.rules = p.store.rules().unwrap_or_default();
             self.templates = p.store.templates().unwrap_or_default();
         }
     }
@@ -1677,7 +1734,18 @@ impl App {
                         self.open = None;
                     }
                 }
-                self.ask(if c == Cmd::Snooze { Dialog::Snooze } else { Dialog::Folders(String::new()) })
+                if c == Cmd::Snooze {
+                    return self.ask(Dialog::Snooze);
+                }
+                // One conversation is with somebody, whose mail may all go there
+                self.look_up();
+                let who = self.post.as_ref().filter(|_| target.len() == 1).and_then(|p| p.store.sender_in(target[0], &self.own()).ok()?);
+                let account = self.accounts_of(target).into_iter().next();
+                let always = who.zip(account).map(|(email, account)| {
+                    let was = self.rules.iter().any(|(a, e, _)| *a == account && e.eq_ignore_ascii_case(&email));
+                    Always { account, email, on: was, was }
+                });
+                self.ask(Dialog::Folders(String::new(), always))
             }
             _ => Task::none(),
         }

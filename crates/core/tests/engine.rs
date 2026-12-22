@@ -238,6 +238,12 @@ async fn story(servers: &Servers) {
     engine.tell(me, Command::Search(q));
     assert_eq!(until(&mut rx, "an answer", |e| matches!(e, Event::Searched(..))).await, Event::Searched(me, Ok(0)));
 
+    // ── A folder that was not there, and one that the server will not have
+    engine.tell(me, Command::NewFolder("Räkningar & kvitton".into()));
+    soon("a new folder", || store.folders().unwrap().iter().any(|f| f.title == "Räkningar & kvitton" && f.role == Role::Other)).await;
+    engine.tell(me, Command::NewFolder("Räkningar & kvitton".into()));
+    until(&mut rx, "a refusal", |e| matches!(e, Event::Refused(_))).await;
+
     // ── Another account beside the first
     let (l, client) = log_in(Provider::Microsoft, false).await;
     let other = engine.add(l, client).await.unwrap();

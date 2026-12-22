@@ -110,6 +110,14 @@ pub struct Folder {
     pub unread: usize,
 }
 
+impl Folder {
+    /// What it is called to the user: the server's own words for those that
+    /// all have are seldom theirs.
+    pub fn words(&self) -> &str {
+        if self.role == Role::Other { &self.title } else { self.role.words() }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flags {
     pub seen: bool,
@@ -342,6 +350,7 @@ ALTER TABLE senders ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE muted(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, thread INTEGER NOT NULL, PRIMARY KEY(account, thread)) WITHOUT ROWID;
 CREATE TABLE awaits(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, message_id TEXT NOT NULL, at INTEGER NOT NULL, subject TEXT, PRIMARY KEY(account, message_id)) WITHOUT ROWID;
 CREATE TABLE templates(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, body TEXT NOT NULL);
+CREATE TABLE rules(account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, email TEXT NOT NULL COLLATE NOCASE, folder INTEGER NOT NULL REFERENCES folders ON DELETE CASCADE, since INTEGER NOT NULL, PRIMARY KEY(account, email)) WITHOUT ROWID;
 CREATE TABLE replies(uid TEXT PRIMARY KEY, answer INTEGER NOT NULL) WITHOUT ROWID;
 ALTER TABLE ops ADD COLUMN begun INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outbox ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
@@ -671,7 +680,7 @@ impl Store {
             t.query_row("SELECT account, role FROM folders WHERE id = ?1", [folder], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
         let role = Role::from_number(role);
         let mut new = vec![];
-        let mut away = vec![];
+        let (mut away, mut sorted) = (vec![], vec![]);
         for a in all.iter().filter(|a| !leaving.contains(&a.uid)) {
             // The first lines have the server's own marks in them, so nobody
             // can make another message that is taken for this one
@@ -769,8 +778,18 @@ impl Store {
                 let is = |sql: &str, args: &[&dyn rusqlite::ToSql]| {
                     t.query_row(sql, args, |_| Ok(())).optional().map(|r| r.is_some()).map_err(e)
                 };
+                // Only what is new: older mail may have been put here by the
+                // user, and a borrowed address gets no place of honour
+                let sql = "SELECT folder FROM rules WHERE account = ?1 AND email = ?2 AND since <= ?3";
+                let ruled: Option<i64> = t
+                    .query_row(sql, params![account, head.from.email, a.received.max(head.date)], |r| r.get(0))
+                    .optional()
+                    .map_err(e)?
+                    .filter(|_| (first || only_archived) && head.auth != message::Auth::Fail);
                 if is("SELECT 1 FROM senders WHERE email = ?1 AND blocked = 1", &[&head.from.email])? {
                     away.push((id, Role::Junk));
+                } else if let Some(to) = ruled {
+                    sorted.push((id, to));
                 } else if is("SELECT 1 FROM muted WHERE account = ?1 AND thread = ?2", &[&account, &thread])? {
                     away.push((id, Role::Archive));
                 }
@@ -784,6 +803,10 @@ impl Store {
         }
         t.commit().map_err(e)?;
         drop(c);
+        for (id, to) in sorted {
+            let _ = self.move_to_folder(&[id], to, 0);
+            new.retain(|n| *n != id);
+        }
         for (id, to) in away {
             // Without such a folder it stays, but is not told of
             let _ = self.move_to(&[id], to, 0);
@@ -1589,6 +1612,29 @@ impl Store {
         v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
+    /// What comes from there goes to that folder from now on, or nowhere else
+    /// than the inbox.
+    pub fn set_rule(&self, account: i64, email: &str, folder: Option<i64>) -> R<()> {
+        let c = self.c();
+        match folder {
+            Some(f) => c.execute(
+                "INSERT OR REPLACE INTO rules(account, email, folder, since) VALUES(?1, ?2, ?3, ?4)",
+                params![account, email, f, when::now()],
+            ),
+            None => c.execute("DELETE FROM rules WHERE account = ?1 AND email = ?2", params![account, email]),
+        }
+        .map_err(e)?;
+        Ok(())
+    }
+
+    /// The account, the sender and the folder of each.
+    pub fn rules(&self) -> R<Vec<(i64, String, i64)>> {
+        let c = self.r();
+        let mut q = c.prepare("SELECT account, email, folder FROM rules ORDER BY email, account").map_err(e)?;
+        let v = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
     pub fn blocked(&self) -> R<Vec<Address>> {
         let c = self.r();
         let mut q = c.prepare("SELECT name, email FROM senders WHERE blocked = 1 ORDER BY email").map_err(e)?;
@@ -2306,6 +2352,27 @@ mod tests {
         s.begin(s.waiting(a, when::now()).unwrap()[0].id).unwrap();
         s.begin_again(a).unwrap();
         assert_eq!(s.waiting(a, when::now()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sorted_by_who_wrote() {
+        let (s, a, [inb, _, all, _]) = store();
+        let get = |uid, from: &str, more: &str| {
+            let mut x = arrived(uid, from, &format!("nr {uid}"), &uid.to_string(), "", more);
+            x.received = when::now() + 5;
+            x
+        };
+        s.set_rule(a, "Bo@bosse.se", Some(all)).unwrap();
+        // What is new from there, and nothing else, and without a word
+        let mut old = get(1, "Bo <bo@bosse.se>", "");
+        old.received = 0;
+        old.header = String::from_utf8(old.header).unwrap().replace(" 2026 ", " 2020 ").into_bytes();
+        let told = s.arrived(inb, &[old, get(2, "Bo <bo@bosse.se>", ""), get(3, "Anna <anna@bosse.se>", "")]).unwrap();
+        assert_eq!(told.len(), 2);
+        assert_eq!(s.list(&Filter::new(View::Folder(all))).unwrap()[0].subject, "nr 2");
+        assert_eq!(s.rules().unwrap(), [(a, "Bo@bosse.se".to_string(), all)]);
+        s.set_rule(a, "bo@bosse.se", None).unwrap();
+        assert_eq!(s.arrived(inb, &[get(4, "Bo <bo@bosse.se>", "")]).unwrap().len(), 1);
     }
 
     #[test]

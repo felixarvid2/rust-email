@@ -5,16 +5,17 @@ use cosmic::iced::Length;
 use cosmic::iced::advanced::text::Wrapping;
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::{Color, clipboard};
-use cosmic::widget::{Id, button, column, container, row, text, text_input, toggler};
+use cosmic::widget::{Id, button, checkbox, column, container, row, text, text_input, toggler};
 use kuvert_core::agent::Setup;
 use kuvert_core::compose::Draft;
+use kuvert_core::engine::Command;
 use kuvert_core::links::Doubt;
 use kuvert_core::message::Auth;
 use kuvert_core::provider::Provider;
-use kuvert_core::store::{self, Account, Role, Subscription};
+use kuvert_core::store::{self, Account, Role, Subscription, View};
 use kuvert_core::{files, fuzzy, remote, sv, tr, when};
 
-use crate::app::{App, Message, Overlay, Task, blocking, future, launch};
+use crate::app::{App, Message, Overlay, Place, Task, blocking, future, launch};
 use crate::art;
 use crate::cmd::Cmd;
 use crate::login::LoginMessage;
@@ -28,7 +29,7 @@ pub enum Dialog {
     Settings(Option<Edited>),
     Keys,
     Snooze,
-    Folders(String),
+    Folders(String, Option<Always>),
     /// Where a link leads, what is odd about it, and whether the message is.
     Link(String, Vec<Doubt>, bool),
     RiskyFile(i64, usize, String),
@@ -40,6 +41,14 @@ pub enum Dialog {
     Lists(Option<Vec<List>>),
     /// What a template is to be called.
     Template(String),
+}
+
+/// Whether all that comes from the sender is to go to the same folder.
+pub struct Always {
+    pub account: i64,
+    pub email: String,
+    pub on: bool,
+    pub was: bool,
 }
 
 /// One of them, and what the user has done about it just now. It stays where
@@ -74,6 +83,10 @@ pub enum DialogMessage {
     LogOut(i64),
     ForgetPictures(String),
     Unblock(String),
+    Always(bool),
+    /// A folder that is not there yet: it shows when the server has made it.
+    NewFolder(i64, String),
+    DropRule(i64, String),
     DropTemplate(i64),
     Lists(Result<Vec<Subscription>, String>),
     /// By the number of its newest message.
@@ -109,7 +122,7 @@ impl Dialog {
 
     pub fn start(&self) -> Task {
         match self {
-            Self::Folders(_) | Self::Template(_) => text_input::focus(field()),
+            Self::Folders(..) | Self::Template(_) => text_input::focus(field()),
             _ => crate::app::unfocus(),
         }
     }
@@ -124,20 +137,43 @@ impl App {
     }
 
     /// The folders of the accounts that the chosen conversations are in.
-    fn suited(&self, query: &str) -> Vec<&store::Folder> {
+    /// The one that all that is to be moved is in.
+    fn one_account(&self) -> Option<i64> {
         let target = self.target();
-        let accounts: Vec<i64> = self.rows.iter().filter(|r| target.contains(&r.thread)).map(|r| r.account).collect();
-        let accounts =
-            if accounts.is_empty() { self.open.iter().flat_map(|c| c.letters.iter().map(|l| l.m.account)).collect() } else { accounts };
+        let mut all: Vec<i64> = self.rows.iter().filter(|r| target.contains(&r.thread)).map(|r| r.account).collect();
+        if all.is_empty() {
+            all = self.open.iter().flat_map(|c| c.letters.iter().map(|l| l.m.account)).collect();
+        }
+        all.dedup();
+        if let [a] = all[..] { Some(a) } else { None }
+    }
+
+    /// What has been written, when there is no such folder.
+    fn unmade(&self, query: &str) -> Option<DialogMessage> {
+        let (name, account) = (query.trim(), self.one_account()?);
+        let known =
+            |f: &store::Folder| f.account == account && [f.words(), &f.title].iter().any(|t| t.to_lowercase() == name.to_lowercase());
+        let good = !name.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control);
+        (good && !self.folders.iter().any(known)).then(|| DialogMessage::NewFolder(account, name.into()))
+    }
+
+    fn suited(&self, query: &str) -> Vec<&store::Folder> {
         // One folder cannot take what is in several accounts
-        let same = accounts.windows(2).all(|w| w[0] == w[1]);
+        let Some(account) = self.one_account() else { return vec![] };
+        // Where it is already
+        let here = Some(self.place).filter(|_| self.find.is_none());
         let mut v: Vec<(i32, &store::Folder)> = self
             .folders
             .iter()
-            .filter(|f| same && accounts.contains(&f.account) && !matches!(f.role, Role::Sent | Role::Drafts))
-            .filter_map(|f| Some((fuzzy::score(query, &f.title)?, f)))
+            .filter(|f| {
+                f.account == account
+                    && !matches!(f.role, Role::Sent | Role::Drafts)
+                    && here != Some(Place::Mail(View::Role(f.role)))
+                    && here != Some(Place::Mail(View::Folder(f.id)))
+            })
+            .filter_map(|f| Some((fuzzy::score(query, f.words())?, f)))
             .collect();
-        v.sort_by_key(|(p, f)| (std::cmp::Reverse(*p), f.role as i64 == Role::Other as i64, f.title.clone()));
+        v.sort_by_key(|(p, f)| (std::cmp::Reverse(*p), f.role as i64 == Role::Other as i64, f.words().to_string()));
         v.into_iter().map(|(_, f)| f).collect()
     }
 
@@ -153,7 +189,7 @@ impl App {
             }
             DialogMessage::Submit => self.submit(),
             DialogMessage::Input(s) => {
-                if let Some(Dialog::Folders(q) | Dialog::Template(q)) = self.dialog() {
+                if let Some(Dialog::Folders(q, _) | Dialog::Template(q)) = self.dialog() {
                     *q = s;
                 }
                 Task::none()
@@ -236,6 +272,24 @@ impl App {
             DialogMessage::ForgetPictures(s) => {
                 self.config.pictures_from.retain(|p| *p != s);
                 self.save_config()
+            }
+            DialogMessage::Always(on) => {
+                if let Some(Dialog::Folders(_, Some(a))) = self.dialog() {
+                    a.on = on;
+                }
+                Task::none()
+            }
+            DialogMessage::NewFolder(account, name) => {
+                if let Some(post) = &self.post {
+                    post.job(Job::Tell(account, Command::NewFolder(name.clone())));
+                }
+                let words = if sv() { format!("Skapar mappen {name} …") } else { format!("Making the folder {name} …") };
+                self.toast(words, None, 3)
+            }
+            DialogMessage::DropRule(account, email) => {
+                let r = self.post.as_ref().map_or(Ok(()), |p| p.store.set_rule(account, &email, None));
+                self.look_up();
+                r.map_or_else(|e| self.say(e), |()| Task::none())
             }
             DialogMessage::Unblock(s) => {
                 let r = self.post.as_ref().map_or(Ok(()), |p| p.store.block(&s, false));
@@ -377,12 +431,14 @@ impl App {
     /// The button that Enter stands for. Dangerous things have none.
     fn submit(&mut self) -> Task {
         let pick = match self.dialog() {
-            Some(Dialog::Folders(q)) => Some(q.clone()),
+            Some(Dialog::Folders(q, _)) => Some(q.clone()),
             _ => None,
         };
         if let Some(q) = pick {
             let first = self.suited(&q).first().map(|f| f.id);
-            self.overlay = None;
+            if let (None, Some(m)) = (first, self.unmade(&q)) {
+                return self.dialog_update(m);
+            }
             return first.map_or_else(Task::none, |id| crate::app::message(Message::MoveInto(id)));
         }
         if let Some(Dialog::Template(name)) = self.dialog() {
@@ -487,7 +543,7 @@ impl App {
                     420.0,
                 )
             }
-            Dialog::Folders(q) => {
+            Dialog::Folders(q, always) => {
                 let f = text_input::text_input(tr("Mapp", "Folder"), q.as_str())
                     .id(field())
                     .on_input(|s| say(DialogMessage::Input(s)))
@@ -495,13 +551,15 @@ impl App {
                     .width(Length::Fill);
                 let mut c = column::with_capacity(16).spacing(1);
                 let all = self.suited(q);
-                if all.is_empty() {
+                let unmade = self.unmade(q);
+                if all.is_empty() && unmade.is_none() {
                     c = c.push(quiet(look, tr("Ingen mapp passar.", "No folder fits.")));
                 }
+                let none = all.is_empty();
                 for (i, f) in all.into_iter().enumerate() {
                     let r = row::with_capacity(2)
                         .push(art::icon(crate::view::role_icon(f.role), 17))
-                        .push(line(f.title.as_str()))
+                        .push(line(f.words()))
                         .spacing(12)
                         .align_y(Vertical::Center);
                     c = c.push(
@@ -512,11 +570,25 @@ impl App {
                             .on_press(Message::MoveInto(f.id)),
                     );
                 }
-                let c = column::with_capacity(3)
+                if let Some(m) = unmade {
+                    let r = row::with_capacity(2)
+                        .push(art::icon("list-add-symbolic", 17))
+                        .push(line(format!("{}: {}", tr("Skapa mappen", "Make the folder"), q.trim())))
+                        .spacing(12)
+                        .align_y(Vertical::Center);
+                    c = c.push(button::custom(r).padding([9, 12]).width(Length::Fill).class(look.flat(none, look.m)).on_press(say(m)));
+                }
+                let mut c = column::with_capacity(4)
                     .push(title(tr("Flytta till", "Move to")))
                     .push(f)
                     .push(container(scroll(c)).max_height(380.0))
                     .spacing(12);
+                if let Some(a) = always {
+                    let words = format!("{} {}", tr("Gör alltid så med mejl från", "Always do so with mail from"), a.email);
+                    let words = text::body(words).size(13.5).wrapping(Wrapping::WordOrGlyph).width(Length::Fill);
+                    let b = checkbox(a.on).on_toggle(|on| say(DialogMessage::Always(on)));
+                    c = c.push(row::with_capacity(2).push(b).push(words).spacing(10).align_y(Vertical::Center));
+                }
                 (c.into(), 420.0)
             }
             Dialog::Link(to, doubts, suspect) => {
@@ -803,6 +875,18 @@ impl App {
                     .push(small(t.body.lines().next().unwrap_or_default()).wrapping(Wrapping::None).class(color(look.dim)))
                     .width(Length::Fill);
                 all = all.push(row::with_capacity(2).push(names).push(x(DialogMessage::DropTemplate(t.id))).align_y(Vertical::Center));
+            }
+        }
+        if !self.rules.is_empty() {
+            all = all.push(part(look, tr("Går alltid till en mapp", "Always goes to a folder")));
+            for (account, email, folder) in &self.rules {
+                let to = self.folders.iter().find(|f| f.id == *folder).map_or("", |f| f.words());
+                let names = column::with_capacity(2)
+                    .push(line(email.as_str()))
+                    .push(small(to).wrapping(Wrapping::None).class(color(look.dim)))
+                    .width(Length::Fill);
+                let gone = x(DialogMessage::DropRule(*account, email.clone()));
+                all = all.push(row::with_capacity(2).push(names).push(gone).align_y(Vertical::Center));
             }
         }
         if !self.blocked.is_empty() {

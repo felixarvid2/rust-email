@@ -336,6 +336,16 @@ impl Conn {
         Ok(roles(names, provider))
     }
 
+    pub async fn make_folder(&mut self, title: &str) -> Result<(), Fail> {
+        let name = quoted(&encode_name(title))?;
+        self.tell(&format!("CREATE {name}")).await?;
+        // Some programs show only those that are followed
+        match self.tell(&format!("SUBSCRIBE {name}")).await {
+            Err(Fail::No(_)) => Ok(()),
+            r => r,
+        }
+    }
+
     /// Returns how many there are, and the server's mark for its numbers.
     pub async fn select(&mut self, name: &str) -> Result<(u32, u32), Fail> {
         // What comes from here on is about another folder
@@ -714,6 +724,32 @@ fn decode_name(s: &str) -> String {
     crate::address::clean(&(out + rest))
 }
 
+fn encode_name(s: &str) -> String {
+    use base64::Engine as _;
+    use base64::alphabet::IMAP_MUTF7;
+    use base64::engine::{GeneralPurpose, general_purpose::NO_PAD};
+    let engine = GeneralPurpose::new(&IMAP_MUTF7, NO_PAD);
+    let (mut out, mut units) = (String::new(), vec![]);
+    let end = |units: &mut Vec<u8>, out: &mut String| {
+        if !units.is_empty() {
+            out.push_str(&format!("&{}-", engine.encode(std::mem::take(units))));
+        }
+    };
+    for c in s.chars() {
+        if matches!(c, ' '..='~') {
+            end(&mut units, &mut out);
+            out.push(c);
+            if c == '&' {
+                out.push('-');
+            }
+        } else {
+            units.extend(c.encode_utf16(&mut [0; 2]).iter().flat_map(|u| u.to_be_bytes()));
+        }
+    }
+    end(&mut units, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +759,10 @@ mod tests {
         assert_eq!(decode_name("Skr&AOQ-ppost"), "Skräppost");
         assert_eq!(decode_name("A &- B"), "A & B");
         assert_eq!(decode_name("&U,BTFw-/&ZeVnLIqe-"), "台北/日本語");
+        for s in ["Skräppost", "A & B", "台北/日本語", "Räkningar & kvitton 🎉", ""] {
+            assert_eq!(decode_name(&encode_name(s)), s);
+        }
+        assert_eq!(encode_name("Skräppost & Co"), "Skr&AOQ-ppost &- Co");
         assert_eq!(decode_name("&trasig"), "&trasig");
         assert_eq!(decode_name("a&!!-b"), "a&!!-b");
     }

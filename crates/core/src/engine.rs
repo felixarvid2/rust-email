@@ -76,6 +76,7 @@ pub enum Command {
     Folder(i64),
     Older(i64),
     Search(Query),
+    NewFolder(String),
 }
 
 /// The login of an account, which both its tasks use.
@@ -320,6 +321,7 @@ impl Reader {
         match c {
             Command::Body(id) => self.say(Event::NoBody(id, f.words().into())),
             Command::Search(_) => self.say(Event::Searched(self.account, Err(f.words().into()))),
+            Command::NewFolder(_) => self.say(Event::Refused(f.words().into())),
             _ => {}
         }
     }
@@ -453,6 +455,13 @@ impl Reader {
                 }
             },
             Command::Folder(id) => self.sync(c, id).await.or_else(lost),
+            Command::NewFolder(title) => match self.new_folder(c, &title).await {
+                Ok(()) => Ok(()),
+                Err(f) => {
+                    self.say(Event::Refused(f.words().into()));
+                    lost(f)
+                }
+            },
             Command::Older(id) => self.older(c, id).await.or_else(lost),
             Command::Search(q) => {
                 let r = self.search(c, &q).await;
@@ -460,6 +469,14 @@ impl Reader {
                 r.map(|_| ()).or_else(lost)
             }
         }
+    }
+
+    async fn new_folder(&mut self, c: &mut Conn, title: &str) -> Result<(), Fail> {
+        c.make_folder(title).await?;
+        let folders = c.folders(self.login.provider).await?;
+        self.store.set_folders(self.account, &folders)?;
+        self.say(Event::Changed);
+        Ok(())
     }
 
     /// The user's own folders, where rules on the server may put things. Only

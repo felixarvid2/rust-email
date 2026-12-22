@@ -31,6 +31,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Sammanfatta, föreslå svar, skriv åt mig | Gmail, Superhuman, Spark | Ctrl+J |
 | Svara på kallelser direkt i mejlet | Gmail, Outlook, Apple Mail | |
 | Tysta ett samtal, blockera en avsändare | Gmail, Outlook | `m` |
+| Lägg alltid mejl från en avsändare i en viss mapp, som skapas på stället | Gmail, Outlook, Thunderbird | `v` |
 | Påminnelse om ingen svarar | Gmail, Superhuman, Spark | |
 | Mallar för det du ofta skriver | Gmail, Outlook, Spark | |
 | Skriv från fler av dina adresser, och svara från den mejlet kom till | Gmail, Outlook, Thunderbird | |
