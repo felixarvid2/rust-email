@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
-use lettre::message::header::ContentType;
-use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
+use lettre::message::header::{ContentTransferEncoding, ContentType};
+use lettre::message::{Attachment, Body, Mailbox, MultiPart, SinglePart};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -367,10 +367,15 @@ impl Draft {
             }
             let data = std::fs::read(p).map_err(explain)?;
             // A message in a message may only be sent as it is
-            let plain = || data.is_ascii() && data.split(|b| *b == b'\n').all(|l| l.len() < 990);
-            let kind = if shown.to_lowercase().ends_with(".eml") && plain() { "message/rfc822" } else { files::mime(&shown) };
-            let kind = ContentType::parse(kind).map_err(|e| e.to_string())?;
-            attached.push(Attachment::new(files::safe_name(&shown)).body(data, kind));
+            let whole = |l: &[u8]| l.len() < 990 && l.ends_with(b"\r\n") && !l[..l.len() - 2].iter().any(|b| b"\r\0".contains(b));
+            let plain = || data.is_ascii() && data.split_inclusive(|b| *b == b'\n').all(whole);
+            let a = Attachment::new(files::safe_name(&shown));
+            attached.push(if shown.to_lowercase().ends_with(".eml") && plain() {
+                let kind = ContentType::parse("message/rfc822").map_err(|e| e.to_string())?;
+                a.body(Body::dangerous_pre_encoded(data, ContentTransferEncoding::SevenBit), kind)
+            } else {
+                a.body(data, ContentType::parse(files::mime(&shown)).map_err(|e| e.to_string())?)
+            });
         }
         let message = if attached.is_empty() {
             m.multipart(words)
@@ -742,13 +747,20 @@ mod tests {
             let body = crate::message::body(&b.raw);
             let raw = crate::message::attachment(&b.raw, body.attachments[0].index).unwrap();
             let same = crate::message::head(&raw).subject;
-            (String::from_utf8_lossy(&b.raw).contains("message/rfc822"), body.attachments.len(), same)
+            let s = String::from_utf8_lossy(&b.raw).into_owned();
+            let kind = s.split("message/rfc822").nth(1).map(|s| s.split("\r\n\r\n").next().unwrap().to_string());
+            assert!(kind.as_ref().is_none_or(|k| k.contains("Content-Transfer-Encoding: 7bit")), "{kind:?}");
+            (kind.is_some(), body.attachments.len(), same)
         };
-        let plain = b"From: a@b.se\r\nSubject: Hej\r\nMIME-Version: 1.0\r\n\r\nText\r\n";
-        assert_eq!(send(plain), (true, 1, "Hej".to_string()));
+        let long = format!("X-Long: {}\r\n", "a ".repeat(200));
+        let plain = [long.as_bytes(), b"From: a@b.se\r\nSubject: Hej\r\nMIME-Version: 1.0\r\n\r\nText\r\n"].concat();
+        assert_eq!(send(&plain), (true, 1, "Hej".to_string()));
         // That kind may not be sent in another form than it has
         assert_eq!(send("From: a@b.se\r\nSubject: Hej\r\n\r\nPå ön\r\n".as_bytes()), (false, 1, "Hej".to_string()));
-        assert_eq!(crate::message::attachment(plain, crate::message::WHOLE).unwrap(), plain);
+        let whole = |raw: &[u8]| crate::message::attachment(raw, crate::message::WHOLE).unwrap();
+        assert_eq!(whole(&plain), plain);
+        let secret = b"BCC: x@y.se,\r\n\tz@y.se\r\nTo: bo@b.se\r\nresent-bcc: q@y.se\r\n\r\nBcc: i texten\r\n";
+        assert_eq!(whole(secret), b"To: bo@b.se\r\n\r\nBcc: i texten\r\n");
     }
 
     #[test]

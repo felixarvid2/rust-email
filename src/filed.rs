@@ -53,11 +53,6 @@ impl Page {
         self.cursor.and_then(|c| self.all.iter().position(|f| of(f) == c))
     }
 
-    /// The conversation of the one that the keys are at.
-    pub fn thread(&self) -> Option<i64> {
-        self.at().map(|i| self.all[i].thread)
-    }
-
     /// How far down in the list a file is.
     fn down(&self, i: usize) -> f32 {
         let mut group = "";

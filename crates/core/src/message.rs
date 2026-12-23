@@ -420,17 +420,36 @@ fn name(part: &mail_parser::MessagePart, mime: &str) -> String {
     }
 }
 
-/// The place of the message itself, when it goes along as a file.
+/// The place of the message itself, when it goes along as a file. Those who
+/// got it without the others knowing are not told of there.
 pub const WHOLE: usize = u32::MAX as usize;
 
 /// One of the files, by its place in `Body::attachments`.
 pub fn attachment(raw: &[u8], index: usize) -> Option<Vec<u8>> {
     if index == WHOLE {
-        return Some(raw.to_vec()).filter(|r| !r.is_empty());
+        return Some(without_hidden(raw)).filter(|r| !r.is_empty());
     }
     let m = MessageParser::default().parse(raw)?;
     let part = m.attachments().nth(index)?;
     Some(part.contents().to_vec())
+}
+
+fn without_hidden(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let (mut head, mut hidden) = (true, false);
+    for l in raw.split_inclusive(|b| *b == b'\n') {
+        if head {
+            if !matches!(l.first(), Some(b' ' | b'\t')) {
+                let name = l.split(|b| *b == b':').next().unwrap_or_default().trim_ascii();
+                hidden = name.eq_ignore_ascii_case(b"bcc") || name.eq_ignore_ascii_case(b"resent-bcc");
+            }
+            head = !l.trim_ascii().is_empty();
+        }
+        if !(head && hidden) {
+            out.extend(l);
+        }
+    }
+    out
 }
 
 /// The message as HTML, as the sender wrote it.

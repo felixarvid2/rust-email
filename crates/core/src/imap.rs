@@ -496,32 +496,33 @@ impl Conn {
             let mut new = self.search(&[format!("UID {next}:*")]).await?;
             new.retain(|u| *u >= next);
             if let [one] = new[..] {
-                self.delete(one).await?;
+                self.delete(&one.to_string()).await?;
             }
         }
         Ok(uid)
     }
 
-    pub async fn mark(&mut self, uid: u32, star: bool, on: bool) -> Result<(), Fail> {
+    /// `uids`: one, or a set of them.
+    pub async fn mark(&mut self, uids: &str, star: bool, on: bool) -> Result<(), Fail> {
         let (sign, flag) = (if on { '+' } else { '-' }, if star { "\\Flagged" } else { "\\Seen" });
-        self.tell(&format!("UID STORE {uid} {sign}FLAGS.SILENT ({flag})")).await
+        self.tell(&format!("UID STORE {uids} {sign}FLAGS.SILENT ({flag})")).await
     }
 
-    pub async fn move_to(&mut self, uid: u32, folder: &str) -> Result<(), Fail> {
+    pub async fn move_to(&mut self, uids: &str, folder: &str) -> Result<(), Fail> {
         let folder = quoted(folder)?;
         if self.can_move {
-            return self.tell(&format!("UID MOVE {uid} {folder}")).await;
+            return self.tell(&format!("UID MOVE {uids} {folder}")).await;
         }
-        self.tell(&format!("UID COPY {uid} {folder}")).await?;
-        self.delete(uid).await
+        self.tell(&format!("UID COPY {uids} {folder}")).await?;
+        self.delete(uids).await
     }
 
-    /// Only this one. Without UIDPLUS it is only marked: EXPUNGE alone would
+    /// Only these. Without UIDPLUS it is only marked: EXPUNGE alone would
     /// take others that some other program has marked.
-    pub async fn delete(&mut self, uid: u32) -> Result<(), Fail> {
-        self.tell(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)")).await?;
+    pub async fn delete(&mut self, uids: &str) -> Result<(), Fail> {
+        self.tell(&format!("UID STORE {uids} +FLAGS.SILENT (\\Deleted)")).await?;
         if self.can_expunge {
-            self.tell(&format!("UID EXPUNGE {uid}")).await?;
+            self.tell(&format!("UID EXPUNGE {uids}")).await?;
         }
         Ok(())
     }

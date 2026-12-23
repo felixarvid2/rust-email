@@ -454,6 +454,25 @@ CREATE TRIGGER forget AFTER DELETE ON bodies BEGIN DELETE FROM attachments WHERE
 PRAGMA user_version = 3;
 ";
 
+/// For those who have tried what came between 0.2 and 0.3: each is done if it
+/// is not already.
+const FOURTH: [&str; 14] = [
+    "ALTER TABLE drafts ADD COLUMN due INTEGER",
+    "ALTER TABLE drafts ADD COLUMN trying TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE drafts ADD COLUMN there INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE drafts ADD COLUMN looked TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE senders ADD COLUMN dear INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE senders ADD COLUMN only_last INTEGER NOT NULL DEFAULT 0",
+    "CREATE TABLE searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL UNIQUE)",
+    "CREATE TABLE groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, members TEXT NOT NULL)",
+    "CREATE TABLE attachments(hash TEXT NOT NULL, place INTEGER NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(hash, place)) WITHOUT ROWID",
+    "CREATE TABLE unnamed AS SELECT DISTINCT hash FROM messages WHERE files = 1 AND worded = 1",
+    "CREATE INDEX filed ON messages(date) WHERE files = 1",
+    "DROP INDEX IF EXISTS listed",
+    "CREATE INDEX by_time ON messages(sort DESC, thread DESC, folder, seen, starred, files, snoozed, from_email, category, account, date)",
+    "CREATE TRIGGER forget AFTER DELETE ON bodies BEGIN DELETE FROM attachments WHERE hash = old.hash; END",
+];
+
 /// Seals and invitations, that are not files to the one who reads.
 const NO_FILES: [&str; 5] = [
     "application/pkcs7-signature",
@@ -585,8 +604,17 @@ impl Store {
             0 => c.execute_batch(&format!("BEGIN; {TABLES} {SECOND} {THIRD} COMMIT;")).map_err(e)?,
             1 => c.execute_batch(&format!("BEGIN; {SECOND} {THIRD} COMMIT;")).map_err(e)?,
             2 => c.execute_batch(&format!("BEGIN; {THIRD} COMMIT;")).map_err(e)?,
-            3 => {}
+            3 | 4 => {}
             _ => return Err(tr("Mejlen är sparad av en nyare Kuvert.", "The mail was saved by a newer Kuvert.").into()),
+        }
+        if version < 4 {
+            for s in FOURTH {
+                match c.execute_batch(s) {
+                    Err(x) if !x.to_string().contains("duplicate column") && !x.to_string().contains("already exists") => return Err(e(x)),
+                    _ => {}
+                }
+            }
+            c.execute_batch("PRAGMA user_version = 4").map_err(e)?;
         }
         c.execute("UPDATE ops SET begun = 0", []).map_err(e)?;
         // One that was being sent when the program ended may or may not have
@@ -908,6 +936,9 @@ impl Store {
                     && head.category == Category::News
                     && head.auth != message::Auth::Fail
                     && is("SELECT 1 FROM senders WHERE email = ?1 AND only_last = 1", &[&head.from.email])?
+                    // Once here too
+                    && t.execute("INSERT OR IGNORE INTO sorted(account, hash) VALUES(?1, 'last ' || ?2)", params![account, hash]).map_err(e)?
+                        == 1
                 {
                     last.insert(head.from.email.clone());
                 }
@@ -1032,7 +1063,12 @@ impl Store {
     pub fn set_body(&self, message: i64, raw: &[u8]) -> R<()> {
         // Read before the file is locked: it takes some time
         let body = message::body(raw);
-        let (preview, mut words) = (message::preview(&body.page), body.page.words(false, true));
+        let (mut preview, mut words) = (message::preview(&body.page), body.page.words(false, true));
+        if preview.is_empty() {
+            // Then the files are what it is about
+            let names: Vec<&str> = body.attachments.iter().filter(|a| !a.inline).map(|a| a.name.as_str()).take(5).collect();
+            preview = names.join(", ");
+        }
         for a in body.attachments.iter().filter(|a| !a.inline) {
             words.push('\n');
             words.push_str(&a.name);
@@ -1511,7 +1547,8 @@ impl Store {
         let all: Vec<Message> = ids.iter().filter_map(|id| self.message(*id).transpose()).collect::<R<_>>()?;
         // A conversation is put away, and not the user's own part of it: that
         // stays among the sent, unless it is all there is
-        let mut own = role != Role::Junk && all.iter().all(|m| m.role == Role::Sent);
+        let drafts = all.iter().all(|m| m.role == Role::Drafts);
+        let mut own = role != Role::Junk && all.iter().all(|m| matches!(m.role, Role::Sent | Role::Drafts));
         // One that nobody answered goes from the inbox, and is still sent
         let back = {
             let c = self.c();
@@ -1525,7 +1562,6 @@ impl Store {
             own = false;
         }
         // Nor what is being written in it
-        let drafts = all.iter().all(|m| m.role == Role::Drafts);
         for m in all.into_iter().filter(|m| (own || m.role != Role::Sent) && (drafts || m.role != Role::Drafts)) {
             match self.folder_of(m.account, role)? {
                 Some(to) => undo.extend(self.move_one(&m, to, patience)?),
@@ -1651,9 +1687,19 @@ impl Store {
             .map_err(e)
     }
 
-    /// Just before it is done. False when the user has taken it back.
-    pub fn begin(&self, op: i64) -> R<bool> {
-        Ok(self.c().execute("UPDATE ops SET begun = 1 WHERE id = ?1 AND begun = 0", [op]).map_err(e)? > 0)
+    /// Just before they are done. Those that the user has taken back are left
+    /// out.
+    pub fn begin(&self, ops: &[Waiting]) -> R<Vec<Waiting>> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        let mut v = vec![];
+        for w in ops {
+            if t.execute("UPDATE ops SET begun = 1 WHERE id = ?1 AND begun = 0", [w.id]).map_err(e)? > 0 {
+                v.push(w.clone());
+            }
+        }
+        t.commit().map_err(e)?;
+        Ok(v)
     }
 
     /// A new connection: what was begun on the last may not have been done.
@@ -1665,6 +1711,15 @@ impl Store {
     pub fn done(&self, op: i64) -> R<()> {
         self.c().execute("DELETE FROM ops WHERE id = ?1", [op]).map_err(e)?;
         Ok(())
+    }
+
+    pub fn all_done(&self, ops: &[Waiting]) -> R<()> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        for w in ops {
+            t.execute("DELETE FROM ops WHERE id = ?1", [w.id]).map_err(e)?;
+        }
+        t.commit().map_err(e)
     }
 
     /// It did not go. Tried a few times; then the list shows what the server
@@ -2862,9 +2917,17 @@ mod tests {
         assert_eq!(there(inb), [1, 2, 3, 9]);
         s.arrived(inb, &[get(5, ""), get(4, "")]).unwrap();
         assert_eq!((there(inb), there(trash)), (vec![1, 5, 9], vec![2, 3, 4]));
+        // One that is put back from the archive on the phone is wanted there
+        s.arrived(inb, &[get(7, "")]).unwrap();
+        let archive = s.folder_of(a, Role::Archive).unwrap().unwrap();
+        s.arrived(archive, &[get(7, "")]).unwrap();
+        s.gone(inb, &[7]).unwrap();
+        s.arrived(inb, &[get(8, "")]).unwrap();
+        s.arrived(inb, &[get(7, "")]).unwrap();
+        assert_eq!(there(inb), [1, 7, 8, 9]);
         s.keep_only_last("rea@b.se", false).unwrap();
         s.arrived(inb, &[get(6, "")]).unwrap();
-        assert_eq!(there(inb), [1, 5, 6, 9]);
+        assert_eq!(there(inb), [1, 6, 7, 8, 9]);
     }
 
     #[test]
@@ -3224,6 +3287,17 @@ mod tests {
         s.move_to(&ids, Role::Archive, 0).unwrap();
         assert_eq!(s.message(ids[0]).unwrap().unwrap().role, Role::Archive);
         assert_eq!(s.message(*ids.last().unwrap()).unwrap().unwrap().role, Role::Drafts);
+        // All else there is are those that the user has sent
+        s.set_folders(
+            a,
+            &[("INBOX", Role::Inbox), ("A", Role::Archive), ("D", Role::Drafts), ("S", Role::Sent)].map(|(n, r)| (n.into(), n.into(), r)),
+        )
+        .unwrap();
+        let sent = s.folder_of(a, Role::Sent).unwrap().unwrap();
+        s.arrived(sent, &[arrived(3, "jag@exempel.se", "Re: Hej", "3", "<1>", "")]).unwrap();
+        let own = s.list(&Filter::new(View::Role(Role::Sent))).unwrap()[0].messages.clone();
+        s.move_to(&[own[0], *ids.last().unwrap()], Role::Archive, 0).unwrap();
+        assert_eq!(s.message(own[0]).unwrap().unwrap().role, Role::Archive);
         s.move_to(&ids[1..], Role::Archive, 0).unwrap();
         assert_eq!(s.message(*ids.last().unwrap()).unwrap().unwrap().role, Role::Archive);
     }
@@ -3350,6 +3424,27 @@ mod tests {
 
     /// A database from the first version, with things in it.
     #[test]
+    fn from_what_came_between_two_versions() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, key) = (d.path().join("mail.db"), "ab".repeat(32));
+        {
+            let c = Connection::open(&p).unwrap();
+            c.pragma_update(None, "key", format!("x'{key}'")).unwrap();
+            let some =
+                THIRD.lines().filter(|l| !l.contains("looked") && !l.contains("groups") && !l.contains("only_last")).collect::<String>();
+            c.execute_batch(&format!("BEGIN; {TABLES} {SECOND} {some} COMMIT;")).unwrap();
+        }
+        for _ in 0..2 {
+            let (s, aside) = Store::open(&p, &key).unwrap();
+            assert!(!aside);
+            let a = s.add_account(Provider::Google, "jag@exempel.se", "Jag").unwrap();
+            s.save_draft(None, a, &Draft::default()).unwrap();
+            s.save_group("x", &[]).unwrap();
+            s.keep_only_last("eva@b.se", true).unwrap();
+        }
+    }
+
+    #[test]
     fn from_the_first_version() {
         let d = tempfile::tempdir().unwrap();
         let (p, key) = (d.path().join("mail.db"), "ab".repeat(32));
@@ -3394,11 +3489,12 @@ mod tests {
         s.arrived(inb, &[arrived(1, "Anna <anna@bosse.se>", "Ett", "1", "", "")]).unwrap();
         let undo = s.move_to(&inbox(&s)[0].messages, Role::Trash, 0).unwrap();
         // It is being done just now: moved back afterwards, not forgotten
-        assert!(s.begin(undo[0].0).unwrap() && !s.begin(undo[0].0).unwrap());
+        let first = s.waiting(a, when::now()).unwrap();
+        assert!(s.begin(&first).unwrap() == first && s.begin(&first).unwrap().is_empty());
         s.undo(&undo).unwrap();
         s.done(undo[0].0).unwrap();
         assert_eq!((inbox(&s).len(), s.waiting(a, when::now()).unwrap().len()), (1, 1));
-        s.begin(s.waiting(a, when::now()).unwrap()[0].id).unwrap();
+        s.begin(&s.waiting(a, when::now()).unwrap()[..1]).unwrap();
         s.begin_again(a).unwrap();
         assert_eq!(s.waiting(a, when::now()).unwrap().len(), 1);
     }

@@ -486,7 +486,8 @@ impl App {
         let mut d = Draft { subject: compose::forwarded(&head.subject), body: self.signature(account), ..Draft::default() };
         d.from = self.account_of(account).map(|a| a.reached(&head)).unwrap_or_default();
         let made = move || {
-            let raw = post.store.body(id)?.ok_or_else(|| tr("Mejlet har inte kommit än.", "The message has not come yet."))?;
+            let raw = post.store.body(id)?.and_then(|raw| kuvert_core::message::attachment(&raw, kuvert_core::message::WHOLE));
+            let raw = raw.ok_or_else(|| tr("Mejlet har inte kommit än.", "The message has not come yet."))?;
             let p = files::temporary(&format!("{}.eml", head.title()), &raw)?;
             d.source = post.store.name_of(id)?;
             d.carried.push((p.clone(), id, kuvert_core::message::WHOLE));

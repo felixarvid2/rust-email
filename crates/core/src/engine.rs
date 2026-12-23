@@ -28,6 +28,24 @@ const FOLDERS: usize = 40;
 const SMTP_PATIENCE: Duration = Duration::from_secs(90);
 /// How many are fetched the first time, and when older ones are asked for.
 const PAGE: u32 = 300;
+/// How many changes the server is asked for at once.
+const TOGETHER: usize = 100;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Does {
+    /// Star or seen, on or off.
+    Flag(bool, bool),
+    Move(i64),
+    Delete,
+}
+
+/// The same thing done with several.
+struct Alike {
+    folder: i64,
+    validity: u32,
+    does: Does,
+    uids: Vec<u32>,
+}
 /// Those that are larger wait until they are opened.
 const LARGE: u64 = 400_000;
 /// One that is told of is fetched first, if it is smaller than this.
@@ -544,6 +562,15 @@ impl Reader {
         if role == Role::Drafts && whole && self.store.drafts_seen(folder)? > 0 {
             self.say(Event::Changed);
         }
+        if role == Role::Drafts {
+            // All of them, as one that is not known of may have been sent
+            for _ in 0..20 {
+                if self.store.floor(folder)? <= 1 {
+                    break;
+                }
+                self.older(c, folder).await?;
+            }
+        }
         // What was moved here should have been among those
         for (id, message_id) in self.store.unsettled(folder)? {
             let uid = c.find(&message_id).await?;
@@ -822,17 +849,101 @@ impl Reader {
         let v = self.store.waiting(self.account, when::now())?;
         let any = !v.is_empty();
         let mut look: HashSet<i64> = HashSet::new();
-        for w in v {
-            if !self.store.begin(w.id)? {
+        let mut rest = &v[..];
+        while !rest.is_empty() {
+            let (what, n) = self.alike(rest)?;
+            let (now, later) = rest.split_at(n);
+            rest = later;
+            let now = self.store.begin(now)?;
+            if let Some(what) = what.filter(|_| now.len() > 1)
+                && let Some(to) = self.together(c, &what, &now).await?
+            {
+                self.store.all_done(&now)?;
+                look.extend(to);
                 continue;
             }
-            match self.one(c, &w).await {
+            self.each(c, &now, &mut look).await?;
+        }
+        // They have new numbers where they have come
+        for f in look {
+            self.sync(c, f).await.or_else(lost)?;
+        }
+        Ok(any)
+    }
+
+    /// How many of the first are the same thing done with different messages
+    /// in the same folder, and what that is. One is always one.
+    fn alike(&self, v: &[Waiting]) -> Result<(Option<Alike>, usize), Fail> {
+        let mut first: Option<Alike> = None;
+        for (n, w) in v.iter().take(TOGETHER).enumerate() {
+            let this = match &w.op {
+                Op::Flag { message, star, on } => self.store.message(*message)?.and_then(|m| {
+                    let does = Does::Flag(*star, *on);
+                    Some(Alike { folder: m.folder, validity: 0, does, uids: vec![m.uid?] })
+                }),
+                Op::Move { from, uid: Some(u), validity, to, .. } => {
+                    Some(Alike { folder: *from, validity: *validity, does: Does::Move(*to), uids: vec![*u] })
+                }
+                Op::Delete { from, uid: Some(u), validity, own: false, .. } => {
+                    Some(Alike { folder: *from, validity: *validity, does: Does::Delete, uids: vec![*u] })
+                }
+                _ => None,
+            };
+            match (&mut first, this) {
+                (None, None) => return Ok((None, 1)),
+                (None, t) => first = t,
+                (Some(f), Some(t)) if (f.folder, f.validity, f.does) == (t.folder, t.validity, t.does) => f.uids.extend(t.uids),
+                _ => return Ok((first, n)),
+            }
+        }
+        Ok((first, v.len().min(TOGETHER)))
+    }
+
+    /// Many at once, which is a great deal faster. None if it has to be done
+    /// one by one: then the server says which of them it is that it will not.
+    async fn together(&mut self, c: &mut Conn, a: &Alike, now: &[Waiting]) -> Result<Option<Vec<i64>>, Fail> {
+        let Some((name, _)) = self.store.folder(a.folder)? else { return Ok(None) };
+        let validity = match c.selected().filter(|s| s.name == name) {
+            Some(s) => s.validity,
+            None => match c.select(&name).await {
+                Ok((_, v)) => v,
+                Err(Fail::No(_)) => return Ok(None),
+                Err(f) => return Err(f),
+            },
+        };
+        if self.store.validity(a.folder, validity)? || (a.validity != 0 && a.validity != validity) {
+            return Ok(None);
+        }
+        // Some may have been taken back since they were counted
+        let uids = match self.alike(now)? {
+            (Some(b), n) if n == now.len() => b.uids,
+            _ => return Ok(None),
+        };
+        let all = imap::set(&uids);
+        let (r, to) = match a.does {
+            Does::Flag(star, on) => (c.mark(&all, star, on).await, None),
+            Does::Move(to) => {
+                let Some((there, _)) = self.store.folder(to)? else { return Ok(None) };
+                (c.move_to(&all, &there).await, Some(to))
+            }
+            Does::Delete => (c.delete(&all).await, None),
+        };
+        match r {
+            Ok(()) => Ok(Some(to.into_iter().collect())),
+            Err(Fail::No(_)) => Ok(None),
+            Err(f) => Err(f),
+        }
+    }
+
+    async fn each(&mut self, c: &mut Conn, v: &[Waiting], look: &mut HashSet<i64>) -> Result<(), Fail> {
+        for w in v {
+            match self.one(c, w).await {
                 Ok(to) => {
                     self.store.done(w.id)?;
                     look.extend(to);
                 }
                 Err(Fail::No(s)) => {
-                    if self.store.failed(&w)? {
+                    if self.store.failed(w)? {
                         self.say(Event::Refused(format!(
                             "{} ({s})",
                             tr(
@@ -846,11 +957,7 @@ impl Reader {
                 Err(f) => return Err(f),
             }
         }
-        // They have new numbers where they have come
-        for f in look {
-            self.sync(c, f).await.or_else(lost)?;
-        }
-        Ok(any)
+        Ok(())
     }
 
     /// Puts a draft that has been changed here among those on the server, so
@@ -901,12 +1008,12 @@ impl Reader {
     /// Takes away for good what Kuvert itself has put among the drafts.
     async fn take_away(&self, c: &mut Conn, uid: u32, message_id: &str) -> Result<(), Fail> {
         let trash = self.store.folder_of(self.account, Role::Trash)?.map(|f| self.store.folder(f)).transpose()?.flatten();
-        let Some((trash, _)) = trash.filter(|_| self.login.provider == Provider::Google) else { return c.delete(uid).await };
+        let Some((trash, _)) = trash.filter(|_| self.login.provider == Provider::Google) else { return c.delete(&uid.to_string()).await };
         // At Gmail it would only lose its label, and be left among all the mail
-        c.move_to(uid, &trash).await?;
+        c.move_to(&uid.to_string(), &trash).await?;
         c.select(&trash).await?;
         match c.find(message_id).await? {
-            Some(uid) => c.delete(uid).await,
+            Some(uid) => c.delete(&uid.to_string()).await,
             None => Ok(()),
         }
     }
@@ -947,14 +1054,14 @@ impl Reader {
             _ => vec![],
         };
         match &w.op {
-            Op::Flag { star, on, .. } => c.mark(uid, *star, *on).await?,
+            Op::Flag { star, on, .. } => c.mark(&uid.to_string(), *star, *on).await?,
             Op::Move { to, .. } => {
                 let Some((there, _)) = self.store.folder(*to)? else { return Ok(vec![]) };
-                c.move_to(uid, &there).await?;
+                c.move_to(&uid.to_string(), &there).await?;
                 look.push(*to);
             }
             Op::Delete { .. } if own => self.take_away(c, uid, &message_id).await?,
-            Op::Delete { .. } => c.delete(uid).await?,
+            Op::Delete { .. } => c.delete(&uid.to_string()).await?,
         }
         Ok(look)
     }

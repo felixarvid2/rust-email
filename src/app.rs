@@ -79,6 +79,8 @@ pub const INBOX: Place = Place::Mail(View::Role(Role::Inbox));
 #[derive(Debug, Clone, Default)]
 pub struct Fresh {
     turn: u64,
+    /// How many there could be.
+    limit: usize,
     accounts: Vec<Account>,
     folders: Vec<Folder>,
     counts: Counts,
@@ -653,6 +655,7 @@ impl App {
         let read = move || {
             let mut f = Fresh {
                 turn,
+                limit: filter.limit,
                 accounts: store.accounts()?,
                 folders: store.folders()?,
                 counts: store.counts()?,
@@ -676,8 +679,7 @@ impl App {
         self.turn += 1;
         self.limit = PAGE;
         self.loaded = false;
-        self.chosen.clear();
-        self.choosing_all = false;
+        self.choose_none();
         self.hover = None;
         self.menu = None;
         self.scrolled.0 = 0.0;
@@ -708,9 +710,8 @@ impl App {
             tasks.push(self.small_pictures());
             let here: HashSet<i64> = self.rows.iter().map(|r| r.thread).collect();
             self.chosen.retain(|t| here.contains(t));
-            // Unless something was changed by hand meanwhile
-            if self.choosing_all && here.len() > PAGE && !self.chosen.is_empty() {
-                (self.chosen, self.choosing_all) = (here, false);
+            if f.limit == MANY && std::mem::take(&mut self.choosing_all) {
+                self.chosen = here;
             }
             self.menu.take_if(|m| matches!(m, Menu::Row(t) if !self.rows.iter().any(|r| r.thread == *t)));
         }
@@ -730,14 +731,19 @@ impl App {
 
     // ── What is chosen ──────────────────────────────────────────────────
 
+    fn choose_none(&mut self) {
+        self.chosen.clear();
+        self.choosing_all = false;
+    }
+
     /// The conversations that a command is for: those that are marked,
     /// otherwise the one that is open or that the cursor is on.
     pub fn target(&self) -> Vec<i64> {
         if !self.chosen.is_empty() {
             return self.rows.iter().map(|r| r.thread).filter(|t| self.chosen.contains(t)).collect();
         }
-        // The files have a cursor of their own
-        let cursor = if self.among_files() { self.files.thread() } else { self.cursor };
+        // What the keys are at among the files is a file, and not its message
+        let cursor = self.cursor.filter(|_| !self.among_files());
         self.open.as_ref().map(|c| c.thread).or(cursor).into_iter().collect()
     }
 
@@ -768,7 +774,7 @@ impl App {
     fn take_out(&mut self, threads: &[i64]) -> Task {
         let at = self.rows.iter().position(|r| threads.contains(&r.thread));
         self.rows.retain(|r| !threads.contains(&r.thread));
-        self.chosen.clear();
+        self.choose_none();
         self.menu.take_if(|m| matches!(m, Menu::Row(t) if threads.contains(t)));
         let next = at.and_then(|i| self.rows.get(i).or(self.rows.last())).map(|r| r.thread);
         let was_open = self.open.as_ref().is_some_and(|c| threads.contains(&c.thread));
@@ -1072,6 +1078,7 @@ impl App {
                 Task::none()
             }
             Message::Choose(t) => {
+                self.choosing_all = false;
                 self.menu = None;
                 if !self.chosen.remove(&t) {
                     self.chosen.insert(t);
@@ -1080,7 +1087,7 @@ impl App {
                 Task::none()
             }
             Message::ChooseNone => {
-                self.chosen.clear();
+                self.choose_none();
                 Task::none()
             }
             Message::Hover(t, on) => {
@@ -1674,18 +1681,23 @@ impl App {
 
     /// What has not left yet comes back as a draft.
     fn take_back(&mut self, id: i64) -> Task {
-        let Some(post) = &self.post else { return Task::none() };
+        let Some(post) = self.post.clone() else { return Task::none() };
+        // The one that is open first: else there is no place for that one
+        let saved = match self.put_away() {
+            Ok(t) => t,
+            Err(t) => return t,
+        };
         match post.store.unsend(id) {
             Ok(Some(o)) => {
-                let t = self.edit(o.account, o.draft, None);
+                let t = Task::batch([saved, self.edit(o.account, o.draft, None)]);
                 // It is nowhere else now, so it is a draft from the start
                 if let Some(w) = &mut self.writing {
                     w.touched();
                 }
                 Task::batch([t, self.save_now(), self.refresh()])
             }
-            Ok(None) => self.say(tr("Det hann skickas.", "It had already been sent.")),
-            Err(e) => self.say(e),
+            Ok(None) => Task::batch([saved, self.say(tr("Det hann skickas.", "It had already been sent."))]),
+            Err(e) => Task::batch([saved, self.say(e)]),
         }
     }
 
@@ -1944,7 +1956,7 @@ impl App {
             return self.write_update(WriteMessage::Close);
         }
         if !self.chosen.is_empty() {
-            self.chosen.clear();
+            self.choose_none();
             return Task::none();
         }
         if self.seek.is_some() && self.open.is_some() {
@@ -2185,7 +2197,7 @@ impl App {
             }
             Cmd::Snooze | Cmd::MoveTo => {
                 if !target.iter().any(|t| self.chosen.contains(t)) {
-                    self.chosen.clear();
+                    self.choose_none();
                     self.cursor = Some(target[0]);
                     if self.open.as_ref().is_some_and(|c| c.thread != target[0]) {
                         self.open = None;
