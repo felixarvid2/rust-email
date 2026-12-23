@@ -6,6 +6,7 @@ use cosmic::iced::Length;
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::keyboard::key::Named;
 use cosmic::widget::{Id, button, column, container, row, text_input};
+use kuvert_core::ask::Task as Ask;
 use kuvert_core::store::{Role, View};
 use kuvert_core::{fuzzy, tr};
 
@@ -129,9 +130,16 @@ impl App {
                     keys: "",
                     message: Message::Panel(crate::panel::PanelMessage::Find(q.into())),
                 });
+                v.push(Choice {
+                    icon: "kuvert:agent",
+                    title: format!("{} ”{q}”", tr("Fråga alla mejl", "Ask all mail")),
+                    more: String::new(),
+                    keys: "",
+                    message: Message::Panel(crate::panel::PanelMessage::Ask(Ask::Mailbox(q.into(), vec![]))),
+                });
             }
         }
-        v.truncate(SHOWN + 3);
+        v.truncate(SHOWN + 4);
         v
     }
 

@@ -88,6 +88,11 @@ def answer(text):
         return json.dumps(EVENTS, ensure_ascii=False)
     if "three different replies" in task:
         return json.dumps(REPLIES, ensure_ascii=False)
+    if "somewhere in their mail" in task:
+        return "tåg biljett\nbiljett\nresa"
+    if "from the letters. A search" in task:
+        n = next((i for i, l in enumerate(re.findall(r"--- Letter \d+ ---\nFrom: .*\nTo: .*\nDate: .*\nSubject: (.*)", text), 1) if "biljett" in l), 1)
+        return f"Tåget till Umeå går **den 23 december kl. 08.12** från Stockholm C, vagn 4, plats 27 [{n}].\n\nBiljetten går att boka om fram till avgång [{n}]."
     if "into a search" in task:
         return "från:elbolaget har:bilaga"
     if 'Answer with "Subject: "' in text:

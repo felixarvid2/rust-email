@@ -472,6 +472,28 @@ impl Conn {
         Ok(self.search(&[format!("HEADER MESSAGE-ID \"<{message_id}>\"")]).await?.first().copied())
     }
 
+    /// Puts one among the drafts. Gives its number, if the server has kept its
+    /// name so that it can be found again.
+    pub async fn put_draft(&mut self, folder: &str, raw: &[u8], message_id: &str) -> Result<Option<u32>, Fail> {
+        let raw = std::str::from_utf8(raw).map_err(|e| Fail::Here(e.to_string()))?;
+        let first = format!("APPEND {} (\\Draft \\Seen) {{{}}}", quoted(folder)?, raw.len());
+        self.select(folder).await?;
+        let next = self.selected.as_ref().map_or(0, |s| s.next);
+        self.ask_in_parts(&[first, raw.into()], |_| None::<()>).await?;
+        self.select(folder).await?;
+        let uid = self.find(message_id).await?;
+        if uid.is_none() && next > 0 {
+            // It is not to be left there, when the next one would not take
+            // its place
+            let mut new = self.search(&[format!("UID {next}:*")]).await?;
+            new.retain(|u| *u >= next);
+            if let [one] = new[..] {
+                self.delete(one).await?;
+            }
+        }
+        Ok(uid)
+    }
+
     pub async fn mark(&mut self, uid: u32, star: bool, on: bool) -> Result<(), Fail> {
         let (sign, flag) = (if on { '+' } else { '-' }, if star { "\\Flagged" } else { "\\Seen" });
         self.tell(&format!("UID STORE {uid} {sign}FLAGS.SILENT ({flag})")).await

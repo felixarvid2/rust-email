@@ -172,6 +172,58 @@ async fn story(servers: &Servers) {
     soon("gone from the trash there", || on_disk(servers, ".Trash").is_empty()).await;
     assert!(find(&store, View::Role(Role::Trash), "Rea").is_none());
 
+    // ── A draft can be gone on with elsewhere, and is there only once
+    let there = || -> Vec<String> {
+        let d = servers.mail.join("sam@example.com/Maildir/.Drafts");
+        on_disk(servers, ".Drafts").iter().filter_map(|n| std::fs::read_to_string(d.join("cur").join(n)).ok()).collect()
+    };
+    let mut d = Draft { to: "Bo <bo@example.net>, ann".into(), bcc: "dold@example.net".into(), ..Draft::default() };
+    (d.subject, d.body) = ("Ett utkast".into(), "Forsta".into());
+    let draft = store.save_draft(None, me, &d).unwrap();
+    engine.tell(me, Command::Work);
+    until(&mut rx, "quiet", |e| matches!(e, Event::State(_, State::Online))).await;
+    assert!(there().is_empty(), "it is still being written");
+    for body in ["Forsta", "Andra"] {
+        d.body = body.into();
+        assert_eq!(store.save_draft(Some(draft), me, &d).unwrap(), draft);
+        assert!(store.put_down(draft).unwrap());
+        engine.tell(me, Command::Work);
+        until(&mut rx, "the draft there", |e| *e == Event::Kept(draft)).await;
+        let v = there();
+        assert!(v.len() == 1 && v[0].contains(body) && v[0].contains("Bcc: dold@example.net") && !v[0].contains("ann"), "{v:?}");
+        assert!(!store.put_down(draft).unwrap(), "it is there as it is");
+        let v = store.drafts().unwrap();
+        assert!(v.len() == 1 && !v[0].elsewhere && v[0].draft.to.contains("ann"), "{v:?}");
+    }
+    assert!(on_disk(servers, ".Trash").is_empty());
+    // Changed on the phone: what is there counts
+    let old = &on_disk(servers, ".Drafts")[0];
+    let dir = servers.mail.join("sam@example.com/Maildir/.Drafts/cur");
+    let phone = there()[0].replace("Andra", "Tredje").replace("Message-ID: <", "Message-ID: <phone");
+    std::fs::remove_file(dir.join(old)).unwrap();
+    std::fs::write(dir.join("1.phone.x:2,DS"), phone).unwrap();
+    engine.tell(me, Command::Sync);
+    soon("the one from the phone", || store.drafts().unwrap().iter().map(|d| d.elsewhere).collect::<Vec<_>>() == [true]).await;
+    // Gone on with here, and sent: nothing is left of it there
+    let id = store.list(&Filter::new(View::Folder(store.folder_of(me, Role::Drafts).unwrap().unwrap()))).unwrap()[0].messages[0];
+    engine.tell(me, Command::Body(id));
+    until(&mut rx, "its words", |e| *e == Event::Body(id)).await;
+    let mut d = store.draft_from(id).unwrap().unwrap();
+    assert!(d.body.contains("Tredje") && d.bcc == "dold@example.net", "{d:?}");
+    d.bcc = String::new();
+    let draft = store.save_draft(None, me, &d).unwrap();
+    store.put_down(draft).unwrap();
+    engine.tell(me, Command::Work);
+    until(&mut rx, "the draft there", |e| *e == Event::Kept(draft)).await;
+    soon("the one from the phone in the trash", || (there().len(), on_disk(servers, ".Trash").len()) == (1, 1)).await;
+    let b = d.build(&Address::new("Sam Ek", "sam@example.com")).unwrap();
+    let id = store.send_saved(Some(draft), me, &d, &b, when::now()).unwrap();
+    assert!(store.drafts().unwrap().is_empty());
+    engine.tell(me, Command::Work);
+    until(&mut rx, "the draft sent", |e| *e == Event::Sent(id)).await;
+    soon("no draft there", || there().is_empty() && on_disk(servers, ".Trash").len() == 1).await;
+    assert!(store.drafts().unwrap().is_empty());
+
     // ── Sent: to oneself and to another, one hidden
     let d = Draft {
         to: "Sam <sam@example.com>".into(),
@@ -201,7 +253,7 @@ async fn story(servers: &Servers) {
     let Event::New(ids) = new else { unreachable!() };
     assert_eq!(store.message(ids[0]).unwrap().unwrap().head.subject, "Brådskande");
     let log = std::fs::read_to_string(servers.log.path()).unwrap();
-    let sent = log.lines().find_map(|l| l.strip_prefix("sent: ")).unwrap();
+    let sent = log.lines().filter_map(|l| l.strip_prefix("sent: ")).find(|l| l.contains("dold@")).unwrap();
     assert!(sent.contains("dold@example.net\"]") && !sent.to_lowercase().contains("bcc"), "{sent}");
     // Not what the computer is called
     assert!(log.contains("[127.0.0.1]"), "{log}");

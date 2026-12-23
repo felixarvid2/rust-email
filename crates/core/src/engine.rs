@@ -55,6 +55,8 @@ pub enum Event {
     Body(i64),
     NoBody(i64, String),
     Sent(i64),
+    /// A draft is among those on the server, or will not come there now.
+    Kept(i64),
     NotSent(i64, String),
     /// The account may not send as usual: the user has to log in again and
     /// give leave for the other way.
@@ -194,6 +196,7 @@ impl Engine {
             known: false,
             held: None,
             folders: HashMap::new(),
+            no_drafts: false,
         };
         let sender = Sender {
             account: account.id,
@@ -263,6 +266,9 @@ struct Reader {
     held: Option<Command>,
     /// How the user's own folders looked when they were last looked through.
     folders: HashMap<i64, Vec<u32>>,
+    /// What is put among the drafts cannot be found there again, so nothing
+    /// more is.
+    no_drafts: bool,
 }
 
 impl Reader {
@@ -374,7 +380,7 @@ impl Reader {
                 }
                 self.command(&mut c, cmd).await?;
             }
-            if self.work(&mut c).await? {
+            if self.work(&mut c).await? || self.draft(&mut c).await? {
                 continue;
             }
             if inbox {
@@ -414,9 +420,10 @@ impl Reader {
                 inbox = true;
                 continue;
             }
-            let next = self
-                .store
-                .next_op(self.account)?
+            let next = [self.store.next_op(self.account)?, self.store.next_draft(self.account)?]
+                .into_iter()
+                .flatten()
+                .min()
                 .map_or(AROUND, |t| Duration::from_secs(u64::try_from(t - when::now()).unwrap_or(0).max(1)));
             let woken = c.wait(next.min(AROUND), self.commands.recv()).await.map_err(|(f, cmd)| {
                 self.held = cmd.flatten();
@@ -528,6 +535,9 @@ impl Reader {
         c.looks();
         self.store.validity(folder, validity)?;
         self.look_through(c, folder, role, exists).await?;
+        if role == Role::Drafts && self.store.drafts_seen(folder)? > 0 {
+            self.say(Event::Changed);
+        }
         // What was moved here should have been among those
         for (id, message_id) in self.store.unsettled(folder)? {
             let uid = c.find(&message_id).await?;
@@ -814,6 +824,64 @@ impl Reader {
         Ok(any)
     }
 
+    /// Puts a draft that has been changed here among those on the server, so
+    /// that it can be gone on with on the phone. True if there was one.
+    async fn draft(&mut self, c: &mut Conn) -> Result<bool, Fail> {
+        let Some((id, d)) = self.store.draft_due(self.account, when::now())? else { return Ok(false) };
+        let there = self.store.folder_of(self.account, Role::Drafts)?.filter(|_| !self.no_drafts);
+        let r = match there {
+            Some(f) => self.put_draft(c, f, id, &d).await,
+            None => Ok(false),
+        };
+        match r {
+            Ok(true) => {}
+            // Not before it has been changed
+            Ok(false) => self.store.draft_waits(id, None)?,
+            Err(Fail::No(s) | Fail::Here(s)) => {
+                eprintln!("kuvert: {s}");
+                self.store.draft_waits(id, Some(when::now() + 3600))?;
+            }
+            Err(f) => return Err(f),
+        }
+        self.say(Event::Kept(id));
+        Ok(true)
+    }
+
+    async fn put_draft(&mut self, c: &mut Conn, folder: i64, id: i64, d: &compose::Draft) -> Result<bool, Fail> {
+        let Some((name, _)) = self.store.folder(folder)? else { return Ok(false) };
+        let Some(from) = self.store.accounts()?.into_iter().find(|a| a.id == self.account).map(|a| a.address_of(&d.from)) else {
+            return Ok(false);
+        };
+        let draft = d.clone();
+        let built = tokio::task::spawn_blocking(move || draft.unfinished(&from)).await.map_err(|e| Fail::Here(e.to_string()))??;
+        let Some(b) = built else { return Ok(false) };
+        if !self.store.draft_goes(id, &b.message_id)? {
+            return Ok(true);
+        }
+        if c.put_draft(&name, &b.raw, &b.message_id).await?.is_none() {
+            self.no_drafts = true;
+            return Ok(false);
+        }
+        self.store.draft_went(id, self.account, d, &b.message_id)?;
+        self.work(c).await?;
+        self.sync(c, folder).await?;
+        self.say(Event::Changed);
+        Ok(true)
+    }
+
+    /// Takes away for good what Kuvert itself has put among the drafts.
+    async fn take_away(&self, c: &mut Conn, uid: u32, message_id: &str) -> Result<(), Fail> {
+        let trash = self.store.folder_of(self.account, Role::Trash)?.map(|f| self.store.folder(f)).transpose()?.flatten();
+        let Some((trash, _)) = trash.filter(|_| self.login.provider == Provider::Google) else { return c.delete(uid).await };
+        // At Gmail it would only lose its label, and be left among all the mail
+        c.move_to(uid, &trash).await?;
+        c.select(&trash).await?;
+        match c.find(message_id).await? {
+            Some(uid) => c.delete(uid).await,
+            None => Ok(()),
+        }
+    }
+
     /// The folders to look through after it.
     async fn one(&mut self, c: &mut Conn, w: &Waiting) -> Result<Vec<i64>, Fail> {
         let (folder, uid, message_id, then) = match &w.op {
@@ -822,7 +890,7 @@ impl Reader {
                 // It is gone, and so is what was to be done
                 None => return Ok(vec![]),
             },
-            Op::Move { from, uid, message_id, validity, .. } | Op::Delete { from, uid, message_id, validity } => {
+            Op::Move { from, uid, message_id, validity, .. } | Op::Delete { from, uid, message_id, validity, .. } => {
                 (*from, *uid, message_id.clone(), *validity)
             }
         };
@@ -834,12 +902,14 @@ impl Reader {
         // A number from before the server began to count again is that of
         // another message now
         let anew = self.store.validity(folder, validity)? || (then != 0 && then != validity);
+        let own = matches!(w.op, Op::Delete { own: true, .. });
         let uid = match uid.filter(|_| !anew) {
             Some(u) => u,
-            None => c
-                .find(&message_id)
-                .await?
-                .ok_or_else(|| Fail::No(tr("mejlet finns inte där längre", "the message is no longer there").into()))?,
+            None => match c.find(&message_id).await? {
+                Some(u) => u,
+                None if own => return Ok(vec![]),
+                None => return Err(Fail::No(tr("mejlet finns inte där längre", "the message is no longer there").into())),
+            },
         };
         // One that went on before its number was known may have been listed
         // where it was for a moment
@@ -854,6 +924,7 @@ impl Reader {
                 c.move_to(uid, &there).await?;
                 look.push(*to);
             }
+            Op::Delete { .. } if own => self.take_away(c, uid, &message_id).await?,
             Op::Delete { .. } => c.delete(uid).await?,
         }
         Ok(look)

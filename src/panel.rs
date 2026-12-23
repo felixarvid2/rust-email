@@ -14,17 +14,23 @@ use kuvert_core::agent::{self, Setup};
 use kuvert_core::ask::{self, Deed, Letter, Reply, Task as Ask};
 use kuvert_core::calendar::Event;
 use kuvert_core::provider::Provider;
+use kuvert_core::query::Query;
 use kuvert_core::store::{Account, Op, Role, Row, View};
 use kuvert_core::{acp, files, mails, store, sv, tr, when};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{App, Message, Task};
 use crate::cmd::Cmd;
+use crate::post::Post;
 use crate::reader::plate;
 use crate::style::{Look, act, alpha, choice, color, fill, icon_button, line, quiet, scroll, small, tinted};
 
 /// So many lines of the inbox are looked at in one go.
 const TIDY: usize = 30;
+/// So many letters are read to answer a question about all the mail.
+const MOST_FOUND: usize = 12;
+/// With fewer than this the servers are asked too.
+const FEW: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum PanelMessage {
@@ -41,8 +47,10 @@ pub enum PanelMessage {
     Text(u64, String),
     /// The conversations that the numbers in the answer stand for.
     Rows(u64, Vec<(i64, String, String)>),
-    /// One of those that somebody waits for an answer in.
+    /// A conversation that an answer is about.
     Show(i64),
+    /// Questions are about all the mail, and not only what is on the screen.
+    All(bool),
     Done(u64, Result<String, String>),
     Stop,
     Clear,
@@ -62,6 +70,8 @@ pub enum Said {
     Plan(Vec<Planned>, bool),
     /// The conversation, who wrote, what it is about and what they wait for.
     Waiting(Vec<(i64, String, String, String)>),
+    /// What an answer is from, by the numbers that it has there.
+    Sources(Vec<(usize, i64, String, String)>),
     /// And the account that the letter came to.
     Events(Vec<Event>, Option<Account>),
     Note(String),
@@ -134,6 +144,53 @@ fn unanswered(store: &store::Store, account: Option<i64>, own: &[String]) -> Res
     Ok((letters, rows))
 }
 
+/// The letters that searches find, and the conversations they are in. When
+/// there are few on this computer, the servers are asked too.
+#[allow(clippy::type_complexity)]
+async fn found(
+    post: &Post,
+    accounts: Vec<i64>,
+    account: Option<i64>,
+    searches: &[String],
+) -> Result<(Vec<Letter>, Vec<(i64, String, String)>), String> {
+    let all: Vec<Query> = searches.iter().map(|s| Query::parse(s)).filter(|q| !q.is_empty()).collect();
+    let look = |store: store::Store, all: Vec<Query>| async move {
+        tokio::task::spawn_blocking(move || store.found(&all, account, MOST_FOUND)).await.map_err(|e| e.to_string())?
+    };
+    let mut v = look(post.store.clone(), all.clone()).await?;
+    if v.len() < FEW
+        && let Some(q) = all.first()
+    {
+        post.search(&accounts, q).await;
+        v = look(post.store.clone(), all).await?;
+    }
+    if v.is_empty() {
+        let words = tr("Inga mejl hittades. Det här söktes:", "No messages were found. This was searched for:");
+        return Err(format!("{words} {}", searches.join(" · ")));
+    }
+    // The newest last, as in a conversation
+    v.sort_by_key(|m| (m.head.date, m.id));
+    let store = post.store.clone();
+    let read = move || {
+        let (mut letters, mut rows) = (vec![], vec![]);
+        for m in v {
+            let raw = if m.size < 1_000_000 { store.body(m.id)? } else { None };
+            let text = raw.map(|raw| kuvert_core::message::body(&raw).page.words_for_agent(false));
+            rows.push((m.thread, format!("{} · {}", m.head.from.short(), when::short(m.head.date)), m.head.title().to_string()));
+            letters.push(Letter {
+                from: m.head.from.full(),
+                to: m.head.to.iter().map(kuvert_core::address::Address::full).collect::<Vec<_>>().join(", "),
+                date: when::full(m.head.date),
+                subject: m.head.subject.clone(),
+                text: text.unwrap_or_else(|| tr("(texten är inte hämtad)", "(the text has not been fetched)").into()),
+                ..Letter::default()
+            });
+        }
+        Ok((letters, rows))
+    };
+    tokio::task::spawn_blocking(read).await.map_err(|e| e.to_string())?
+}
+
 /// What was changed when a plan was carried out, to be able to go back.
 #[derive(Debug, Clone, Default)]
 pub struct Tidied {
@@ -169,6 +226,11 @@ pub struct Panel {
     /// Waits for the user's yes to who will read it.
     waiting: Option<(Ask, For, String)>,
     turn: u64,
+    /// What the user has chosen that questions are about.
+    all: Option<bool>,
+    /// What has been said is not about one conversation, so it stays when
+    /// another is opened.
+    wide: bool,
 }
 
 fn say(m: PanelMessage) -> Message {
@@ -181,15 +243,26 @@ fn input_id() -> Id {
 
 impl Panel {
     pub fn new() -> Self {
-        Self { installed: agent::installed(), open: false, input: String::new(), said: vec![], running: None, waiting: None, turn: 0 }
+        Self {
+            installed: agent::installed(),
+            open: false,
+            input: String::new(),
+            said: vec![],
+            running: None,
+            waiting: None,
+            turn: 0,
+            all: None,
+            wide: false,
+        }
     }
 
     /// Another conversation is open: what was said was about the last one.
     pub fn moved_on(&mut self) {
-        if self.running.as_ref().is_none_or(|r| r.place == For::Panel) {
+        if !self.wide && self.running.as_ref().is_none_or(|r| r.place == For::Panel) {
             self.running = None;
             self.waiting = None;
             self.said.clear();
+            self.all = None;
         }
     }
 
@@ -266,7 +339,7 @@ impl App {
                 }
                 self.panel.input.clear();
                 let before = self.panel.before();
-                self.begin(Ask::Ask(q, before), For::Panel)
+                self.begin(if self.asks_all() { Ask::Mailbox(q, before) } else { Ask::Ask(q, before) }, For::Panel)
             }
             PanelMessage::Ask(t) => {
                 self.panel.open = true;
@@ -280,6 +353,7 @@ impl App {
                 // What was said to the last one is not for this one
                 let task = match task {
                     Ask::Ask(q, _) => Ask::Ask(q, vec![]),
+                    Ask::Mailbox(q, _) => Ask::Mailbox(q, vec![]),
                     t => t,
                 };
                 self.panel.said.clear();
@@ -307,9 +381,21 @@ impl App {
             }
             PanelMessage::Rows(turn, rows) => {
                 if let Some(r) = self.panel.running.as_mut().filter(|r| r.turn == turn) {
+                    if matches!(r.task, Ask::Mailbox(..)) {
+                        let n = mails(rows.len());
+                        self.panel.said.push(Said::Note(if sv() {
+                            format!("{n} hittades och läses.")
+                        } else {
+                            format!("{n} found and read.")
+                        }));
+                    }
                     r.rows = rows;
                 }
                 Task::none()
+            }
+            PanelMessage::All(on) => {
+                self.panel.all = Some(on);
+                text_input::focus(input_id())
             }
             PanelMessage::Show(thread) => self.open_thread(thread),
             PanelMessage::Done(turn, r) => self.answered(turn, r),
@@ -323,6 +409,7 @@ impl App {
                 self.panel.said.clear();
                 self.panel.running = None;
                 self.panel.waiting = None;
+                (self.panel.wide, self.panel.all) = (false, None);
                 Task::none()
             }
             PanelMessage::Reply(i, n) => {
@@ -366,6 +453,11 @@ impl App {
                 "Links in the agent's answers are not opened: they may come from the message.",
             )),
         }
+    }
+
+    /// Whether a question is about all the mail.
+    fn asks_all(&self) -> bool {
+        self.panel.all.unwrap_or(self.open.is_none() || self.panel.wide)
     }
 
     fn trouble(&mut self, place: For, e: String) -> Task {
@@ -418,14 +510,26 @@ impl App {
         let style = self.style_for(&task, place);
         let post = self.post.clone();
         if place == For::Panel {
+            let wide = matches!(task, Ask::Mailbox(..) | Ask::Waiting | Ask::Brief | Ask::Sort);
+            if self.panel.wide && !wide {
+                // What was said is about something else than the conversation
+                self.panel.said.clear();
+            }
+            self.panel.wide = wide;
             self.panel.said.push(Said::You(match &task {
-                Ask::Ask(q, _) => q.clone(),
+                Ask::Ask(q, _) | Ask::Mailbox(q, _) => q.clone(),
                 t => t.title().into(),
             }));
             let to = who(setup.provider.as_deref());
             let mut words = match (letters.0.len(), sv()) {
                 _ if task == Ask::Waiting && sv() => format!("Obesvarade mejl från den senaste månaden läses av {to}."),
                 _ if task == Ask::Waiting => format!("Unanswered messages from the last month are read by {to}."),
+                _ if matches!(task, Ask::Mailbox(..)) && sv() => {
+                    format!("Frågan går till {to}, som säger vad Kuvert ska söka efter och sedan läser det som hittas.")
+                }
+                _ if matches!(task, Ask::Mailbox(..)) => {
+                    format!("The question goes to {to}, who says what Kuvert is to search for, and then reads what is found.")
+                }
                 (0, true) => format!("Frågan går till {to}."),
                 (0, false) => format!("The question goes to {to}."),
                 (n, true) => format!("{} läses av {to}.", mails(n)),
@@ -449,40 +553,47 @@ impl App {
         let (stop, stopped) = oneshot::channel();
         self.panel.running = Some(Running { turn, task: task.clone(), place, rows: letters.1, text: String::new(), stop: Some(stop) });
         let (mut letters, account, own) = (letters.0, self.account, self.own());
+        let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).filter(|a| account.is_none_or(|x| x == *a)).collect();
         cosmic::task::stream(cosmic::iced::stream::channel(
             100,
             async move |mut out: cosmic::iced::futures::channel::mpsc::Sender<cosmic::Action<Message>>| {
-                let made = tokio::task::spawn_blocking(move || {
+                let mut stopped = stopped;
+                let result = async {
+                    let redactor = setup.redactor()?;
                     let mut rows = vec![];
-                    if let (Ask::Waiting, Some(p)) = (&task, &post) {
-                        (letters, rows) = unanswered(&p.store, account, &own)?;
+                    if let (Ask::Mailbox(q, before), Some(p)) = (&task, &post) {
+                        let first = ask::prompt(&Ask::Searches(q.clone(), before.clone()), &[], &[], &redactor)?;
+                        let answer = acp::ask(&setup.url, &secret, &first, mpsc::unbounded_channel().0, &mut stopped).await?;
+                        (letters, rows) = found(p, accounts, account, &ask::searches(&answer)).await?;
                     }
-                    let style = post.zip(style).map(|(p, s)| s.letters(&p.store)).unwrap_or_default();
-                    ask::prompt(&task, &letters, &style, &setup.redactor()?).map(|p| (p, setup.url, rows))
-                });
-                let result = match made.await {
-                    Ok(Ok((prompt, url, rows))) => {
-                        if !rows.is_empty() {
-                            let _ = out.send(cosmic::Action::App(say(PanelMessage::Rows(turn, rows)))).await;
+                    let url = setup.url;
+                    let made = tokio::task::spawn_blocking(move || {
+                        if let (Ask::Waiting, Some(p)) = (&task, &post) {
+                            (letters, rows) = unanswered(&p.store, account, &own)?;
                         }
-                        let (parts, mut coming) = mpsc::unbounded_channel();
-                        let asked = acp::ask(&url, &secret, &prompt, parts, stopped);
-                        tokio::pin!(asked);
-                        loop {
-                            tokio::select! {
-                                r = &mut asked => break r,
-                                Some(mut s) = coming.recv() => {
-                                    while let Ok(more) = coming.try_recv() {
-                                        s.push_str(&more);
-                                    }
-                                    let _ = out.send(cosmic::Action::App(say(PanelMessage::Text(turn, s)))).await;
+                        let style = post.zip(style).map(|(p, s)| s.letters(&p.store)).unwrap_or_default();
+                        ask::prompt(&task, &letters, &style, &redactor).map(|p| (p, rows))
+                    });
+                    let (prompt, rows) = made.await.map_err(|e| e.to_string())??;
+                    if !rows.is_empty() {
+                        let _ = out.send(cosmic::Action::App(say(PanelMessage::Rows(turn, rows)))).await;
+                    }
+                    let (parts, mut coming) = mpsc::unbounded_channel();
+                    let asked = acp::ask(&url, &secret, &prompt, parts, &mut stopped);
+                    tokio::pin!(asked);
+                    loop {
+                        tokio::select! {
+                            r = &mut asked => break r,
+                            Some(mut s) = coming.recv() => {
+                                while let Ok(more) = coming.try_recv() {
+                                    s.push_str(&more);
                                 }
+                                let _ = out.send(cosmic::Action::App(say(PanelMessage::Text(turn, s)))).await;
                             }
                         }
                     }
-                    Ok(Err(e)) => Err(e),
-                    Err(e) => Err(e.to_string()),
-                };
+                }
+                .await;
                 let _ = out.send(cosmic::Action::App(say(PanelMessage::Done(turn, result)))).await;
             },
         ))
@@ -525,7 +636,7 @@ impl App {
             };
             return Ok((vec![l], vec![]));
         }
-        if matches!(task, Ask::Waiting) {
+        if matches!(task, Ask::Waiting | Ask::Mailbox(..)) {
             // They are looked for later: it takes a while
             return none;
         }
@@ -662,6 +773,14 @@ impl App {
                 }
                 None => self.trouble(For::Panel, odd()),
             },
+            (For::Panel, Ask::Mailbox(..)) => {
+                let from = ask::sources(&answer, run.rows.len()).into_iter();
+                let v: Vec<_> = from.filter_map(|n| run.rows.get(n).cloned().map(|(t, who, what)| (n + 1, t, who, what))).collect();
+                if !v.is_empty() {
+                    self.panel.said.push(Said::Sources(v));
+                }
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -748,11 +867,12 @@ impl App {
         }) {
             c = c.push(quiet(look, tr("Agenten tänker …", "The agent is thinking …")));
         }
+        let (all, one) = (self.asks_all(), self.open.is_some());
         let field = text_input::text_input(
-            if self.open.is_some() {
-                tr("Fråga om mejlet", "Ask about the message")
-            } else {
-                tr("Fråga om mejlen i listan", "Ask about the mail in the list")
+            match (all, one) {
+                (true, _) => tr("Fråga om alla dina mejl", "Ask about all your mail"),
+                (_, true) => tr("Fråga om mejlet", "Ask about the message"),
+                _ => tr("Fråga om mejlen i listan", "Ask about the mail in the list"),
             },
             p.input.as_str(),
         )
@@ -785,8 +905,20 @@ impl App {
                 more = more.push(choice(look, c.title(), false, Message::Do(*c)));
             }
         }
-        let foot = column::with_capacity(2)
+        let about = row::with_capacity(3)
+            .push(small(tr("Fråga om", "Ask about")).width(Length::Shrink).class(color(look.dim)))
+            .push(choice(
+                look,
+                if one { tr("Samtalet", "The conversation") } else { tr("Listan", "The list") },
+                !all,
+                say(PanelMessage::All(false)),
+            ))
+            .push(choice(look, tr("Alla mejl", "All mail"), all, say(PanelMessage::All(true))))
+            .spacing(4)
+            .align_y(Vertical::Center);
+        let foot = column::with_capacity(3)
             .push(more.wrap())
+            .push(about)
             .push(row::with_capacity(2).push(field).push(go).spacing(6).align_y(Vertical::Center))
             .spacing(6);
         column::with_capacity(3)
@@ -969,6 +1101,23 @@ fn said(look: Look, i: usize, s: &Said) -> Element<'_, Message> {
             c.push(quiet(look, tr("Agenten kan läsa fel. Jämför med mejlet.", "The agent can be wrong. Compare with the message."))).into()
         }
         Said::Plan(v, done) => plan(look, i, v, *done),
+        Said::Sources(v) => {
+            let mut c = column::with_capacity(v.len()).spacing(2).width(Length::Fill);
+            for (n, thread, who, subject) in v {
+                let words = column::with_capacity(2)
+                    .push(line(subject.as_str()).size(13.5).font(cosmic::font::semibold()))
+                    .push(small(who.as_str()).class(color(look.dim)))
+                    .spacing(1)
+                    .width(Length::Fill);
+                let r = row::with_capacity(2)
+                    .push(small(n.to_string()).width(22.0).font(cosmic::font::semibold()).class(color(look.accent_text)))
+                    .push(words)
+                    .align_y(Vertical::Center);
+                let b = button::custom(r).padding([7, 10]).width(Length::Fill).class(look.flat(false, look.m));
+                c = c.push(b.on_press(say(PanelMessage::Show(*thread))));
+            }
+            container(c).padding(4).width(Length::Fill).class(look.framed(look.raised()[0], look.m + 2.0, look.line, 1.0)).into()
+        }
         Said::Waiting(v) => {
             let mut c = column::with_capacity(v.len()).spacing(2).width(Length::Fill);
             for (thread, who, subject, why) in v {

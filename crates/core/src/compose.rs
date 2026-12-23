@@ -17,6 +17,8 @@ use crate::{files, html, links, secrets, sv, tr, when};
 
 /// What both providers take, before it grows by a third on the way.
 pub const MAX_FILES: u64 = 20_000_000;
+/// A draft goes to the server again each time that it has been changed.
+const MOST_IN_DRAFT: u64 = 6_000_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -65,6 +67,9 @@ pub struct Draft {
     /// Which one on the server it goes on from, by the store's name for it.
     /// That one goes to the trash when this is sent or thrown away.
     pub copy: String,
+    /// The id of what Kuvert has put among the drafts on the server for this
+    /// one. That goes for good when there is a newer, or when this is sent.
+    pub mine: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -272,9 +277,26 @@ impl Draft {
     }
 
     pub fn build(&self, from: &Address) -> Result<Built, String> {
-        if let Some(p) = self.problem() {
-            return Err(p);
+        match self.problem() {
+            Some(p) => Err(p),
+            None => self.assemble(from, false),
         }
+    }
+
+    /// As it is so far, for the drafts on the server: without the addresses
+    /// that are only half written, and with those that are hidden. None when
+    /// its files are too large to go there again and again.
+    pub fn unfinished(&self, from: &Address) -> Result<Option<Built>, String> {
+        let size: u64 = self.files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        if size > MOST_IN_DRAFT {
+            return Ok(None);
+        }
+        let whole = |s: &str| write_list(&parse_list(s).into_iter().filter(|a| valid(&a.email)).collect::<Vec<_>>());
+        let d = Self { to: whole(&self.to), cc: whole(&self.cc), bcc: whole(&self.bcc), calendar: String::new(), ..self.clone() };
+        d.assemble(from, true).map(Some)
+    }
+
+    fn assemble(&self, from: &Address, draft: bool) -> Result<Built, String> {
         // Not the computer's name, which the usual programs give away
         let message_id = format!("{}@{}", secrets::hex(&secrets::random::<16>()?), from.domain());
         let mailbox = |a: &Address| -> Result<Mailbox, String> {
@@ -289,6 +311,12 @@ impl Draft {
         }
         for a in &cc {
             m = m.cc(mailbox(a)?);
+        }
+        if draft {
+            m = m.keep_bcc();
+            for a in &bcc {
+                m = m.bcc(mailbox(a)?);
+            }
         }
         m = m.message_id(Some(format!("<{message_id}>")));
         if !self.answers.is_empty() {
@@ -308,7 +336,7 @@ impl Draft {
             }
         }
         // Without this lettre refuses a message with only hidden recipients
-        let envelope = envelope(&from.email, &recipients)?;
+        let envelope = envelope(&from.email, if draft { std::slice::from_ref(&from.email) } else { &recipients })?;
         m = m.envelope(envelope);
         let mut words = MultiPart::alternative().singlepart(SinglePart::plain(self.plain())).singlepart(SinglePart::html(self.html()));
         if !self.calendar.is_empty() {

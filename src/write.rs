@@ -141,6 +141,11 @@ impl Writing {
         self.turn += 1;
     }
 
+    /// Its number among the drafts, and the account.
+    pub fn saved_as(&self) -> Option<(i64, i64)> {
+        self.saved.filter(|_| !self.sending).map(|id| (id, self.account))
+    }
+
     pub fn is_kept_as(&self, id: i64) -> bool {
         self.saved == Some(id)
     }
@@ -396,11 +401,12 @@ impl App {
         }
         blocking(
             move || {
-                if let Some(id) = saved {
-                    post.store.drop_draft(id)?;
+                let mut draft = draft;
+                if let Some(was) = saved.map(|id| post.store.drop_draft(id)).transpose()?.flatten() {
+                    (draft.copy, draft.mine) = (was.copy, was.mine);
                 }
                 // Whatever comes of that one, this can be taken back
-                let mut moves = post.store.trash_copy(&draft.copy).unwrap_or_default();
+                let mut moves = post.store.trash_draft(account, &draft).unwrap_or_default();
                 if let Some(id) = message {
                     moves.extend(post.store.move_to(&[id], kuvert_core::store::Role::Trash, crate::app::PATIENCE)?);
                 }
@@ -446,8 +452,13 @@ impl App {
     /// The draft goes among the drafts, if there is anything in it.
     pub fn put_away(&mut self) -> Task {
         let t = self.save_now();
-        if self.writing.take().is_some() {
+        if let Some(w) = self.writing.take() {
             self.panel.stop_draft();
+            if let (Some(id), Some(post)) = (w.saved, &self.post)
+                && post.store.put_down(id).unwrap_or_default()
+            {
+                post.work([w.account]);
+            }
         }
         t
     }
@@ -779,10 +790,7 @@ impl App {
         blocking(
             move || {
                 let built = draft.build(&from)?;
-                let id = post.store.send(account, &draft, &built, at.unwrap_or_else(|| when::now() + wait))?;
-                if let Some(s) = saved {
-                    post.store.drop_draft(s)?;
-                }
+                let id = post.store.send_saved(saved, account, &draft, &built, at.unwrap_or_else(|| when::now() + wait))?;
                 // It is on its way, whatever comes of this
                 let old = if archive { post.store.answered_in(account, &draft.answers).unwrap_or_default() } else { vec![] };
                 let moves = post.store.move_to(&old, kuvert_core::store::Role::Archive, wait.max(crate::app::PATIENCE)).unwrap_or_default();

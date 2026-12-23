@@ -237,6 +237,10 @@ pub enum Op {
         message_id: String,
         #[serde(default)]
         validity: u32,
+        /// An old copy of a draft, that Kuvert itself has put there. It may
+        /// have gone in some other way, and nobody has to know.
+        #[serde(default)]
+        own: bool,
     },
 }
 
@@ -293,7 +297,7 @@ const BACK: &str =
     "UPDATE OR REPLACE messages SET folder = ?2, uid = CASE WHEN ?4 = (SELECT validity FROM folders WHERE id = ?2) THEN ?3 END";
 
 /// Drafts on the server that are not gone on with here.
-const ELSEWHERE: &str = "FROM messages m JOIN folders f ON f.id = m.folder WHERE f.role = 5 AND m.hash NOT IN (SELECT COALESCE(json_extract(draft, '$.copy'), '') FROM drafts UNION ALL SELECT COALESCE(json_extract(draft, '$.copy'), '') FROM outbox)";
+const ELSEWHERE: &str = "FROM messages m JOIN folders f ON f.id = m.folder WHERE f.role = 5 AND m.hash NOT IN (SELECT COALESCE(json_extract(draft, '$.copy'), '') FROM drafts UNION ALL SELECT COALESCE(json_extract(draft, '$.copy'), '') FROM outbox) AND COALESCE(json_extract(m.head, '$.message_id'), '') NOT IN (SELECT json_extract(draft, '$.mine') FROM drafts WHERE json_extract(draft, '$.mine') != '' UNION ALL SELECT json_extract(draft, '$.mine') FROM outbox WHERE json_extract(draft, '$.mine') != '')";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -371,10 +375,24 @@ CREATE INDEX wordless ON messages(account, date) WHERE worded = 0;
 PRAGMA user_version = 2;
 ";
 
+/// `due`: when a draft goes to the server, if it is not there as it is.
+/// `trying`: the id that it was last on its way there with. `there`: it has
+/// been seen among the drafts of the server.
+const THIRD: &str = "
+ALTER TABLE drafts ADD COLUMN due INTEGER;
+ALTER TABLE drafts ADD COLUMN trying TEXT NOT NULL DEFAULT '';
+ALTER TABLE drafts ADD COLUMN there INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 3;
+";
+
 /// Words that belong to no message any more.
 /// Drafts have files from messages, that are to be found also when the server
 /// has no such message any more.
 const ORPHANS: &str = "DELETE FROM bodies WHERE hash NOT IN (SELECT hash FROM messages UNION SELECT COALESCE(json_extract(draft, '$.source'), '') FROM drafts UNION SELECT COALESCE(json_extract(draft, '$.source'), '') FROM outbox)";
+
+/// A draft that is being written goes to the server after so many seconds
+/// without a change.
+const QUIET: i64 = 180;
 
 /// So far back the newsletters are counted.
 const HALF_A_YEAR: i64 = 183 * 86_400;
@@ -482,9 +500,10 @@ impl Store {
             .map_err(e)?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(e)?;
         match version {
-            0 => c.execute_batch(&format!("BEGIN; {TABLES} {SECOND} COMMIT;")).map_err(e)?,
-            1 => c.execute_batch(&format!("BEGIN; {SECOND} COMMIT;")).map_err(e)?,
-            2 => {}
+            0 => c.execute_batch(&format!("BEGIN; {TABLES} {SECOND} {THIRD} COMMIT;")).map_err(e)?,
+            1 => c.execute_batch(&format!("BEGIN; {SECOND} {THIRD} COMMIT;")).map_err(e)?,
+            2 => c.execute_batch(&format!("BEGIN; {THIRD} COMMIT;")).map_err(e)?,
+            3 => {}
             _ => return Err(tr("Mejlen är sparad av en nyare Kuvert.", "The mail was saved by a newer Kuvert.").into()),
         }
         c.execute("UPDATE ops SET begun = 0", []).map_err(e)?;
@@ -1111,6 +1130,46 @@ impl Store {
         Ok(out)
     }
 
+    /// What several searches find: a few from each, the newest first, and each
+    /// message once. Spam is never among them, even if it is asked for.
+    pub fn found(&self, searches: &[Query], account: Option<i64>, most: usize) -> R<Vec<Message>> {
+        let mut all = vec![];
+        for q in searches.iter().filter(|q| !q.is_empty()) {
+            let mut f = Filter::new(View::Everywhere);
+            (f.account, f.query, f.limit) = (account, q.clone(), most);
+            if f.query.place == Some(Role::Junk) {
+                f.query.place = None;
+            }
+            let mut of = vec![];
+            for r in self.list(&f)? {
+                let mut v = r.messages.iter().filter_map(|id| self.message(*id).transpose()).collect::<R<Vec<_>>>()?;
+                v.retain(|m| m.role != Role::Drafts);
+                v.sort_by_key(|m| (std::cmp::Reverse(m.head.date), m.role as i64));
+                // A long conversation leaves room for others
+                v.dedup_by_key(|m| (m.head.date, m.head.message_id.clone()));
+                v.truncate(3);
+                of.extend(v);
+            }
+            all.push(of.into_iter());
+        }
+        let (mut out, mut seen): (Vec<Message>, HashSet<String>) = (vec![], HashSet::new());
+        let mut any = true;
+        while any && out.len() < most {
+            any = false;
+            for of in &mut all {
+                for m in of.by_ref() {
+                    if seen.insert(self.name_of(m.id)?) {
+                        out.push(m);
+                        any = true;
+                        break;
+                    }
+                }
+            }
+        }
+        out.truncate(most);
+        Ok(out)
+    }
+
     pub fn counts(&self) -> R<Counts> {
         let c = self.r();
         let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).map(|n| usize::try_from(n).unwrap_or(0)).map_err(e);
@@ -1256,7 +1315,7 @@ impl Store {
             let mut c = self.c();
             let t = c.transaction().map_err(e)?;
             let validity = validity_of(&t, m.folder)?;
-            queue(&t, m.id, &Op::Delete { from: m.folder, uid: m.uid, message_id: m.head.message_id.clone(), validity }, 0)?;
+            queue(&t, m.id, &Op::Delete { from: m.folder, uid: m.uid, message_id: m.head.message_id.clone(), validity, own: false }, 0)?;
             drop_message(&t, m.id)?;
             t.commit().map_err(e)?;
         }
@@ -1343,13 +1402,27 @@ impl Store {
     // ── Out ─────────────────────────────────────────────────────────────
 
     pub fn send(&self, account: i64, draft: &Draft, built: &Built, at: i64) -> R<i64> {
-        let c = self.c();
-        let id = number(&c)?;
-        c.execute(
+        self.send_saved(None, account, draft, built, at)
+    }
+
+    /// `saved`: the draft that it was, which is not among the drafts any more.
+    pub fn send_saved(&self, saved: Option<i64>, account: i64, draft: &Draft, built: &Built, at: i64) -> R<i64> {
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        let id = number(&t)?;
+        let mut draft = draft.clone();
+        if let Some((_, was, _)) = saved.map(|s| saved_draft(&t, s)).transpose()?.flatten() {
+            (draft.copy, draft.mine) = (was.copy, was.mine);
+        }
+        t.execute(
             "INSERT INTO outbox(id, account, draft, raw, message_id, recipients, send_at) VALUES(?7, ?1, ?2, ?3, ?4, ?5, ?6)",
-            params![account, json(draft), built.raw, built.message_id, json(&built.recipients), at, id],
+            params![account, json(&draft), built.raw, built.message_id, json(&built.recipients), at, id],
         )
         .map_err(e)?;
+        if let Some(s) = saved {
+            t.execute("DELETE FROM drafts WHERE id = ?1", [s]).map_err(e)?;
+        }
+        t.commit().map_err(e)?;
         Ok(id)
     }
 
@@ -1445,6 +1518,7 @@ impl Store {
         drop(c);
         // It has gone, whatever comes of the draft
         let _ = self.trash_copy(&o.draft.copy);
+        let _ = self.forget(o.account, &o.draft.mine);
         Ok(())
     }
 
@@ -1475,15 +1549,124 @@ impl Store {
         Ok(())
     }
 
+    /// What is known here of where it is on the server is newer than what the
+    /// window has. It goes there when it has been quiet for a while.
     pub fn save_draft(&self, id: Option<i64>, account: i64, draft: &Draft) -> R<i64> {
-        let c = self.c();
-        let id = id.map_or_else(|| number(&c), Ok)?;
-        c.execute(
-            "INSERT OR REPLACE INTO drafts(id, account, draft, changed) VALUES(?1, ?2, ?3, ?4)",
-            params![id, account, json(draft), when::now()],
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        let was = id.map(|id| saved_draft(&t, id)).transpose()?.flatten();
+        let id = id.map_or_else(|| number(&t), Ok)?;
+        let mut draft = draft.clone();
+        let (mut trying, mut there, mut left) = (String::new(), false, None);
+        if let Some((of, was, t)) = was {
+            (draft.copy, draft.mine) = (was.copy, was.mine);
+            if of == account {
+                (trying, there) = t;
+            } else {
+                // It was among the drafts of another account
+                left = Some((of, [std::mem::take(&mut draft.mine), t.0]));
+            }
+        }
+        t.execute(
+            "INSERT OR REPLACE INTO drafts(id, account, draft, changed, due, trying, there) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, account, json(&draft), when::now(), when::now() + QUIET, trying, there],
         )
         .map_err(e)?;
+        if let Some((of, ids)) = left {
+            ids.iter().try_for_each(|i| forget(&t, of, i))?;
+        }
+        t.commit().map_err(e)?;
         Ok(id)
+    }
+
+    /// The user has left it for now, so it can go to the server.
+    pub fn put_down(&self, draft: i64) -> R<bool> {
+        let n = self.c().execute("UPDATE drafts SET due = MIN(due, ?2) WHERE id = ?1 AND due IS NOT NULL", [draft, when::now()]);
+        Ok(n.map_err(e)? > 0)
+    }
+
+    /// The next one that is to go to the server.
+    pub fn draft_due(&self, account: i64, now: i64) -> R<Option<(i64, Draft)>> {
+        self.r()
+            .query_row("SELECT id, draft FROM drafts WHERE account = ?1 AND due <= ?2 ORDER BY due LIMIT 1", [account, now], |r| {
+                Ok((r.get(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default()))
+            })
+            .optional()
+            .map_err(e)
+    }
+
+    pub fn next_draft(&self, account: i64) -> R<Option<i64>> {
+        self.r().query_row("SELECT MIN(due) FROM drafts WHERE account = ?1", [account], |r| r.get(0)).map_err(e)
+    }
+
+    /// It does not go there now, but then, or not until it has been changed.
+    pub fn draft_waits(&self, draft: i64, until: Option<i64>) -> R<()> {
+        self.c().execute("UPDATE drafts SET due = ?2 WHERE id = ?1", params![draft, until]).map_err(e)?;
+        Ok(())
+    }
+
+    /// Just before it goes there. The last try may have come through though
+    /// nobody heard of it. False when it is gone from here.
+    pub fn draft_goes(&self, draft: i64, message_id: &str) -> R<bool> {
+        let c = self.c();
+        let Some((account, _, (trying, _))) = saved_draft(&c, draft)? else { return Ok(false) };
+        forget(&c, account, &trying)?;
+        c.execute("UPDATE drafts SET trying = ?2 WHERE id = ?1", params![draft, message_id]).map_err(e)?;
+        Ok(true)
+    }
+
+    /// It is there now, in place of what was there before.
+    pub fn draft_went(&self, draft: i64, account: i64, sent: &Draft, message_id: &str) -> R<()> {
+        let copy = {
+            let mut c = self.c();
+            let t = c.transaction().map_err(e)?;
+            let copy = match saved_draft(&t, draft)? {
+                Some((of, d, (trying, _))) if of == account && trying == message_id => {
+                    let now = Draft { mine: message_id.into(), copy: String::new(), ..d.clone() };
+                    // Changed on its way: then it goes again
+                    t.execute(
+                        "UPDATE drafts SET draft = ?2, trying = '', there = 0, due = CASE WHEN ?3 THEN NULL ELSE due END WHERE id = ?1",
+                        params![draft, json(&now), d == *sent],
+                    )
+                    .map_err(e)?;
+                    forget(&t, account, &d.mine)?;
+                    d.copy
+                }
+                _ => {
+                    forget(&t, account, message_id)?;
+                    String::new()
+                }
+            };
+            t.commit().map_err(e)?;
+            copy
+        };
+        self.trash_copy(&copy).map(|_| ())
+    }
+
+    /// The drafts of the server have been looked through. One that was there
+    /// and is not has been changed, sent or thrown away in another program,
+    /// and what that has done counts, if nothing was done here.
+    pub fn drafts_seen(&self, folder: i64) -> R<usize> {
+        const HERE: &str =
+            "EXISTS(SELECT 1 FROM messages m WHERE m.folder = ?1 AND json_extract(m.head, '$.message_id') = json_extract(draft, '$.mine'))";
+        let c = self.c();
+        let of = "account = (SELECT account FROM folders WHERE id = ?1) AND COALESCE(json_extract(draft, '$.mine'), '') != ''";
+        let gone: Vec<String> = {
+            let mut q = c
+                .prepare(&format!("DELETE FROM drafts WHERE {of} AND there = 1 AND due IS NULL AND NOT {HERE} RETURNING COALESCE(json_extract(draft, '$.source'), '')"))
+                .map_err(e)?;
+            q.query_map([folder], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?
+        };
+        for s in &gone {
+            let_go(&c, s)?;
+        }
+        c.execute(&format!("UPDATE drafts SET there = 1 WHERE {of} AND there = 0 AND {HERE}"), [folder]).map_err(e)?;
+        Ok(gone.len())
+    }
+
+    /// Takes away what Kuvert has put among the drafts on the server.
+    pub fn forget(&self, account: i64, message_id: &str) -> R<()> {
+        forget(&self.c(), account, message_id)
     }
 
     pub fn drafts(&self) -> R<Vec<Saved>> {
@@ -1512,15 +1695,31 @@ impl Store {
         Ok(all)
     }
 
-    pub fn drop_draft(&self, id: i64) -> R<()> {
+    /// Gives what is known of it on the server.
+    pub fn drop_draft(&self, id: i64) -> R<Option<Draft>> {
         let c = self.c();
-        let source = c
-            .query_row("DELETE FROM drafts WHERE id = ?1 RETURNING COALESCE(json_extract(draft, '$.source'), '')", [id], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()
-            .map_err(e)?;
-        let_go(&c, &source.unwrap_or_default())
+        let Some((account, d, (trying, _))) = saved_draft(&c, id)? else { return Ok(None) };
+        c.execute("DELETE FROM drafts WHERE id = ?1", [id]).map_err(e)?;
+        forget(&c, account, &trying)?;
+        let_go(&c, &d.source)?;
+        Ok(Some(d))
+    }
+
+    /// The draft is thrown away, and what is on the server goes to the trash.
+    pub fn trash_draft(&self, account: i64, d: &Draft) -> R<Vec<(i64, Op)>> {
+        let mut moves = self.trash_copy(&d.copy)?;
+        if !d.mine.is_empty() {
+            let id = {
+                let c = self.r();
+                let sql = "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder WHERE f.role = 5 AND m.account = ?1 AND json_extract(m.head, '$.message_id') = ?2";
+                c.query_row(sql, params![account, d.mine], |r| r.get(0)).optional().map_err(e)?
+            };
+            match id {
+                Some(id) => moves.extend(self.move_to(&[id], Role::Trash, 0)?),
+                None => self.forget(account, &d.mine)?,
+            }
+        }
+        Ok(moves)
     }
 
     /// One from the server, to go on with, if all of it has come.
@@ -1793,6 +1992,40 @@ fn leaving(t: &Connection, folder: i64) -> R<HashSet<u32>> {
     v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
 }
 
+/// The account of a draft, what is saved, and its `trying` and `there`.
+#[allow(clippy::type_complexity)]
+fn saved_draft(c: &Connection, id: i64) -> R<Option<(i64, Draft, (String, bool))>> {
+    c.query_row("SELECT account, draft, trying, there FROM drafts WHERE id = ?1", [id], |r| {
+        Ok((r.get(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(), (r.get(2)?, r.get(3)?)))
+    })
+    .optional()
+    .map_err(e)
+}
+
+fn forget(t: &Connection, account: i64, message_id: &str) -> R<()> {
+    if message_id.is_empty() {
+        return Ok(());
+    }
+    let folder =
+        t.query_row("SELECT id, validity FROM folders WHERE account = ?1 AND role = 5 LIMIT 1", [account], |r| Ok((r.get(0)?, r.get(1)?)));
+    let Some((from, validity)) = folder.optional().map_err(e)? else { return Ok(()) };
+    let here: Option<(i64, Option<u32>)> = t
+        .query_row(
+            "SELECT id, uid FROM messages WHERE folder = ?1 AND json_extract(head, '$.message_id') = ?2",
+            params![from, message_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(e)?;
+    let op = Op::Delete { from, uid: here.and_then(|h| h.1), message_id: message_id.into(), validity, own: true };
+    let id = number(t)?;
+    t.execute("INSERT INTO ops(id, account, op, not_before) VALUES(?1, ?2, ?3, 0)", params![id, account, json(&op)]).map_err(e)?;
+    if let Some((id, _)) = here {
+        drop_message(t, id)?;
+    }
+    Ok(())
+}
+
 fn validity_of(t: &Connection, folder: i64) -> R<u32> {
     t.query_row("SELECT validity FROM folders WHERE id = ?1", [folder], |r| r.get(0)).map_err(e)
 }
@@ -1946,6 +2179,26 @@ mod tests {
 
     fn inbox(s: &Store) -> Vec<Row> {
         s.list(&Filter::new(View::Role(Role::Inbox))).unwrap()
+    }
+
+    #[test]
+    fn what_several_searches_find() {
+        let (s, a, [inbox, _, all, trash]) = store();
+        let many: Vec<_> = (1..9).map(|n| arrived(n, "Bo <bo@b.se>", "Resa", &format!("r{n}"), "r1", "")).collect();
+        s.arrived(inbox, &many).unwrap();
+        s.arrived(inbox, &[arrived(20, "SJ <sj@b.se>", "Biljett", "b", "", ""), arrived(21, "Eva <eva@b.se>", "Resa hem", "h", "", "")])
+            .unwrap();
+        // Gmail has it among all the mail too
+        s.arrived(all, &[arrived(20, "SJ <sj@b.se>", "Biljett", "b", "", "")]).unwrap();
+        s.arrived(trash, &[arrived(6, "SJ <sj@b.se>", "Biljett", "old", "", "")]).unwrap();
+        let of = |q: &[&str], n| -> Vec<String> {
+            let q: Vec<Query> = q.iter().map(|q| Query::parse(q)).collect();
+            s.found(&q, Some(a), n).unwrap().iter().map(|m| m.head.message_id.clone()).collect()
+        };
+        assert_eq!(of(&["biljett", "resa", ""], 12), ["b", "h", "r8", "r7", "r6"], "each once, and of a long conversation only some");
+        assert_eq!(of(&["resa", "biljett"], 2), ["h", "b"], "some of each");
+        assert_eq!(of(&["i:papperskorgen biljett"], 5), ["old"]);
+        assert!(of(&["", "finns-inte"], 5).is_empty());
     }
 
     #[test]
@@ -2323,6 +2576,71 @@ mod tests {
         assert!(s.wake(t - 1).unwrap().is_empty());
         assert_eq!(s.wake(t).unwrap(), one.messages);
         assert_eq!(inbox(&s)[0].subject, "Ett");
+    }
+
+    #[test]
+    fn a_draft_on_the_server() {
+        let (s, a, _) = store();
+        s.set_folders(a, &[("INBOX", Role::Inbox), ("Trash", Role::Trash), ("D", Role::Drafts)].map(|(n, r)| (n.into(), n.into(), r)))
+            .unwrap();
+        let there = s.folder_of(a, Role::Drafts).unwrap().unwrap();
+        let mut d = Draft { body: "ett".into(), ..Draft::default() };
+        let id = s.save_draft(None, a, &d).unwrap();
+        let now = when::now();
+        assert!(s.draft_due(a, now).unwrap().is_none() && s.next_draft(a).unwrap().unwrap() > now + 100);
+        assert!(s.put_down(id).unwrap() && s.draft_due(a, now + 1).unwrap().unwrap().1 == d);
+        // Changed while it was on its way: it goes again, in place of the first
+        s.draft_goes(id, "m1").unwrap();
+        let first = d.clone();
+        d.body = "två".into();
+        s.save_draft(Some(id), a, &d).unwrap();
+        s.draft_went(id, a, &first, "m1").unwrap();
+        assert!(s.waiting(a, now + 9).unwrap().is_empty() && s.put_down(id).unwrap());
+        s.arrived(there, &[arrived(7, "jag@exempel.se", "", "m1", "", "")]).unwrap();
+        assert_eq!((s.drafts_seen(there).unwrap(), s.drafts().unwrap().len()), (0, 1));
+        // It was never heard whether the second came through
+        s.draft_goes(id, "m2").unwrap();
+        s.draft_goes(id, "m3").unwrap();
+        let (_, now_d) = s.draft_due(a, now + 9).unwrap().unwrap();
+        s.draft_went(id, a, &now_d, "m3").unwrap();
+        let ops = || {
+            let v = s.waiting(a, when::now() + 1).unwrap();
+            v.iter().for_each(|w| s.done(w.id).unwrap());
+            v.into_iter()
+                .map(|w| if let Op::Delete { message_id, uid, own: true, .. } = w.op { (message_id, uid) } else { panic!("{w:?}") })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ops(), [("m2".to_string(), None), ("m1".to_string(), Some(7))]);
+        // One that has not been seen there is not gone
+        assert_eq!((s.drafts_seen(there).unwrap(), s.drafts().unwrap().len(), s.next_draft(a).unwrap()), (0, 1, None));
+        let ids = s.arrived(there, &[arrived(8, "jag@exempel.se", "", "m3", "", "")]).unwrap();
+        s.drafts_seen(there).unwrap();
+        assert_eq!(s.drafts().unwrap().len(), 1);
+        // Thrown away, and taken back
+        let was = s.drop_draft(id).unwrap().unwrap();
+        let moves = s.trash_draft(a, &was).unwrap();
+        assert!(moves.len() == 1 && s.drafts().unwrap().is_empty() && s.message(ids[0]).unwrap().unwrap().role == Role::Trash);
+        s.undo(&moves).unwrap();
+        let id = s.save_draft(None, a, &was).unwrap();
+        s.drafts_seen(there).unwrap();
+        assert_eq!(s.drafts().unwrap().len(), 1);
+        // Gone there, but changed here: it stays. And not, when nothing was.
+        s.gone(there, &[8]).unwrap();
+        assert_eq!(s.drafts_seen(there).unwrap(), 0);
+        s.draft_waits(id, None).unwrap();
+        assert_eq!((s.drafts_seen(there).unwrap(), s.drafts().unwrap().len()), (1, 0));
+        // Sent while it was on its way there
+        let b = Built { raw: b"x".to_vec(), message_id: "i".into(), recipients: vec!["bo@b.se".into()] };
+        let id = s.save_draft(None, a, &d).unwrap();
+        s.draft_goes(id, "m4").unwrap();
+        s.send_saved(Some(id), a, &d, &b, now).unwrap();
+        s.draft_went(id, a, &d, "m4").unwrap();
+        assert_eq!(ops(), [("m4".to_string(), None)]);
+        // Written from another account now
+        let other = s.add_account(Provider::Google, "du@exempel.se", "Du").unwrap();
+        let id = s.save_draft(None, a, &Draft { mine: "m5".into(), ..d.clone() }).unwrap();
+        s.save_draft(Some(id), other, &d).unwrap();
+        assert_eq!((ops(), s.drafts().unwrap()[0].draft.mine.as_str()), (vec![("m5".to_string(), None)], ""));
     }
 
     #[test]

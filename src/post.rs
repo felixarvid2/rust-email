@@ -2,16 +2,19 @@
 //! engine, and passes on what each of them says.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cosmic::iced::futures::channel::mpsc::Sender;
 use futures::{SinkExt as _, Stream};
 use kuvert_core::config::{self, Client};
-use kuvert_core::engine::{Command, Engine};
+use kuvert_core::engine::{Command, Engine, Event};
 use kuvert_core::oauth::LoggedIn;
+use kuvert_core::query::Query;
 use kuvert_core::secrets::Secrets;
 use kuvert_core::store::{Account, Store};
 use kuvert_core::{files, tr};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 
 use crate::app::Message;
 
@@ -53,11 +56,24 @@ pub enum Job {
 pub struct Post {
     pub store: Store,
     jobs: UnboundedSender<Job>,
+    /// So many searches at the servers have ended.
+    searched: watch::Receiver<u64>,
 }
 
 impl Post {
     pub fn job(&self, j: Job) {
         let _ = self.jobs.send(j);
+    }
+
+    /// Looks at the servers too, for what is not on this computer. One that
+    /// does not answer is not waited for.
+    pub async fn search(&self, accounts: &[i64], q: &Query) {
+        let mut done = self.searched.clone();
+        let until = *done.borrow_and_update() + accounts.len() as u64;
+        for a in accounts {
+            self.job(Job::Tell(*a, Command::Search(q.clone())));
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(12), done.wait_for(|n| *n >= until)).await;
     }
 
     /// There is something in the line for these accounts.
@@ -80,7 +96,8 @@ pub fn run() -> impl Stream<Item = Message> {
         };
         let (mut engine, mut events) = Engine::new(store.clone(), secrets);
         let (tx, mut jobs) = unbounded_channel();
-        if out.send(Message::Ready(Parcel::new(Post { store, jobs: tx }), put_aside)).await.is_err() {
+        let (ended, searched) = watch::channel(0);
+        if out.send(Message::Ready(Parcel::new(Post { store, jobs: tx, searched }), put_aside)).await.is_err() {
             return;
         }
         loop {
@@ -93,7 +110,12 @@ pub fn run() -> impl Stream<Item = Message> {
                     Some(Job::All(c)) => { engine.tell_all(&c); continue }
                     Some(Job::Remove(a)) => Message::Removed(engine.remove(&a).await),
                 },
-                Some(e) = events.recv() => Message::Engine(e),
+                Some(e) = events.recv() => {
+                    if matches!(e, Event::Searched(..)) {
+                        ended.send_modify(|n| *n += 1);
+                    }
+                    Message::Engine(e)
+                }
             };
             if out.send(m).await.is_err() {
                 return;

@@ -1226,6 +1226,15 @@ impl App {
                 }
                 Task::none()
             }
+            Event::Kept(id) => {
+                if let Some(left) = &mut self.quitting {
+                    left.retain(|l| *l != id);
+                    if left.is_empty() {
+                        return cosmic::iced::exit();
+                    }
+                }
+                Task::none()
+            }
             Event::Sent(id) => {
                 if let Some(left) = &mut self.quitting {
                     left.retain(|l| *l != id);
@@ -1530,6 +1539,7 @@ impl App {
             return cosmic::iced::exit();
         }
         let _ = self.save_now();
+        let draft = self.writing.as_ref().and_then(|w| w.saved_as());
         let Some(post) = self.post.clone() else { return cosmic::iced::exit() };
         // What is only waiting for a change of mind goes now
         let now = when::now();
@@ -1541,22 +1551,27 @@ impl App {
             .filter(|o| o.error.is_none() && o.send_at <= now + 60)
             .map(|o| (o.id, o.account))
             .collect();
-        if soon.is_empty() {
+        // The draft can be gone on with elsewhere, if there is a connection
+        let draft = draft.filter(|(id, a)| {
+            matches!(self.states.get(a), Some(State::Online | State::Busy)) && post.store.put_down(*id).unwrap_or_default()
+        });
+        if soon.is_empty() && draft.is_none() {
             return cosmic::iced::exit();
         }
-        self.quitting = Some(soon.iter().map(|(id, _)| *id).collect());
+        self.quitting = Some(soon.iter().map(|(id, _)| *id).chain(draft.map(|(id, _)| id)).collect());
+        let (words, patience) = if soon.is_empty() {
+            (tr("Sparar utkastet på servern innan Kuvert stängs …", "Saving the draft on the server before Kuvert closes …"), 6)
+        } else {
+            (tr("Skickar mejlet innan Kuvert stängs …", "Sending the message before Kuvert closes …"), 20)
+        };
         for (id, _) in &soon {
             let _ = post.store.send_again(*id, now);
         }
-        post.work(soon.into_iter().map(|(_, a)| a));
+        post.work(soon.into_iter().chain(draft).map(|(_, a)| a));
         let id = self.id();
-        self.toast = Some(Toast {
-            id,
-            text: tr("Skickar mejlet innan Kuvert stängs …", "Sending the message before Kuvert closes …").into(),
-            undo: None,
-        });
-        future(async {
-            tokio::time::sleep(Duration::from_secs(20)).await;
+        self.toast = Some(Toast { id, text: words.into(), undo: None });
+        future(async move {
+            tokio::time::sleep(Duration::from_secs(patience)).await;
             Message::QuitNow
         })
     }

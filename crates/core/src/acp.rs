@@ -126,13 +126,13 @@ fn error_text(e: &Value) -> String {
 }
 
 /// Asks, and gives the whole answer. The parts of it go to `parts` as they
-/// come. When `stop` is told, or dropped, it ends.
+/// come. When `stop` is told, or dropped, it ends, and is not to be asked again.
 pub async fn ask(
     url: &str,
     secret: &str,
     prompt: &str,
     parts: UnboundedSender<String>,
-    mut stop: oneshot::Receiver<()>,
+    stop: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
     let gone = || tr("Kontakten med agenten bröts.", "The connection to the agent was lost.").to_string();
     let asleep = || {
@@ -162,7 +162,7 @@ pub async fn ask(
             return Err(gone());
         }
         let raw = tokio::select! {
-            _ = &mut stop => break Err(tr("Avbrutet.", "Stopped.").to_string()),
+            _ = &mut *stop => break Err(tr("Avbrutet.", "Stopped.").to_string()),
             m = tokio::time::timeout(PATIENCE, incoming.next()) => match m {
                 Err(_) => break Err(tr("Agenten slutade svara.", "The agent stopped answering.").to_string()),
                 Ok(Some(Ok(Ws::Text(raw)))) => raw,
