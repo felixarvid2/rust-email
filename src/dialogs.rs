@@ -45,6 +45,8 @@ pub enum Dialog {
     Search(String),
     /// Somebody that there is mail from.
     Person(Box<store::Person>),
+    /// The message that is a file.
+    Loose,
     /// A file that is a picture: of which message, and in which place.
     Picture(i64, usize, String, crate::reader::Picture),
 }
@@ -146,7 +148,7 @@ impl Dialog {
 }
 
 impl App {
-    fn dialog(&mut self) -> Option<&mut Dialog> {
+    pub fn dialog(&mut self) -> Option<&mut Dialog> {
         match &mut self.overlay {
             Some(Overlay::Dialog(d)) => Some(d),
             _ => None,
@@ -631,6 +633,7 @@ impl App {
             Dialog::Login => (container(self.login_view(look)).padding(8).into(), 580.0),
             Dialog::Settings(None) => (self.settings_view(look), 640.0),
             Dialog::Settings(Some(e)) => (account_view(look, e), 560.0),
+            Dialog::Loose => (self.loose_view(look), 720.0),
             Dialog::Person(p) => (self.person_view(look, p), 480.0),
             Dialog::Lists(all) => (self.lists_view(look, all.as_deref()), 640.0),
             Dialog::Keys => (keys_view(look), 720.0),

@@ -150,7 +150,7 @@ pub struct Message {
     pub snoozed: Option<i64>,
 }
 
-/// A conversation in the list.
+/// A file that came with a message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Filed {
     pub message: i64,
@@ -201,6 +201,7 @@ impl Sort {
     }
 }
 
+/// A conversation in the list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub thread: i64,

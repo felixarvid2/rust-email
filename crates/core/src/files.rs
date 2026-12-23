@@ -163,6 +163,15 @@ fn downloads() -> PathBuf {
         .unwrap_or_else(|| home().join("Downloads"))
 }
 
+/// A file on the command line, as a link.
+pub fn link(a: &str) -> Option<String> {
+    if a.starts_with("file://") {
+        return Some(a.into());
+    }
+    let p = Path::new(a).canonicalize().ok().filter(|p| p.is_file())?;
+    url::Url::from_file_path(p).ok().map(String::from)
+}
+
 /// Files that are dropped on the window, as a list of links.
 pub fn dropped(list: &[u8]) -> Vec<PathBuf> {
     let list = String::from_utf8_lossy(list);
@@ -310,7 +319,10 @@ mod tests {
         let link = url::Url::from_file_path(&p).unwrap();
         let list =
             format!("# tre\r\n{link}\r\nhttps://a.example/x\r\nfile:///finns/inte\r\n{}\r\n", url::Url::from_file_path(d.path()).unwrap());
-        assert_eq!(dropped(list.as_bytes()), [p]);
+        assert_eq!(dropped(list.as_bytes()), std::slice::from_ref(&p));
+        // And one from the command line
+        assert_eq!(dropped(super::link(&p.to_string_lossy()).unwrap().as_bytes()), [p.canonicalize().unwrap()]);
+        assert_eq!(super::link("/not/there.eml"), None);
         assert!(dropped(b"\xff\0").is_empty());
     }
 }

@@ -16,7 +16,7 @@
   <launchable type="desktop-id">se.kuvert.Kuvert.desktop</launchable>
   <url type="homepage">https://github.com/felixarvid2/rust-email</url>
   <content_rating type="oars-1.1"/>
-  <provides><binary>kuvert</binary><mediatype>x-scheme-handler/mailto</mediatype></provides>
+  <provides><binary>kuvert</binary><mediatype>x-scheme-handler/mailto</mediatype><mediatype>message/rfc822</mediatype></provides>
   <releases>
     <release version="0.2.0" date="2026-12-23">
       <description>

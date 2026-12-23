@@ -8,6 +8,7 @@ mod filed;
 mod history;
 mod icons;
 mod login;
+mod loose;
 mod notify;
 mod palette;
 mod panel;
@@ -20,7 +21,7 @@ mod view;
 mod write;
 
 use cosmic::iced::{Limits, Size};
-use kuvert_core::tr;
+use kuvert_core::{files, tr};
 
 use app::{App, Flags};
 
@@ -32,8 +33,8 @@ fn main() -> cosmic::iced::Result {
                 println!(
                     "{}",
                     tr(
-                        "Användning: kuvert [mailto:ADRESS]\n\nÄr Kuvert redan igång skrivs mejlet i det fönstret.\n\n  --background  hämta mejl utan att visa något fönster\n  --quit        avsluta det Kuvert som är igång",
-                        "Usage: kuvert [mailto:ADDRESS]\n\nIf Kuvert is running already, the message is written in that window.\n\n  --background  get mail without showing a window\n  --quit        end the Kuvert that is running"
+                        "Användning: kuvert [mailto:ADRESS | MEJL.eml]\n\nÄr Kuvert redan igång används det fönstret.\n\n  --background  hämta mejl utan att visa något fönster\n  --quit        avsluta det Kuvert som är igång",
+                        "Usage: kuvert [mailto:ADDRESS | MESSAGE.eml]\n\nIf Kuvert is running already, that window is used.\n\n  --background  get mail without showing a window\n  --quit        end the Kuvert that is running"
                     )
                 );
                 return Ok(());
@@ -46,6 +47,7 @@ fn main() -> cosmic::iced::Result {
             // Heard by the one that runs; without one there is nothing to do
             "--quit" => (flags.hidden, flags.args) = (true, vec![app::QUIT.into()]),
             _ if a.to_lowercase().starts_with("mailto:") => flags.args = vec![a],
+            _ if files::link(&a).is_some() => flags.args.extend(files::link(&a)),
             _ => eprintln!("kuvert: {a}?"),
         }
     }

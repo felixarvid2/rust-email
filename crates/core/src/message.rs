@@ -463,6 +463,24 @@ mod tests {
     const LETTER: &str = "Authentication-Results: mx.google.com;\r\n       dkim=pass header.i=@example.com;\r\n       spf=pass smtp.mailfrom=x;\r\n       dmarc=pass (p=NONE) header.from=example.com\r\nAuthentication-Results: evil; dmarc=fail\r\nFrom: =?utf-8?Q?Anna_=C3=85berg?= <anna@example.com>\r\nTo: Bo <bo@b.se>, c@d.se\r\nCc: Team: e@f.se, g@h.se;\r\nSubject: =?utf-8?B?TcO2dGUgcMOlIGZyZWRhZw==?=\r\nDate: Tue, 22 Dec 2026 10:00:00 +0100\r\nMessage-ID: <1@example.com>\r\nIn-Reply-To: <0@b.se>\r\nReferences: <a@b.se> <0@b.se>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\nContent-Type: multipart/related; boundary=Y\r\n\r\n--Y\r\nContent-Type: text/html; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p>Hej p=E5 dig</p><img src=3D\"cid:bild@x\">\r\n--Y\r\nContent-Type: image/png; name=bild.png\r\nContent-ID: <bild@x>\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC\r\n--Y--\r\n--X\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"../\u{202E}fdp.exe\"\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVq\r\n--X--\r\n";
 
     #[test]
+    fn a_letter_in_a_letter() {
+        use base64::Engine as _;
+        let inner = LETTER.replace("boundary=X", "boundary=Z").replace("--X", "--Z");
+        let coded = base64::engine::general_purpose::STANDARD.encode(&inner);
+        let how = "Content-Type: message/rfc822\r\nContent-Disposition: attachment\r\n";
+        for (how, data) in [(how.to_string(), &inner), (format!("{how}Content-Transfer-Encoding: base64\r\n"), &coded)] {
+            let raw = format!(
+                "From: b@b.se\r\nSubject: Fwd\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\n\r\nSe\r\n--X\r\n{how}\r\n{data}\r\n--X--\r\n"
+            );
+            let b = body(raw.as_bytes());
+            assert_eq!((b.attachments.len(), b.attachments[0].name.as_str()), (1, "Möte på fredag.eml"));
+            let got = attachment(raw.as_bytes(), 0).unwrap();
+            assert_eq!(head(&got).title(), "Möte på fredag");
+            assert_eq!(body(&got).attachments.len(), 2);
+        }
+    }
+
+    #[test]
     fn a_letter() {
         let h = head(LETTER.as_bytes());
         assert_eq!((h.from.name.as_str(), h.from.email.as_str()), ("Anna Åberg", "anna@example.com"));

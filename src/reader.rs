@@ -102,6 +102,29 @@ pub struct Letter {
     select: Option<text_editor::Content<cosmic::Renderer>>,
 }
 
+impl Letter {
+    fn new(m: store::Message, open: bool) -> Self {
+        Self {
+            m,
+            open,
+            read: None,
+            trouble: None,
+            quoted: false,
+            details: false,
+            remote: Remote::Not,
+            fetched: HashMap::new(),
+            coming: None,
+            select: None,
+        }
+    }
+
+    pub fn loose(id: i64, head: message::Head, read: Arc<Read>) -> Self {
+        let flags = store::Flags::default();
+        let m = store::Message { id, account: 0, folder: 0, role: Role::Other, uid: None, thread: id, head, flags, size: 0, snoozed: None };
+        Self { read: Some(read), quoted: true, ..Self::new(m, true) }
+    }
+}
+
 /// All that is known of a message once its words are here.
 #[derive(Debug)]
 pub struct Read {
@@ -176,9 +199,20 @@ fn say(m: ReaderMessage) -> Message {
 /// `room`: how much of the memory the pictures of the conversation may take.
 fn read_one(store: &Store, m: &store::Message, room: &mut usize) -> Option<Read> {
     let raw = store.body(m.id).ok().flatten()?;
-    let body = message::body(&raw);
-    let known = store.known(m).unwrap_or_default();
-    let notes = trust::notes(&m.head, &known, &body.page.links(), &body.attachments);
+    let mut r = read_raw(&raw, &m.head, &store.known(m).unwrap_or_default(), room);
+    let key = r.body.invitation.as_ref().map(calendar::Invitation::key);
+    r.coming = key.and_then(|k| store.replied(&k).ok().flatten()).and_then(calendar::Answer::from_number);
+    Some(r)
+}
+
+/// One that is a file.
+pub fn read_loose(raw: &[u8], head: &message::Head) -> Read {
+    read_raw(raw, head, &trust::Known::default(), &mut { remote::MAX_ALL })
+}
+
+fn read_raw(raw: &[u8], head: &message::Head, known: &trust::Known, room: &mut usize) -> Read {
+    let body = message::body(raw);
+    let notes = trust::notes(head, known, &body.page.links(), &body.attachments);
     let mut pictures: HashMap<usize, Picture> = HashMap::new();
     // One picture can stand in many places, and is only made ready once
     let mut named: HashMap<&str, Option<Picture>> = HashMap::new();
@@ -208,7 +242,7 @@ fn read_one(store: &Store, m: &store::Message, room: &mut usize) -> Option<Read>
             break;
         }
         let got: Vec<_> = std::thread::scope(|s| {
-            let all: Vec<_> = few.iter().map(|i| s.spawn(|| remote::decode(&message::attachment(&raw, *i)?))).collect();
+            let all: Vec<_> = few.iter().map(|i| s.spawn(|| remote::decode(&message::attachment(raw, *i)?))).collect();
             all.into_iter().map(|t| t.join().ok().flatten()).collect()
         });
         for (i, p) in few.iter().zip(got) {
@@ -220,8 +254,7 @@ fn read_one(store: &Store, m: &store::Message, room: &mut usize) -> Option<Read>
         }
     }
     let preview = message::preview(&body.page);
-    let coming = body.invitation.as_ref().and_then(|i| store.replied(&i.key()).ok().flatten()).and_then(calendar::Answer::from_number);
-    Some(Read { body, notes, preview, coming, pictures, files })
+    Read { body, notes, preview, coming: None, pictures, files }
 }
 
 impl App {
@@ -267,17 +300,9 @@ impl App {
             if !l.m.flags.seen {
                 unread.push(l.m.id);
             }
-            let mut n = old.remove(&l.m.id).unwrap_or_else(|| Letter {
-                open: Some(l.m.id) == last || !l.m.flags.seen || Some(l.m.id) == c.at,
-                m: l.m.clone(),
-                read: None,
-                trouble: None,
-                quoted: false,
-                details: false,
-                remote: Remote::Not,
-                fetched: HashMap::new(),
-                coming: None,
-                select: None,
+            let mut n = old.remove(&l.m.id).unwrap_or_else(|| {
+                let open = Some(l.m.id) == last || !l.m.flags.seen || Some(l.m.id) == c.at;
+                Letter::new(l.m.clone(), open)
             });
             n.m = l.m;
             if l.read.is_some() {
@@ -327,9 +352,8 @@ impl App {
         self.menu = None;
         let post = self.post.clone();
         let Some(post) = post else { return Task::none() };
-        let find = |a: &Self, id: i64| {
-            a.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id)).map(|l| (l.m.clone(), l.read.clone()))
-        };
+        let find = |a: &Self, id: i64| a.letter_of(id).map(|l| (l.m.clone(), l.read.clone()));
+        let raw = self.loose.as_ref().map(|l| l.raw.clone());
         match m {
             ReaderMessage::Toggle(id) => {
                 if let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) {
@@ -393,19 +417,22 @@ impl App {
                 if let Some(p) = find(self, id).and_then(|(_, r)| r?.files.get(&i).cloned()) {
                     return self.ask(Dialog::Picture(id, i, a.name, p));
                 }
-                let make = move || file_of(&post.store, id, i).ok().and_then(|d| remote::decode(&d)).map(Picture::from);
+                let make = move || file_of(&post.store, raw.as_deref(), id, i).ok().and_then(|d| remote::decode(&d)).map(Picture::from);
                 blocking(make, move |p| say(ReaderMessage::Looked(id, i, a.name, p)))
             }
             ReaderMessage::Looked(id, i, name, Some(p)) => self.ask(Dialog::Picture(id, i, name, p)),
             ReaderMessage::Looked(id, i, _, None) => self.reader_update(ReaderMessage::OpenFile(id, i)),
             ReaderMessage::OpenFile(id, i) => {
                 let Some(a) = self.file(id, i) else { return Task::none() };
+                if crate::loose::is(&a.mime, &a.name) {
+                    return self.open_loose(move || file_of(&post.store, raw.as_deref(), id, i));
+                }
                 if !files::opens(&a.name) {
                     return self.ask(Dialog::RiskyFile(id, i, files::safe_name(&a.name)));
                 }
                 blocking(
                     move || {
-                        let p = files::temporary(&a.name, &file_of(&post.store, id, i)?)?;
+                        let p = files::temporary(&a.name, &file_of(&post.store, raw.as_deref(), id, i)?)?;
                         launch(&p).map(|()| String::new())
                     },
                     |r| say(ReaderMessage::Saved(r)),
@@ -572,12 +599,14 @@ impl App {
         }
         let to = links::without_tracking(&links::unwrapped(&u).unwrap_or(u));
         let doubts = links::doubts(&to, words);
+        // Nobody vouches for one that is a file
+        let loose = matches!(self.dialog(), Some(Dialog::Loose));
         let odd = |n: &trust::Note| n.level == Level::Danger || n.link;
         let suspect = self
             .open
             .as_ref()
             .is_some_and(|c| c.letters.iter().any(|l| l.m.role == Role::Junk || l.read.as_ref().is_some_and(|r| r.notes.iter().any(odd))));
-        if doubts.is_empty() && !suspect {
+        if doubts.is_empty() && !suspect && !loose {
             return match launch(to.as_str()) {
                 Ok(()) => Task::none(),
                 Err(e) => self.say(e),
@@ -586,21 +615,26 @@ impl App {
         self.ask(Dialog::Link(to.into(), doubts, suspect))
     }
 
+    fn letter_of(&self, id: i64) -> Option<&Letter> {
+        let loose = self.loose.as_ref().map(|l| &l.letter);
+        self.open.iter().flat_map(|c| &c.letters).chain(loose).find(|l| l.m.id == id)
+    }
+
     /// One of the files of a letter that is open, or in the list of all.
     fn file(&self, id: i64, i: usize) -> Option<Attachment> {
-        let letter = self.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id));
-        let here = letter.and_then(|l| l.read.as_ref()?.body.attachments.iter().find(|a| a.index == i));
+        let here = self.letter_of(id).and_then(|l| l.read.as_ref()?.body.attachments.iter().find(|a| a.index == i));
         let listed = || self.files.all.iter().filter(|f| f.message == id).filter_map(|f| f.file.as_ref()).find(|a| a.index == i);
         here.or_else(listed).cloned()
     }
 
     fn save_files(&self, id: i64, all: Vec<Attachment>) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
+        let raw = self.loose.as_ref().map(|l| l.raw.clone());
         blocking(
             move || {
                 let mut last = std::path::PathBuf::new();
                 for a in &all {
-                    last = files::save(&a.name, &file_of(&post.store, id, a.index)?)?;
+                    last = files::save(&a.name, &file_of(&post.store, raw.as_deref(), id, a.index)?)?;
                 }
                 let dir = last.parent().map(|p| p.display().to_string()).unwrap_or_default();
                 let name = last.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -881,14 +915,21 @@ impl App {
                 tr("Mejlet är mycket stort, och slutet visas inte.", "The message is very large, and the end is not shown."),
             ));
         }
-        let shown: Vec<&Attachment> = r.body.attachments.iter().filter(|a| !a.inline).collect();
-        if !shown.is_empty() {
-            c = c.push(attachments(look, id, &shown, &r.files));
-        }
+        c = c.push_maybe(attachments(look, id, r));
         if last {
             c = c.push(answers(look, l, &own));
         }
         card(look, c)
+    }
+
+    /// What there is in one that is a file.
+    pub fn loose_page<'a>(&'a self, look: Look, l: &'a Letter) -> Element<'a, Message> {
+        let Some(r) = &l.read else { return gap(0.0, 0.0).into() };
+        let mut c = column::with_capacity(4).spacing(14).width(Length::Fill);
+        for n in r.notes.iter().filter(|n| n.level == Level::Danger) {
+            c = c.push(plate(look, look.danger, "kuvert:danger", n.words.clone(), None));
+        }
+        c.push(page(look, l, r, self.config.scale(), None)).push_maybe(attachments(look, l.m.id, r)).into()
     }
 
     /// What Kuvert has noticed, with the most serious first; and what it has
@@ -958,9 +999,13 @@ impl App {
     }
 }
 
-fn file_of(store: &Store, id: i64, index: usize) -> Result<Vec<u8>, String> {
-    let raw = store.body(id)?;
-    raw.and_then(|r| message::attachment(&r, index)).ok_or_else(|| tr("Bilagan finns inte.", "The attachment is not there.").into())
+/// `loose`: the message that is a file, if there is one.
+fn file_of(store: &Store, loose: Option<&Vec<u8>>, id: i64, index: usize) -> Result<Vec<u8>, String> {
+    let file = match loose.filter(|_| id == crate::loose::ID) {
+        Some(raw) => message::attachment(raw, index),
+        None => store.body(id)?.and_then(|r| message::attachment(&r, index)),
+    };
+    file.ok_or_else(|| tr("Bilagan finns inte.", "The attachment is not there.").into())
 }
 
 pub fn category_icon(k: Category) -> &'static str {
@@ -997,7 +1042,7 @@ fn closed(look: Look, l: &Letter) -> Element<'_, Message> {
 }
 
 /// The addresses in full, which the name alone does not tell.
-fn details(look: Look, l: &Letter) -> Element<'_, Message> {
+pub fn details(look: Look, l: &Letter) -> Element<'_, Message> {
     let h = &l.m.head;
     let mut c = column::with_capacity(5).spacing(5);
     let mut push = |label: &'static str, v: &[Address]| {
@@ -1161,13 +1206,19 @@ pub fn file_icon(a: &Attachment) -> &'static str {
     match a.mime.split('/').next().unwrap_or_default() {
         _ if files::risky(&a.name) => "dialog-warning-symbolic",
         "image" => "folder-pictures-symbolic",
+        _ if crate::loose::is(&a.mime, &a.name) => "kuvert:mail",
         _ => "folder-documents-symbolic",
     }
 }
 
-fn attachments<'a>(look: Look, id: i64, all: &[&'a Attachment], pictures: &HashMap<usize, Picture>) -> Element<'a, Message> {
+fn attachments(look: Look, id: i64, r: &Read) -> Option<Element<'_, Message>> {
+    let all: Vec<&Attachment> = r.body.attachments.iter().filter(|a| !a.inline).collect();
+    if all.is_empty() {
+        return None;
+    }
+    let pictures = &r.files;
     let mut r = row::with_capacity(all.len()).spacing(8);
-    for a in all {
+    for a in &all {
         let names = column::with_capacity(2)
             .push(container(line(a.name.as_str()).width(Length::Shrink)).max_width(230.0))
             .push(small(size(a.size)).class(color(look.dim)).width(Length::Shrink));
@@ -1199,7 +1250,7 @@ fn attachments<'a>(look: Look, id: i64, all: &[&'a Attachment], pictures: &HashM
     if all.len() > 1 {
         c = c.push(act(look, Some("folder-download-symbolic"), tr("Spara alla", "Save all"), false, Some(say(ReaderMessage::SaveAll(id)))));
     }
-    c.into()
+    Some(c.into())
 }
 
 /// What is written, in the desktop's own type and colours.

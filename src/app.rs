@@ -47,7 +47,7 @@ pub const QUIT: &str = "quit";
 
 #[derive(Debug, Clone, Default)]
 pub struct Flags {
-    /// A mailto address, or QUIT.
+    /// A mailto address, a file, or QUIT.
     pub args: Vec<String>,
     /// Without a window.
     pub hidden: bool,
@@ -134,6 +134,7 @@ pub enum Message {
     /// Somebody that there is mail from: who, and what is known.
     Who(kuvert_core::address::Address),
     Person(Box<Result<store::Person, String>>),
+    Loose(Result<crate::loose::Found, String>),
     /// A conversation, from a dialog.
     GoTo(i64),
     /// Goes on with the draft that was left.
@@ -331,7 +332,10 @@ pub struct App {
     /// When the clocks were last looked at, to notice that the computer has slept.
     clocks: (i64, std::time::Instant),
     /// From the command line, for when there is an account.
+    /// A mailto address or a file, until there is somewhere to show it.
     mailto: Option<String>,
+    /// A message that is a file.
+    pub loose: Option<crate::loose::Loose>,
 }
 
 pub fn list_id() -> Id {
@@ -444,6 +448,7 @@ impl Application for App {
             templates: vec![],
             autostart: kuvert_core::config::autostart(),
             clocks: (when::now(), std::time::Instant::now()),
+            loose: None,
             mailto: flags.args.into_iter().next(),
         };
         if app.mailto.as_deref() == Some(QUIT) {
@@ -523,15 +528,24 @@ impl Application for App {
         }
         let link = match m.msg {
             Details::Activate => None,
-            Details::Open { url } => url.into_iter().map(String::from).find(|u| u.to_lowercase().starts_with("mailto:")),
-            Details::ActivateAction { action, .. } => Some(action).filter(|a| a.to_lowercase().starts_with("mailto:")),
+            Details::Open { url } => url.into_iter().map(String::from).find(|u| to_show(u)),
+            Details::ActivateAction { action, .. } => Some(action).filter(|a| to_show(a)),
         };
         let show = self.show(m.activation_token);
         match link {
+            Some(l) if is_file(&l) => Task::batch([show, self.open_link(&l)]),
             Some(l) => Task::batch([show, self.write_to(&l)]),
             None => show,
         }
     }
+}
+
+fn is_file(link: &str) -> bool {
+    link.starts_with("file:")
+}
+
+fn to_show(link: &str) -> bool {
+    link.to_lowercase().starts_with("mailto:") || is_file(link)
 }
 
 fn begin() -> Task {
@@ -669,6 +683,9 @@ impl App {
             tasks.push(self.small_pictures());
             self.chosen.retain(|t| self.rows.iter().any(|r| r.thread == *t));
             self.menu.take_if(|m| matches!(m, Menu::Row(t) if !self.rows.iter().any(|r| r.thread == *t)));
+        }
+        if let Some(l) = self.mailto.take_if(|l| is_file(l)) {
+            tasks.push(self.open_link(&l));
         }
         if self.accounts.is_empty() {
             (self.open, self.writing) = (None, None);
@@ -1113,6 +1130,7 @@ impl App {
                 let Some(post) = self.post.clone() else { return Task::none() };
                 blocking(move || Box::new(post.store.person(&a, 4)), Message::Person)
             }
+            Message::Loose(r) => self.loose_read(r),
             Message::Person(r) => match *r {
                 Ok(p) => self.ask(Dialog::Person(Box::new(p))),
                 Err(e) => self.say(e),

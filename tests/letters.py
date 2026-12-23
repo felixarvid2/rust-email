@@ -62,6 +62,8 @@ def letter(who, subject, text=None, html=None, ago=0, to="Sam Ek <sam@example.co
 
     def file(name, mime, data, cid=None):
         how = f"Content-ID: <{cid}>\r\nContent-Disposition: inline" if cid else "Content-Disposition: attachment"
+        if mime == "message/rfc822":
+            return f"Content-Type: {mime}\r\nContent-Disposition: attachment\r\n\r\n{data.decode()}"
         b = base64.encodebytes(data).decode().replace("\n", "\r\n")
         return f"Content-Type: {mime}\r\n{how}; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b}"
 
@@ -125,8 +127,9 @@ def demo():
     add("google", "INBOX", letter(("Designbrevet", "hej@designbrevet.example"), "Fem typsnitt för läsbara gränssnitt", html="<h1>Veckans brev</h1><img src='https://bilder.example.com/topp.jpg' width='600' height='240' alt='Fem bokstäver i olika typsnitt'><p>Den här veckan tittar vi på typsnitt som är gjorda för skärmar, och varför <i>x-höjden</i> spelar större roll än man tror.</p><h2>Kort och gott</h2><ul><li><a href='https://designbrevet.example/1?utm_source=brev'>Så väljer du radavstånd</a></li><li><a href='https://designbrevet.example/2'>Kontrast som fungerar i solen</a></li></ul><img src='https://spion.example/open.gif?u=12' width='1' height='1'>", ago=12 * HOUR, headers=news))
     add("google", "INBOX", letter(("Friluftsbutiken", "nyheter@frilufts.example"), "Vinterrea: upp till hälften på allt", html="<h1>Vinterrea</h1><p>Skor, jackor och ryggsäckar.</p><img src='https://t.example.net/track/open?i=1'>", ago=33 * HOUR, headers=news), seen=True)
     add("google", "INBOX", letter(("Bostadsrättsföreningen Eken", "styrelsen@brfeken.example"), "Kallelse till årsmöte", "Hej!\n\nVälkommen till årsmötet den 21 januari kl. 18.30 i föreningslokalen. Motioner ska vara inne senast den 7 januari.\n\nStyrelsen", ago=2.2 * DAY), seen=True)
+    support, _ = letter(("Fibernät", "support@fibernat.example"), "Sv: Routern startar om", html="<p>Hej Johan!</p><p>Prova att <b>uppdatera routern</b> enligt <a href='https://fibernat.example/guide'>guiden</a>. Byt annars nätdel.</p><p>Fibernät</p>", ago=6 * DAY, to="Johan Lund <johan.lund@example.org>", files=[("guide.pdf", "application/pdf", b"%PDF-1.4\n" + bytes(30_000))])
     add("google", "INBOX", letter(("Johan Lund", "johan.lund@example.org"), "Tack för hjälpen!", "Det löste sig. Jag är skyldig dig en lunch.\n\nJohan", ago=3.1 * DAY), seen=True)
-    add("google", "Archive", letter(("Johan Lund", "johan.lund@example.org"), "Wifi på landet", "Vet du varför routern startar om hela tiden?", ago=5 * DAY), seen=True)
+    add("google", "Archive", letter(("Johan Lund", "johan.lund@example.org"), "Wifi på landet", "Vet du varför routern startar om hela tiden? Så här svarade supporten.", ago=5 * DAY, files=[("", "message/rfc822", support)]), seen=True)
     add("google", "Kvitton", letter(("Kaffebaren", "kvitto@example.net"), "Kvitto 45 kr", "Tack för besöket!", ago=6 * DAY), seen=True)
     add("google", "Sent", letter(me, "Re: Fika", "Vi hörs!", ago=40 * DAY, to="Nora Vik <nora.vik@example.org>"), seen=True)
     add("google", "Drafts", letter(me, "Presentkort till Karin", "Hej Eva!\n\nSka vi gå ihop om ett presentkort till mormor? Jag tänkte på", ago=6 * HOUR, to="Eva Berg <eva.berg@example.org>"), seen=True)
