@@ -22,6 +22,7 @@ pub enum Cmd {
     Mute,
     Block,
     MoveTo,
+    Print,
     Undo,
     Next,
     Previous,
@@ -68,7 +69,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 58] = [
+    pub const ALL: [Self; 59] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -84,6 +85,7 @@ impl Cmd {
         Self::Mute,
         Self::Block,
         Self::MoveTo,
+        Self::Print,
         Self::Undo,
         Self::Next,
         Self::Previous,
@@ -146,6 +148,7 @@ impl Cmd {
             Self::Mute => tr("Tysta samtalet", "Mute the conversation"),
             Self::Block => tr("Blockera avsändaren", "Block the sender"),
             Self::MoveTo => tr("Flytta till mapp", "Move to folder"),
+            Self::Print => tr("Skriv ut samtalet", "Print the conversation"),
             Self::Undo => tr("Ångra", "Undo"),
             Self::Next => tr("Nästa", "Next"),
             Self::Previous => tr("Föregående", "Previous"),
@@ -225,6 +228,7 @@ impl Cmd {
             Self::Mute => "kuvert:mute",
             Self::Block => "kuvert:block",
             Self::MoveTo => "folder-symbolic",
+            Self::Print => "document-print-symbolic",
             Self::Undo => "edit-undo-symbolic",
             Self::Next => "pan-down-symbolic",
             Self::Previous => "pan-up-symbolic",
@@ -270,6 +274,7 @@ impl Cmd {
             Self::Snooze => ("Ctrl+B", "b"),
             Self::Mute => ("", "m"),
             Self::MoveTo => ("Ctrl+Shift+V", "v"),
+            Self::Print => ("Ctrl+P", ""),
             Self::Undo => ("Ctrl+Z", "z"),
             Self::Next => ("↓", "j"),
             Self::Previous => ("↑", "k"),
@@ -335,6 +340,7 @@ impl Cmd {
             ("u", false) => Self::Unread,
             ("b", false) => Self::Snooze,
             ("v", true) => Self::MoveTo,
+            ("p", false) => Self::Print,
             ("z", false) => Self::Undo,
             ("a", false) => Self::ChooseAll,
             ("l", false) => Self::Find,

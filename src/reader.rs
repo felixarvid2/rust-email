@@ -15,7 +15,7 @@ use kuvert_core::address::Address;
 use kuvert_core::calendar::Invitation;
 use kuvert_core::compose::{self, Draft};
 use kuvert_core::engine::Command;
-use kuvert_core::html::{self, Block, Kind, Source, Span};
+use kuvert_core::html::{self, Block, Kind, Sheet, Source, Span};
 use kuvert_core::message::{self, Attachment, Auth, Body, Category};
 use kuvert_core::store::{self, Role, Store};
 use kuvert_core::trust::{Level, Note};
@@ -276,6 +276,60 @@ fn read_raw(raw: &[u8], head: &message::Head, known: &trust::Known, room: &mut u
 }
 
 impl App {
+    /// The open conversation on paper, or one letter of it.
+    pub fn print(&mut self, only: Option<i64>) -> Task {
+        let letters = self.open.as_ref().map(|c| c.letters.as_slice()).unwrap_or_default();
+        let letters: Vec<&Letter> = letters.iter().filter(|l| only.is_none_or(|id| l.m.id == id)).collect();
+        let Some(title) = letters.first().map(|l| l.m.head.title().to_string()) else { return Task::none() };
+        let all = |v: &[Address]| v.iter().map(Address::full).collect::<Vec<_>>().join(", ");
+        // What was answered stands above it already
+        let alone = letters.len() == 1;
+        let mut what = vec![];
+        for l in &letters {
+            let h = &l.m.head;
+            let mut head = vec![
+                (tr("Från", "From"), h.from.full()),
+                (tr("Till", "To"), all(&h.to)),
+                (tr("Kopia", "Cc"), all(&h.cc)),
+                (tr("Datum", "Date"), when::full(h.date)),
+            ];
+            match &l.read {
+                Some(r) => {
+                    let names = r.body.attachments.iter().filter(|a| !a.inline).map(|a| a.name.as_str()).collect::<Vec<_>>();
+                    head.push((tr("Bilagor", "Attachments"), names.join(", ")));
+                }
+                None => head.push(("", tr("Mejlet har inte hämtats.", "The message has not been fetched.").into())),
+            }
+            what.push((head, l.read.clone(), l.fetched.clone(), alone || l.quoted));
+        }
+        let work = move || {
+            let sheets: Vec<Sheet> = what
+                .into_iter()
+                .map(|(head, read, fetched, quoted)| {
+                    let Some(read) = read else { return Sheet { head, ..Sheet::default() } };
+                    let picture = |b: &Block| {
+                        let Block::Image { source, .. } = b else { return None };
+                        match source {
+                            Source::Data(d) => remote::as_address(d),
+                            Source::Cid(c) => remote::as_address(read.body.pictures.iter().find(|(n, _)| n == c).map(|(_, d)| d)?),
+                            Source::Remote(u) => match &fetched.get(u)?.handle {
+                                Handle::Rgba { width, height, pixels, .. } => {
+                                    let p = remote::Picture { width: *width, height: *height, rgba: pixels.to_vec() };
+                                    remote::as_address(&p.png()?)
+                                }
+                                _ => None,
+                            },
+                        }
+                    };
+                    let pictures = read.body.page.blocks.iter().enumerate().filter_map(|(i, b)| Some((i, picture(b)?))).collect();
+                    Sheet { head, page: read.body.page.clone(), pictures, quoted }
+                })
+                .collect();
+            launch(files::temporary("mejl.html", html::printed(&title, &sheets).as_bytes())?).map(|()| String::new())
+        };
+        blocking(work, |r| say(ReaderMessage::Saved(r)))
+    }
+
     /// The conversation from the disk: what is not known already.
     pub fn read(&self, thread: i64) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
@@ -503,26 +557,7 @@ impl App {
                     |r| say(ReaderMessage::Saved(r)),
                 )
             }
-            ReaderMessage::Print(id) => {
-                let Some((m, Some(r))) = find(self, id) else { return Task::none() };
-                let all = |v: &[Address]| v.iter().map(Address::full).collect::<Vec<_>>().join(", ");
-                let names = r.body.attachments.iter().filter(|a| !a.inline).map(|a| a.name.clone()).collect::<Vec<_>>();
-                let head = [
-                    (tr("Från", "From"), m.head.from.full()),
-                    (tr("Till", "To"), all(&m.head.to)),
-                    (tr("Kopia", "Cc"), all(&m.head.cc)),
-                    (tr("Datum", "Date"), when::full(m.head.date)),
-                    (tr("Bilagor", "Attachments"), names.join(", ")),
-                ];
-                let page = kuvert_core::html::printed(m.head.title(), &head, &r.body.page);
-                blocking(
-                    move || {
-                        launch(files::temporary("mejl.html", page.as_bytes())?)?;
-                        Ok(tr("Skriv ut från webbläsaren med Ctrl+P.", "Print it from the browser with Ctrl+P.").into())
-                    },
-                    |r| say(ReaderMessage::Saved(r)),
-                )
-            }
+            ReaderMessage::Print(id) => self.print(Some(id)),
             ReaderMessage::AsFile(id) => self.send_as_file(id),
             ReaderMessage::Again(id) => match find(self, id) {
                 Some((m, _)) => self.send_again(id, m.account),
@@ -826,7 +861,7 @@ impl App {
     }
 
     fn more(&self, look: Look) -> Element<'_, Message> {
-        let mut items = vec![(Cmd::FindHere.icon(), Cmd::FindHere.title().to_string(), Message::Do(Cmd::FindHere))];
+        let mut items: Vec<_> = [Cmd::FindHere, Cmd::Print].map(|c| (c.icon(), c.title().to_string(), Message::Do(c))).into();
         if self.panel.installed {
             for c in [Cmd::Translate, Cmd::Check] {
                 items.push((c.icon(), c.title().to_string(), Message::Do(c)));

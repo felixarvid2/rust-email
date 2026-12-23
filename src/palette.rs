@@ -82,6 +82,7 @@ impl App {
             );
             if (ai && !self.panel.installed)
                 || (needs && !target)
+                || (c == Cmd::Print && (self.open.is_none() || self.writing.is_some()))
                 || matches!(c, Cmd::Palette | Cmd::Next | Cmd::Previous | Cmd::NextLetter | Cmd::LastLetter | Cmd::Back)
             {
                 continue;

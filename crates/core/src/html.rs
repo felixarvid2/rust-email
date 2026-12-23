@@ -3,7 +3,7 @@
 //! forms, styles and frames have nothing to run in, and nothing is fetched
 //! from the network unless the user asks for the pictures.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -177,8 +177,7 @@ impl Page {
                 let ends = spans.get(i + 1).is_none_or(|n| n.link != s.link);
                 if links
                     && ends
-                    && let Some(place) = s.link.as_deref().and_then(links::allowed).and_then(|u| u.host_str().map(String::from))
-                    && !s.text.contains(&place)
+                    && let Some(place) = leads_to(s)
                 {
                     line.push_str(&format!(" [{} {place}]", crate::tr("länk:", "link:")));
                 }
@@ -908,30 +907,123 @@ pub fn original(html: &str, title: &str, pictures: bool) -> String {
         .link_rel(Some("noopener noreferrer nofollow"))
         .clean(html)
         .to_string();
-    page(title, &clean, pictures)
+    page(title, &clean, if pictures { "data: https:" } else { "data:" })
 }
 
-/// The message for paper: who wrote it to whom and when, and then what it
-/// says. The browser is the one that prints, or makes a PDF of it.
-pub fn printed(title: &str, head: &[(&str, String)], words: &Page) -> String {
-    let mut body = format!(
-        "<style>body{{font:11pt/1.5 sans-serif;max-width:46em;margin:2em auto;padding:0 1em;overflow-wrap:anywhere}}h1{{font-size:16pt;margin:0 0 .6em}}table{{border-bottom:1px solid #999;padding-bottom:.8em;margin-bottom:1.2em;width:100%}}td:first-child{{color:#666;padding-right:1.2em;vertical-align:top;white-space:nowrap}}td:last-child{{width:100%}}pre{{font:inherit;white-space:pre-wrap;margin:0}}</style><h1>{}</h1><table>",
+/// A letter on paper.
+#[derive(Debug, Default)]
+pub struct Sheet {
+    /// Who wrote it to whom, and when.
+    pub head: Vec<(&'static str, String)>,
+    pub page: Page,
+    /// Those that are shown, as addresses that hold the whole picture, by the
+    /// number of their block.
+    pub pictures: HashMap<usize, String>,
+    /// Also what is answered.
+    pub quoted: bool,
+}
+
+/// All that runs in the page.
+const PRINT: &str = "addEventListener('load',()=>setTimeout(()=>print()))";
+
+/// Letters for paper. The browser is the one that prints, or makes a PDF.
+pub fn printed(title: &str, sheets: &[Sheet]) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let mut out = format!(
+        "<style>body{{font:11pt/1.5 sans-serif;max-width:46em;margin:2em auto;padding:0 1em;overflow-wrap:anywhere;color:#000;background:#fff}}h1{{font-size:16pt;margin:0 0 .6em}}h2,h3,h4{{font-size:13pt;margin:1em 0 .4em;break-after:avoid}}h3,h4{{font-size:11pt}}table{{border-bottom:1px solid #999;padding-bottom:.8em;margin-bottom:1.2em;width:100%;break-after:avoid;break-inside:avoid}}article+article{{margin-top:2em;border-top:2px solid #000;padding-top:1em}}td:first-child{{color:#666;padding-right:1.2em;vertical-align:top;white-space:nowrap}}td:last-child{{width:100%}}p{{margin:0 0 .8em;white-space:pre-wrap}}p.i{{display:flex;gap:.6em;margin:0 0 .2em}}p.i+p:not(.i){{margin-top:.8em}}pre{{font:9.5pt/1.4 monospace;white-space:pre-wrap}}blockquote{{margin:0 0 .8em;padding-left:1em;border-left:3px solid #bbb;color:#444}}img{{max-width:100%;max-height:22cm;break-inside:avoid}}small{{color:#666}}hr{{border:0;border-top:1px solid #bbb}}@media print{{body{{margin:0;max-width:none;padding:0}}}}</style><h1>{}</h1>",
         escaped(title)
     );
-    for (what, value) in head.iter().filter(|(_, v)| !v.is_empty()) {
-        let _ = write!(body, "<tr><td>{}</td><td>{}</td></tr>", escaped(what), escaped(value));
+    for s in sheets {
+        out.push_str("<article><table>");
+        for (what, value) in s.head.iter().filter(|(_, v)| !v.is_empty()) {
+            let _ = write!(out, "<tr><td>{}</td><td>{}</td></tr>", escaped(what), escaped(value));
+        }
+        out.push_str("</table>");
+        s.write(&mut out);
+        out.push_str("</article>");
     }
-    let _ = write!(body, "</table><pre>{}</pre>", escaped(&words.words(true, true)));
-    page(title, &body, false)
+    let _ = write!(out, "<script>{PRINT}</script>");
+    let hash = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(PRINT));
+    page(title, &out, &format!("data:; script-src 'sha256-{hash}'"))
+}
+
+impl Sheet {
+    fn write(&self, out: &mut String) {
+        let end = if self.quoted { self.page.blocks.len() } else { self.page.quoted.unwrap_or(self.page.blocks.len()) };
+        let mut deep = 0;
+        for (i, b) in self.page.blocks[..end].iter().enumerate() {
+            let to = if let Block::Text { quote, .. } = b { (*quote).min(MAX_QUOTE) } else { deep };
+            for _ in deep..to {
+                out.push_str("<blockquote>");
+            }
+            for _ in to..deep {
+                out.push_str("</blockquote>");
+            }
+            deep = to;
+            match b {
+                Block::Rule => out.push_str("<hr>"),
+                Block::Image { alt, width, .. } => match self.pictures.get(&i) {
+                    Some(p) => {
+                        let wide = width.map(|w| format!(" width=\"{}\"", w.round())).unwrap_or_default();
+                        let _ = write!(out, "<p><img src=\"{}\"{wide} alt=\"\"></p>", escaped(p));
+                    }
+                    None if alt.trim().is_empty() => {}
+                    None => {
+                        let _ = write!(out, "<p><small>[{}]</small></p>", escaped(alt));
+                    }
+                },
+                Block::Text { spans, kind, .. } => {
+                    let (from, to) = match kind {
+                        Kind::Text => ("<p>".into(), "</p>"),
+                        Kind::Heading(1) => ("<h2>".into(), "</h2>"),
+                        Kind::Heading(2) => ("<h3>".into(), "</h3>"),
+                        Kind::Heading(_) => ("<h4>".into(), "</h4>"),
+                        Kind::Pre => ("<pre>".into(), "</pre>"),
+                        Kind::Item(mark, deep) => {
+                            let margin = 1.0 + 1.6 * f32::from((*deep).min(12));
+                            (format!("<p class=i style=\"margin-left:{margin:.1}em\"><span>{}</span><span>", escaped(mark)), "</span></p>")
+                        }
+                    };
+                    out.push_str(&from);
+                    for (i, s) in spans.iter().enumerate() {
+                        let marks = [(s.bold, "b"), (s.italic, "i"), (s.strike, "s"), (s.code, "code")];
+                        for (_, m) in marks.iter().filter(|m| m.0) {
+                            let _ = write!(out, "<{m}>");
+                        }
+                        out.push_str(&escaped(&s.text));
+                        for (_, m) in marks.iter().rev().filter(|m| m.0) {
+                            let _ = write!(out, "</{m}>");
+                        }
+                        if spans.get(i + 1).is_none_or(|n| n.link != s.link)
+                            && let Some(place) = leads_to(s)
+                        {
+                            let _ = write!(out, " <small>[{}]</small>", escaped(&place));
+                        }
+                    }
+                    out.push_str(to);
+                }
+            }
+        }
+        for _ in 0..deep {
+            out.push_str("</blockquote>");
+        }
+    }
+}
+
+/// The name of the place that a link leads to, unless its words say so. Never
+/// the whole address, which may be a key.
+fn leads_to(s: &Span) -> Option<String> {
+    let url = links::allowed(s.link.as_deref()?)?;
+    url.host_str().filter(|h| !s.text.contains(h)).map(String::from)
 }
 
 fn escaped(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn page(title: &str, body: &str, pictures: bool) -> String {
+fn page(title: &str, body: &str, images: &str) -> String {
     let title = escaped(title);
-    let images = if pictures { "data: https:" } else { "data:" };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src {images}; form-action 'none'; base-uri 'none'\"><meta name=\"referrer\" content=\"no-referrer\"><title>{title}</title></head><body>{body}</body></html>"
     )
@@ -1075,9 +1167,29 @@ mod tests {
 
     #[test]
     fn for_paper() {
-        let p = from_html("<p>Hej <a href='https://a.example/x'>här</a></p><script>x</script><p>1 &lt; 2</p>");
-        let s = printed("<b>Ämne</b>", &[("Från", "Eva <eva@a.example>".into()), ("Kopia", String::new())], &p);
-        assert!(s.contains("&lt;b&gt;Ämne&lt;/b&gt;") && s.contains("Eva &lt;eva@a.example&gt;") && s.contains("1 &lt; 2"));
-        assert!(!s.contains("Kopia") && !s.contains("<script") && s.contains("default-src 'none'"));
+        let page = from_html(
+            "<h1>Rubrik</h1><p>Hej <b><i>du</i></b> <a href='https://a.example/x'>här</a></p><script>x</script><ul><li>1 &lt; 2</ul><img src='cid:a' width=50><img src='https://b.example/x.png' alt='Ett &quot;hus'><blockquote>Då<blockquote>Förr</blockquote></blockquote>",
+        );
+        let at = page.blocks.iter().position(|b| matches!(b, Block::Image { .. })).unwrap();
+        let head = vec![("Från", "Eva <eva@a.example>".to_string()), ("Kopia", String::new())];
+        let one =
+            |quoted| Sheet { head: head.clone(), page: page.clone(), pictures: [(at, "data:image/png;base64,AA==".into())].into(), quoted };
+        let s = printed("<b>Ämne</b>", &[one(true), one(false)]);
+        for has in [
+            "<h1>&lt;b&gt;Ämne&lt;/b&gt;</h1>",
+            "Eva &lt;eva@a.example&gt;",
+            "<h2>Rubrik</h2>",
+            "<b><i>du</i></b>",
+            "här <small>[a.example]</small>",
+            "1 &lt; 2</span></p>",
+            "<img src=\"data:image/png;base64,AA==\" width=\"50\"",
+            "[Ett &quot;hus]",
+            "<blockquote><p>Då</p><blockquote><p>Förr</p></blockquote></blockquote></article>",
+            "default-src 'none'",
+            "script-src 'sha256-",
+        ] {
+            assert!(s.contains(has), "{has}\n{s}");
+        }
+        assert!(!s.contains("Kopia") && s.matches("<script").count() == 1 && s.matches("Rubrik").count() == 2 && !s.contains("b.example"));
     }
 }

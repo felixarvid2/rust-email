@@ -2084,6 +2084,8 @@ impl App {
                 Task::none()
             }
             Cmd::FindHere if self.open.is_some() && self.writing.is_none() && !(self.narrow() && self.panel.open) => self.seek_start(),
+            Cmd::Print if self.writing.is_none() => self.print(None),
+            Cmd::Print => Task::none(),
             Cmd::Find | Cmd::FindHere => text_input::focus(find_id()),
             Cmd::Palette => self.open_palette(),
             Cmd::Agent => self.toggle_panel(),

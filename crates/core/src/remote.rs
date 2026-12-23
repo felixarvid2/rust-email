@@ -94,6 +94,23 @@ pub fn decode(data: &[u8]) -> Option<Picture> {
     (i.width() > 3 || i.height() > 3).then(|| Picture { width: i.width(), height: i.height(), rgba: i.into_raw() })
 }
 
+/// A picture as an address that holds all of it.
+pub fn as_address(data: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    use image::ImageFormat as F;
+    let kind = image::guess_format(data).ok().filter(|f| matches!(f, F::Png | F::Jpeg | F::Gif | F::WebP))?;
+    Some(format!("data:{};base64,{}", kind.to_mime_type(), base64::engine::general_purpose::STANDARD.encode(data)))
+}
+
+impl Picture {
+    pub fn png(&self) -> Option<Vec<u8>> {
+        let mut out = std::io::Cursor::new(vec![]);
+        image::write_buffer_with_format(&mut out, &self.rgba, self.width, self.height, image::ColorType::Rgba8, image::ImageFormat::Png)
+            .ok()?;
+        Some(out.into_inner())
+    }
+}
+
 /// The middle of a picture, as a small square.
 pub fn thumb(data: &[u8], side: u32) -> Option<Picture> {
     let i = whole(data)?;
@@ -243,7 +260,10 @@ mod tests {
     fn pictures_with_limits() {
         let mut png = vec![];
         image::DynamicImage::new_rgb8(2000, 10).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        assert_eq!(decode(&png).unwrap().width, MAX_SIDE);
+        let p = decode(&png).unwrap();
+        assert_eq!(p.width, MAX_SIDE);
+        assert!(as_address(&p.png().unwrap()).unwrap().starts_with("data:image/png;base64,iVBOR"));
+        assert!(as_address(b"<svg onload=x>").is_none());
         let mut dot = vec![];
         image::DynamicImage::new_rgb8(1, 1).write_to(&mut std::io::Cursor::new(&mut dot), image::ImageFormat::Png).unwrap();
         assert!(decode(&dot).is_none() && decode(b"GIF89a").is_none() && decode(b"").is_none());

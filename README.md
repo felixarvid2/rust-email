@@ -59,6 +59,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Dra in filer i mejlet, eller spara ett mejl som fil | Thunderbird, Apple Mail | |
 | Högerklick för allt som går att göra, Skift och Ctrl för att markera flera | Thunderbird, Outlook, Apple Mail | |
 | Markera alla i en mapp eller sökning, även de som ligger längre ner, och töm papperskorgen eller skräpposten | Gmail | Ctrl+A |
+| Skriv ut hela samtalet eller ett enda mejl, eller spara det som PDF, med webbläsarens utskrift | Alla stora klienter | Ctrl+P |
 | Dra mejl till en mapp, arkivet eller papperskorgen | Alla stora klienter | |
 | Större eller mindre text i mejlen, och en tätare lista | Gmail, Thunderbird, Outlook | Ctrl +/− |
 | Mejl hämtas och skickas när fönstret är stängt | Thunderbird, Outlook | |
