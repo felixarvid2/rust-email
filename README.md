@@ -60,6 +60,10 @@ Microsoft. Det är gratis och tar några minuter, se
 |---|---|
 | ![Agenten har skrivit ett utkast](docs/skriv.png) | ![Paletten](docs/palett.png) |
 
+| Fråga om alla mejl | En person |
+|---|---|
+| ![Agenten svarar på när tåget går](docs/fraga.png) | ![Senaste samtalen och filerna med en person](docs/person.png) |
+
 ## AI-agenten
 
 ![Sammanfattning av ett samtal](docs/agenten.png)

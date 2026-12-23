@@ -153,6 +153,10 @@ impl App {
             }
         }
         v.truncate(SHOWN + 4);
+        // A question is more likely to be asked than to be looked for
+        if q.ends_with('?') && self.panel.installed {
+            v.rotate_right(1);
+        }
         v
     }
 
