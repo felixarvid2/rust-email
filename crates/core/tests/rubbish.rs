@@ -143,6 +143,8 @@ fn made_to_be_slow() {
         html("<b><i><a href=x>".repeat(60_000)),
         html("<font><p>".repeat(60_000)),
         html("&".repeat(1_000_000)),
+        html("<i>a</i><u style=display:inline-block>bbbbb</u>".repeat(55_000)),
+        html("<u style=display:inline-block>bbbbb".repeat(55_000)),
         html("<".repeat(1_000_000)),
         html("<!--".repeat(200_000)),
         html(format!("<p style=\"{}\">x", "a:b;".repeat(200_000))),
@@ -171,4 +173,78 @@ fn made_to_be_slow() {
         }
     });
     let _ = ask::Task::Summary;
+}
+
+/// Tables, boxes and lists in each other in every way.
+#[test]
+fn any_layout() {
+    const TAGS: [&str; 31] = [
+        "<table>",
+        "</table>",
+        "<tr>",
+        "</tr>",
+        "<td>",
+        "<td align=right>",
+        "<td colspan=3>",
+        "<th colspan=0>",
+        "</td>",
+        "<div style='display:flex'>",
+        "<div style='display:inline-flex;flex-direction:column;background:#000'>",
+        "</div>",
+        "<p class=MsoListParagraph style='mso-list:l0 level9'>",
+        "<p>",
+        "<span style='background:red'>",
+        "</span>",
+        "<a href='https://a.example/' style='background-color:#ab1'>",
+        "</a>",
+        "<b>",
+        "<ul><li>",
+        "<blockquote>",
+        "<br>",
+        "<img src='https://a.example/x.png' width=50>",
+        "<td bgcolor=navy>",
+        "<span style='display:inline-block'>",
+        "<u style='display:table-cell'>",
+        "<div style='font-size:0'>",
+        "<td style='font-size:14px'>",
+        "<p style='white-space:pre-wrap'>",
+        "<style>",
+        "</style>",
+    ];
+    const WORDS: [&str; 10] = ["Hej", "1. ", "· å", " ", "&nbsp;", "412,00 kr", "\n", "Räksmörgås med sås och lite till", "o  x", "åäöåäö"];
+    let rounds = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(4_000);
+    let mut d = Dice(0x5eed_1ab1);
+    for i in 0..rounds {
+        let mut s = String::new();
+        for _ in 0..d.next(60) {
+            s.push_str(if d.next(3) == 0 { WORDS[d.next(WORDS.len())] } else { TAGS[d.next(TAGS.len())] });
+        }
+        let p = html::from_html(&s);
+        for b in &p.blocks {
+            let html::Block::Text { spans, kind, .. } = b else { continue };
+            assert!(!spans.is_empty(), "{i}: {s}");
+            if let html::Kind::Row(r) = kind {
+                let mut at = 0;
+                for c in &r.cells {
+                    assert!(c.spans.start >= at && c.spans.start < c.spans.end && c.spans.end <= spans.len(), "{i}: {s}");
+                    let wide: u16 = r.widths[c.columns.clone()].iter().sum();
+                    assert!(wide > 0 && r.letters >= 4, "{i}: {s}");
+                    at = c.spans.end;
+                }
+            }
+        }
+        assert!(!p.words(true, true).contains("\n\n\n"), "{i}: {s}");
+        let again = html::from_html(&p.for_letter(|_| (i % 2 == 0).then(|| "https://a.example/x.png".into())).unwrap()).words(false, true);
+        // Cells that are just too long to be a row have no dots between them
+        let tight = |s: &str| s.replace(['>', '·'], "").split_whitespace().collect::<String>();
+        assert_eq!(tight(&again), tight(&p.words(false, true)), "{i}: {s}");
+        let paper = html::printed("x", "", &[html::Sheet { page: p, quoted: true, ..Default::default() }]);
+        for t in ["span", "div", "p", "b", "blockquote"] {
+            let (open, close) = (
+                paper.matches(&format!("<{t}>")).count() + paper.matches(&format!("<{t} ")).count(),
+                paper.matches(&format!("</{t}>")).count(),
+            );
+            assert_eq!(open, close, "{t} {i}: {s}");
+        }
+    }
 }

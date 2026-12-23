@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::address::{Address, clean};
 use crate::calendar::{self, Invitation};
 use crate::html::{self, Block, Page, Source};
+use crate::safely::safely;
 use crate::{links, tr};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -135,6 +136,10 @@ pub fn addressed(raw: &[u8]) -> [String; 3] {
 
 /// From the first lines, or all, of a message.
 pub fn head(raw: &[u8]) -> Head {
+    safely(|| read_head(raw)).unwrap_or_default()
+}
+
+fn read_head(raw: &[u8]) -> Head {
     let Some(m) = MessageParser::default().parse_headers(raw) else { return Head::default() };
     let raw_headers: Vec<(String, String)> =
         m.headers_raw().map(|(k, v)| (k.to_ascii_lowercase(), v.replace(['\r', '\n', '\t'], " ").trim().to_string())).collect();
@@ -346,9 +351,19 @@ pub struct Body {
     /// Encrypted by the sender with PGP or S/MIME, which Kuvert cannot open.
     pub encrypted: bool,
     pub invitation: Option<Invitation>,
+    /// Kuvert stumbled over it. What the page says is not from the sender.
+    pub broken: bool,
 }
 
 pub fn body(raw: &[u8]) -> Body {
+    safely(|| read_body(raw)).unwrap_or_else(|| Body {
+        page: html::from_text(tr("Kuvert klarar inte att läsa det här mejlet.", "Kuvert is not able to read this message.")),
+        broken: true,
+        ..Body::default()
+    })
+}
+
+fn read_body(raw: &[u8]) -> Body {
     let Some(m) = MessageParser::default().parse(raw) else { return Body::default() };
     let mut b = Body::default();
     let end = Instant::now() + MAX_TIME;
@@ -420,15 +435,47 @@ fn name(part: &mail_parser::MessagePart, mime: &str) -> String {
     }
 }
 
+/// The place of the message itself, when it goes along as a file. Those who
+/// got it without the others knowing are not told of there.
+pub const WHOLE: usize = u32::MAX as usize;
+
 /// One of the files, by its place in `Body::attachments`.
 pub fn attachment(raw: &[u8], index: usize) -> Option<Vec<u8>> {
-    let m = MessageParser::default().parse(raw)?;
-    let part = m.attachments().nth(index)?;
-    Some(part.contents().to_vec())
+    safely(|| {
+        if index == WHOLE {
+            return Some(without_hidden(raw)).filter(|r| !r.is_empty());
+        }
+        let m = MessageParser::default().parse(raw)?;
+        let part = m.attachments().nth(index)?;
+        Some(part.contents().to_vec())
+    })
+    .flatten()
+}
+
+fn without_hidden(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let (mut head, mut hidden) = (true, false);
+    for l in raw.split_inclusive(|b| *b == b'\n') {
+        if head {
+            if !matches!(l.first(), Some(b' ' | b'\t')) {
+                let name = l.split(|b| *b == b':').next().unwrap_or_default().trim_ascii();
+                hidden = name.eq_ignore_ascii_case(b"bcc") || name.eq_ignore_ascii_case(b"resent-bcc");
+            }
+            head = !l.trim_ascii().is_empty();
+        }
+        if !(head && hidden) {
+            out.extend(l);
+        }
+    }
+    out
 }
 
 /// The message as HTML, as the sender wrote it.
 pub fn html_source(raw: &[u8]) -> Option<String> {
+    safely(|| read_source(raw)).flatten()
+}
+
+fn read_source(raw: &[u8]) -> Option<String> {
     let m = MessageParser::default().parse(raw)?;
     let v: Vec<&str> = m
         .html_bodies()
@@ -461,6 +508,24 @@ mod tests {
     use super::*;
 
     const LETTER: &str = "Authentication-Results: mx.google.com;\r\n       dkim=pass header.i=@example.com;\r\n       spf=pass smtp.mailfrom=x;\r\n       dmarc=pass (p=NONE) header.from=example.com\r\nAuthentication-Results: evil; dmarc=fail\r\nFrom: =?utf-8?Q?Anna_=C3=85berg?= <anna@example.com>\r\nTo: Bo <bo@b.se>, c@d.se\r\nCc: Team: e@f.se, g@h.se;\r\nSubject: =?utf-8?B?TcO2dGUgcMOlIGZyZWRhZw==?=\r\nDate: Tue, 22 Dec 2026 10:00:00 +0100\r\nMessage-ID: <1@example.com>\r\nIn-Reply-To: <0@b.se>\r\nReferences: <a@b.se> <0@b.se>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\nContent-Type: multipart/related; boundary=Y\r\n\r\n--Y\r\nContent-Type: text/html; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p>Hej p=E5 dig</p><img src=3D\"cid:bild@x\">\r\n--Y\r\nContent-Type: image/png; name=bild.png\r\nContent-ID: <bild@x>\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC\r\n--Y--\r\n--X\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"../\u{202E}fdp.exe\"\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVq\r\n--X--\r\n";
+
+    #[test]
+    fn a_letter_in_a_letter() {
+        use base64::Engine as _;
+        let inner = LETTER.replace("boundary=X", "boundary=Z").replace("--X", "--Z");
+        let coded = base64::engine::general_purpose::STANDARD.encode(&inner);
+        let how = "Content-Type: message/rfc822\r\nContent-Disposition: attachment\r\n";
+        for (how, data) in [(how.to_string(), &inner), (format!("{how}Content-Transfer-Encoding: base64\r\n"), &coded)] {
+            let raw = format!(
+                "From: b@b.se\r\nSubject: Fwd\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\n\r\nSe\r\n--X\r\n{how}\r\n{data}\r\n--X--\r\n"
+            );
+            let b = body(raw.as_bytes());
+            assert_eq!((b.attachments.len(), b.attachments[0].name.as_str()), (1, "Möte på fredag.eml"));
+            let got = attachment(raw.as_bytes(), 0).unwrap();
+            assert_eq!(head(&got).title(), "Möte på fredag");
+            assert_eq!(body(&got).attachments.len(), 2);
+        }
+    }
 
     #[test]
     fn a_letter() {

@@ -6,6 +6,7 @@ use cosmic::iced::advanced::text::Wrapping;
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::{Color, clipboard};
 use cosmic::widget::{Id, button, checkbox, column, container, row, text, text_input, toggler};
+use kuvert_core::address::{Address, parse_list};
 use kuvert_core::agent::Setup;
 use kuvert_core::compose::Draft;
 use kuvert_core::engine::Command;
@@ -33,7 +34,8 @@ pub enum Dialog {
     /// Where a link leads, what is odd about it, and whether the message is.
     Link(String, Vec<Doubt>, bool),
     RiskyFile(i64, usize, String),
-    DeleteForever(Vec<i64>, Vec<i64>),
+    /// Conversations and messages, and whether there are more on the server.
+    DeleteForever(Vec<i64>, Vec<i64>, bool),
     Unsubscribe(Box<store::Message>),
     SendAnyway(Vec<String>, Option<i64>),
     LogOut(Account),
@@ -41,6 +43,18 @@ pub enum Dialog {
     Lists(Option<Vec<List>>),
     /// What a template is to be called.
     Template(String),
+    /// The name to give it, and who they are.
+    Group(String, Vec<Address>),
+    /// What the search that is written in the field is to be called.
+    Search(String),
+    /// Somebody that there is mail from.
+    Person(Box<store::Person>),
+    /// The message that is a file.
+    Loose,
+    /// A file that is a picture: of which message, and in which place.
+    Picture(i64, usize, String, crate::reader::Picture),
+    /// The words in one, in the same way.
+    Words(i64, usize, String, String),
 }
 
 /// Whether all that comes from the sender is to go to the same folder.
@@ -84,18 +98,30 @@ pub enum DialogMessage {
     Signature(cosmic::widget::text_editor::Action),
     LogOut(i64),
     ForgetPictures(String),
+    ForgetWord(String),
     Unblock(String),
     Always(bool),
     /// A folder that is not there yet: it shows when the server has made it.
     NewFolder(i64, String),
     DropRule(i64, String),
     DropTemplate(i64),
+    DropGroup(i64),
     Lists(Result<Vec<Subscription>, String>),
     /// By the number of its newest message.
     Leave(i64),
     HasLeft(i64, Result<(), String>),
     ThrowAll(i64),
+    /// Only the last one is kept from now on, or no more.
+    OnlyLast(i64),
+    /// Whose, whether so, how it is told of, and what was thrown away.
+    OnlyLasts(String, bool, String, Result<Vec<(i64, store::Op)>, String>),
     Thrown(i64, String, Result<Vec<(i64, store::Op)>, String>),
+    /// The one that is shown is a favourite from now on, or no more.
+    Dear(bool),
+    /// All the mail, or all the files, from an address.
+    AllFrom(String),
+    FilesFrom(String),
+    WriteTo(String),
 }
 
 #[derive(Debug, Clone)]
@@ -104,9 +130,13 @@ pub enum Setting {
     Split(bool),
     Dense(bool),
     Letters(bool),
-    Notify(bool),
+    OpenNext(bool),
+    Spelling(bool),
+    /// Of any mail, and only of that from the favourites.
+    Notify(bool, bool),
     Background(bool),
     Autostart(bool),
+    Standard(bool),
     OnlyHere(bool),
     AskAgain,
 }
@@ -126,14 +156,14 @@ impl Dialog {
 
     pub fn start(&self) -> Task {
         match self {
-            Self::Folders(..) | Self::Template(_) => text_input::focus(field()),
+            Self::Folders(..) | Self::Template(_) | Self::Search(_) | Self::Group(..) => text_input::focus(field()),
             _ => crate::app::unfocus(),
         }
     }
 }
 
 impl App {
-    fn dialog(&mut self) -> Option<&mut Dialog> {
+    pub fn dialog(&mut self) -> Option<&mut Dialog> {
         match &mut self.overlay {
             Some(Overlay::Dialog(d)) => Some(d),
             _ => None,
@@ -184,6 +214,27 @@ impl App {
     #[allow(clippy::too_many_lines)]
     pub fn dialog_update(&mut self, m: DialogMessage) -> Task {
         match m {
+            DialogMessage::Dear(on) => {
+                let post = self.post.clone();
+                let (Some(Dialog::Person(p)), Some(post)) = (self.dialog(), post) else { return Task::none() };
+                p.dear = on;
+                let a = p.address.clone();
+                self.write_down(move || post.store.hold_dear(&a, on))
+            }
+            DialogMessage::AllFrom(email) => {
+                self.overlay = None;
+                self.handle(Message::Find(format!("{}:{email}", tr("med", "with"))))
+            }
+            DialogMessage::FilesFrom(email) => {
+                self.overlay = None;
+                let t = self.go(crate::app::Place::Files);
+                let there = self.files_update(crate::filed::FilesMessage::Words(email));
+                Task::batch([t, there])
+            }
+            DialogMessage::WriteTo(who) => {
+                self.overlay = None;
+                self.reader_update(ReaderMessage::WriteTo(who))
+            }
             DialogMessage::Close => {
                 if matches!(self.dialog(), Some(Dialog::Login)) && !self.accounts.is_empty() {
                     self.login = None;
@@ -193,7 +244,7 @@ impl App {
             }
             DialogMessage::Submit => self.submit(),
             DialogMessage::Input(s) => {
-                if let Some(Dialog::Folders(q, _) | Dialog::Template(q)) = self.dialog() {
+                if let Some(Dialog::Folders(q, _) | Dialog::Template(q) | Dialog::Search(q) | Dialog::Group(q, _)) = self.dialog() {
                     *q = s;
                 }
                 Task::none()
@@ -216,8 +267,10 @@ impl App {
                     Setting::Undo(n) => c.undo_seconds = n,
                     Setting::Split(on) => c.split = on,
                     Setting::Dense(on) => c.dense = on,
+                    Setting::Spelling(on) => c.spelling = on,
                     Setting::Letters(on) => c.letter_keys = on,
-                    Setting::Notify(on) => c.notify = on,
+                    Setting::OpenNext(on) => c.open_next = on,
+                    Setting::Notify(on, dear) => (c.notify, c.notify_dear) = (on, dear),
                     Setting::Background(on) => {
                         (c.background, c.background_told) = (on, true);
                         if !on && self.autostart {
@@ -228,10 +281,14 @@ impl App {
                         Ok(()) => self.autostart = on,
                         Err(e) => return self.say(e),
                     },
+                    Setting::Standard(on) => match kuvert_core::standard::set(on) {
+                        Ok(()) => self.standard = kuvert_core::standard::is_ours(),
+                        Err(e) => return self.say(e),
+                    },
                     Setting::OnlyHere(on) => c.agent_only_here = on,
                     Setting::AskAgain => c.agent_reader = None,
                 }
-                Task::batch([self.save_config(), self.refresh()])
+                Task::batch([self.save_config(), self.refresh(), self.load_speller()])
             }
             DialogMessage::Edit(id) => {
                 let Some(a) = self.account_of(id).cloned() else { return Task::none() };
@@ -286,6 +343,7 @@ impl App {
                 self.config.pictures_from.retain(|p| *p != s);
                 self.save_config()
             }
+            DialogMessage::ForgetWord(w) => self.unlearn(&w),
             DialogMessage::Always(on) => {
                 if let Some(Dialog::Folders(_, Some(a))) = self.dialog() {
                     a.on = on;
@@ -312,19 +370,44 @@ impl App {
                 }
                 self.handle(Message::Moved { words, result })
             }
+            DialogMessage::OnlyLasts(email, on, words, r) => {
+                let t = self.refresh();
+                let said = match r {
+                    Ok(v) if v.is_empty() => self.say(words),
+                    Ok(v) => self.toast(words, Some(crate::app::Undo::OnlyLast(email, v)), crate::app::PATIENCE as u64),
+                    Err(e) => {
+                        self.only_last_shown(&email, !on);
+                        self.say(e)
+                    }
+                };
+                Task::batch([t, said])
+            }
             DialogMessage::Unblock(s) => {
                 let r = self.post.as_ref().map_or(Ok(()), |p| p.store.block(&s, false));
                 self.look_up();
                 r.map_or_else(|e| self.say(e), |()| Task::none())
             }
-            m @ (DialogMessage::Lists(_) | DialogMessage::Leave(_) | DialogMessage::HasLeft(..) | DialogMessage::ThrowAll(_)) => {
-                self.lists_update(m)
+            m @ (DialogMessage::Lists(_)
+            | DialogMessage::Leave(_)
+            | DialogMessage::HasLeft(..)
+            | DialogMessage::ThrowAll(_)
+            | DialogMessage::OnlyLast(_)) => self.lists_update(m),
+            DialogMessage::DropGroup(id) => {
+                let r = self.post.as_ref().map_or(Ok(()), |p| p.store.drop_group(id));
+                self.look_up();
+                r.map_or_else(|e| self.say(e), |()| Task::none())
             }
             DialogMessage::DropTemplate(id) => {
                 let r = self.post.as_ref().map_or(Ok(()), |p| p.store.drop_template(id));
                 self.look_up();
                 r.map_or_else(|e| self.say(e), |()| Task::none())
             }
+        }
+    }
+
+    pub fn only_last_shown(&mut self, email: &str, on: bool) {
+        if let Some(Dialog::Lists(Some(all))) = self.dialog() {
+            all.iter_mut().filter(|l| l.of.newest.head.from.is(email)).for_each(|l| l.of.only_last = on);
         }
     }
 
@@ -348,7 +431,7 @@ impl App {
                 return Task::none();
             }
             DialogMessage::Lists(Err(e)) => return self.say(e),
-            DialogMessage::Leave(id) | DialogMessage::HasLeft(id, _) | DialogMessage::ThrowAll(id) => id,
+            DialogMessage::Leave(id) | DialogMessage::HasLeft(id, _) | DialogMessage::ThrowAll(id) | DialogMessage::OnlyLast(id) => id,
             _ => return Task::none(),
         };
         let Some(l) = all.iter_mut().flatten().find(|l| l.of.newest.id == id) else { return Task::none() };
@@ -370,6 +453,28 @@ impl App {
             DialogMessage::HasLeft(_, r) => {
                 (l.asked, l.left) = (false, r.is_ok());
                 r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
+            DialogMessage::OnlyLast(_) => {
+                l.of.only_last = !l.of.only_last;
+                let (m, on) = (l.of.newest.clone(), l.of.only_last);
+                let email = m.head.from.email.clone();
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let from = m.head.from.short();
+                let words = match (on, sv()) {
+                    (true, true) => format!("Bara det senaste från {from} behålls"),
+                    (true, false) => format!("Only the last from {from} is kept"),
+                    (false, true) => format!("Alla mejl från {from} behålls"),
+                    (false, false) => format!("All mail from {from} is kept"),
+                };
+                blocking(
+                    move || {
+                        post.store.keep_only_last(&m.head.from.email, on)?;
+                        let r = if on { post.store.throw_older(m.account, &m.head.from.email, crate::app::PATIENCE) } else { Ok(vec![]) };
+                        post.work([m.account]);
+                        r
+                    },
+                    move |r| say(DialogMessage::OnlyLasts(email, on, words, r)),
+                )
             }
             _ => {
                 let m = l.of.newest.clone();
@@ -395,6 +500,75 @@ impl App {
                 l.thrown.take_if(|t| t.iter().any(|n| undone.iter().any(|(u, _)| u == n)));
             }
         }
+    }
+
+    fn person_view<'a>(&'a self, look: Look, p: &'a store::Person) -> Element<'a, Message> {
+        let a = &p.address;
+        let own = self.own().iter().any(|o| a.is(o));
+        let mut names = column::with_capacity(3).spacing(2).width(Length::Fill).push(title(a.short()));
+        if !a.name.is_empty() {
+            names = names.push(small(a.email.as_str()).class(color(look.dim)));
+        }
+        let known = match (p.got, own) {
+            (1, false) if sv() => format!("Ett mejl, {}.", when::iso_day(p.first)),
+            (1, false) => format!("One message, {}.", when::iso_day(p.first)),
+            (_, true) => tr("Det är du.", "This is you.").into(),
+            (0, _) if p.written => tr("Du har skrivit hit, men inte fått något.", "You have written here, but got nothing.").into(),
+            (0, _) => tr("Ni har inte skrivit till varandra.", "You have not written to each other.").into(),
+            (n, _) => {
+                let since = when::iso_day(p.first);
+                let answer = if p.written { "" } else { tr(" Du har aldrig svarat.", " You have never answered.") };
+                if sv() { format!("{n} mejl sedan {since}.{answer}") } else { format!("{n} messages since {since}.{answer}") }
+            }
+        };
+        names = names.push(quiet(look, known));
+        let dear = icon_button(
+            look,
+            if p.dear { "kuvert:starred" } else { "kuvert:star" },
+            if p.dear { tr("Inte favorit längre", "No longer a favourite") } else { tr("Gör till favorit", "Make a favourite") }.into(),
+            p.dear,
+            Some(say(DialogMessage::Dear(!p.dear))),
+        );
+        let top = row::with_capacity(3)
+            .push(art::face(look, &a.name, &a.email, 56.0))
+            .push(names)
+            .push_maybe((!own).then_some(dear))
+            .spacing(16)
+            .align_y(Vertical::Center);
+        let mut c = column::with_capacity(14).push(top).push(gap(1.0, 4.0)).spacing(2).width(Length::Fill);
+        if p.blocked {
+            let words = tr("Blockerad: mejl härifrån går till skräpposten.", "Blocked: mail from here goes to the spam.").to_string();
+            c = c.push(crate::reader::plate(look, look.warn, "dialog-warning-symbolic", words, None));
+        }
+        if !p.recent.is_empty() {
+            c = c.push(part(look, tr("Senaste samtalen", "The latest conversations")));
+        }
+        for r in &p.recent {
+            c = c.push(pressed(look, "kuvert:mail", &r.subject, when::short(r.date), Message::GoTo(r.thread)));
+        }
+        if !p.files.is_empty() {
+            c = c.push(part(look, tr("Senaste filerna", "The latest files")));
+        }
+        for f in &p.files {
+            let Some(file) = &f.file else { continue };
+            let show = Message::Files(crate::filed::FilesMessage::Show(f.thread, f.message));
+            c = c.push(pressed(look, crate::reader::file_icon(file), &file.name, when::short(f.date), show));
+        }
+        let mut r = row::with_capacity(4).push(act(
+            look,
+            Some("kuvert:write"),
+            tr("Skriv", "Write"),
+            true,
+            Some(say(DialogMessage::WriteTo(a.full()))),
+        ));
+        if !p.recent.is_empty() {
+            r = r.push(act(look, None, tr("Alla mejl", "All mail"), false, Some(say(DialogMessage::AllFrom(a.email.clone())))));
+        }
+        if !p.files.is_empty() {
+            r = r.push(act(look, None, tr("Alla filer", "All files"), false, Some(say(DialogMessage::FilesFrom(a.email.clone())))));
+        }
+        r = r.push(act(look, None, tr("Kopiera adressen", "Copy the address"), false, Some(say(DialogMessage::Copy(a.email.clone())))));
+        c.push(gap(1.0, 12.0)).push(r.spacing(8).wrap()).into()
     }
 
     fn lists_view<'a>(&self, look: Look, all: Option<&'a [List]>) -> Element<'a, Message> {
@@ -433,11 +607,27 @@ impl App {
                 act(look, None, tr("Avanmäl", "Unsubscribe"), false, Some(say(DialogMessage::Leave(m.id))))
             };
             let bin = l.thrown.is_none().then(|| say(DialogMessage::ThrowAll(m.id)));
+            let last = icon_button(
+                look,
+                "kuvert:last",
+                if s.only_last {
+                    tr(
+                        "Bara det senaste behålls i inkorgen. Tryck för att behålla alla.",
+                        "Only the last is kept in the inbox. Press to keep all.",
+                    )
+                } else {
+                    tr("Behåll bara det senaste i inkorgen, nu och framöver", "Keep only the last in the inbox, now and from now on")
+                }
+                .into(),
+                s.only_last,
+                Some(say(DialogMessage::OnlyLast(m.id))),
+            );
             let throw = tr("Kasta alla från avsändaren", "Throw away all from the sender");
-            let r = row::with_capacity(4)
+            let r = row::with_capacity(5)
                 .push(art::face(look, &from.name, &from.email, 34.0))
                 .push(names)
                 .push(leave)
+                .push(last)
                 .push(icon_button(look, Cmd::Delete.icon(), throw.into(), false, bin))
                 .spacing(12)
                 .align_y(Vertical::Center);
@@ -464,6 +654,23 @@ impl App {
             }
             return first.map_or_else(Task::none, |id| crate::app::message(Message::MoveInto(id)));
         }
+        if let Some(Dialog::Search(name)) = self.dialog() {
+            let name = name.trim().to_string();
+            let Some(text) = self.find.as_ref().map(|f| f.text.clone()).filter(|_| !name.is_empty()) else { return Task::none() };
+            self.overlay = None;
+            return self.keep_search(&name, &text);
+        }
+        if let Some(Dialog::Group(name, all)) = self.dialog() {
+            let (name, all) = (name.trim().to_string(), all.clone());
+            let Some(post) = self.post.as_ref().filter(|_| !name.is_empty()) else { return Task::none() };
+            let r = post.store.save_group(&name, &all);
+            self.overlay = None;
+            return self.say(match r {
+                Ok(()) if sv() => format!("Gruppen är sparad. Skriv ”{name}” som mottagare nästa gång."),
+                Ok(()) => format!("The group is saved. Write “{name}” as the recipient next time."),
+                Err(e) => e,
+            });
+        }
         if let Some(Dialog::Template(name)) = self.dialog() {
             let name = name.trim().to_string();
             if name.is_empty() {
@@ -478,7 +685,7 @@ impl App {
             return Task::none();
         };
         match *d {
-            Dialog::DeleteForever(threads, ids) => self.delete_forever(&threads, ids),
+            Dialog::DeleteForever(threads, ids, _) => self.delete_forever(&threads, ids),
             Dialog::Unsubscribe(m) => self.unsubscribe(&m),
             Dialog::RiskyFile(id, i, _) => self.reader_update(ReaderMessage::SaveFile(id, i)),
             Dialog::LogOut(a) => {
@@ -536,6 +743,8 @@ impl App {
             Dialog::Login => (container(self.login_view(look)).padding(8).into(), 580.0),
             Dialog::Settings(None) => (self.settings_view(look), 640.0),
             Dialog::Settings(Some(e)) => (account_view(look, e), 560.0),
+            Dialog::Loose => (self.loose_view(look), 720.0),
+            Dialog::Person(p) => (self.person_view(look, p), 480.0),
             Dialog::Lists(all) => (self.lists_view(look, all.as_deref()), 640.0),
             Dialog::Keys => (keys_view(look), 720.0),
             Dialog::Snooze => {
@@ -679,12 +888,21 @@ impl App {
                     480.0,
                 )
             }
-            Dialog::DeleteForever(t, _) => {
+            Dialog::DeleteForever(t, _, more) => {
                 let n = t.len();
                 let words = if sv() {
                     format!("{n} samtal tas bort för alltid, här och på servern. Det går inte att ångra.")
                 } else {
                     format!("{n} conversations are deleted for good, here and on the server. This cannot be undone.")
+                };
+                let words = if *more {
+                    let rest = tr(
+                        "Äldre mejl som inte har hämtats ligger kvar på servern.",
+                        "Older messages that have not been fetched stay on the server.",
+                    );
+                    format!("{words} {rest}")
+                } else {
+                    words
                 };
                 (question(look, tr("Ta bort för alltid?", "Delete for good?"), words, tr("Ta bort", "Delete"), true), 460.0)
             }
@@ -730,7 +948,55 @@ impl App {
                     .spacing(8);
                 (c.push(r).into(), 460.0)
             }
-            Dialog::Template(name) => {
+            Dialog::Picture(id, i, name, p) => {
+                let e = cosmic::iced::widget::image(p.handle.clone()).content_fit(cosmic::iced::ContentFit::ScaleDown);
+                // The words below it are to be seen too
+                let e = container(container(e).max_height(520.0)).center_x(Length::Fill);
+                let m = |m: ReaderMessage| Some(Message::Reader(m));
+                let r = row::with_capacity(4)
+                    .push(line(name.as_str()).width(Length::Fill))
+                    .push(act(look, None, tr("Öppna i bildvisaren", "Open in the viewer"), false, m(ReaderMessage::OpenFile(*id, *i))))
+                    .push(act(look, None, tr("Spara", "Save"), false, m(ReaderMessage::SaveFile(*id, *i))))
+                    .push(act(look, None, tr("Stäng", "Close"), true, Some(say(DialogMessage::Close))))
+                    .spacing(8)
+                    .align_y(Vertical::Center);
+                (column::with_capacity(2).push(e).push(r).spacing(14).into(), 860.0)
+            }
+            Dialog::Words(id, i, name, words) => {
+                let all = container(text::body(words.as_str()).wrapping(Wrapping::WordOrGlyph)).padding([0, 14, 0, 0]);
+                let note = tr("Bara texten. Bilder och utseende visas inte.", "Only the text. Pictures and looks are not shown.");
+                let m = |m: ReaderMessage| Some(Message::Reader(m));
+                let r = row::with_capacity(5)
+                    .push(act(look, None, tr("Öppna filen", "Open the file"), false, m(ReaderMessage::OpenFile(*id, *i))))
+                    .push(act(look, None, tr("Spara", "Save"), false, m(ReaderMessage::SaveFile(*id, *i))))
+                    .push(act(look, None, tr("Kopiera", "Copy"), false, Some(say(DialogMessage::Copy(words.clone())))))
+                    .push(fill())
+                    .push(act(look, None, tr("Stäng", "Close"), true, Some(say(DialogMessage::Close))))
+                    .spacing(8);
+                let c = column::with_capacity(4)
+                    .push(title(name))
+                    .push(quiet(look, note))
+                    .push(container(scroll(all)).max_height(480.0))
+                    .push(r)
+                    .spacing(12);
+                (c.into(), 720.0)
+            }
+            Dialog::Template(name) | Dialog::Search(name) | Dialog::Group(name, _) => {
+                let (head, about) = match d {
+                    Dialog::Search(_) => (
+                        tr("Spara sökningen", "Keep the search"),
+                        tr("Den läggs i sidlisten, ovanför kontona.", "It is put in the sidebar, above the accounts.").to_string(),
+                    ),
+                    Dialog::Group(_, all) => (tr("Spara som grupp", "Save as a group"), crate::write::who(all)),
+                    _ => (
+                        tr("Spara som mall", "Save as a template"),
+                        tr(
+                            "Orden i mejlet sparas, utan signatur. En mall med samma namn byts ut.",
+                            "The words of the message are kept, without the signature. A template with the same name is replaced.",
+                        )
+                        .to_string(),
+                    ),
+                };
                 let f = text_input::text_input(tr("Namn", "Name"), name.as_str())
                     .id(field())
                     .on_input(|s| say(DialogMessage::Input(s)))
@@ -742,18 +1008,7 @@ impl App {
                     .push(act(look, None, tr("Avbryt", "Cancel"), false, Some(say(DialogMessage::Close))))
                     .push(act(look, None, tr("Spara", "Save"), true, ok))
                     .spacing(8);
-                let c = column::with_capacity(4)
-                    .push(title(tr("Spara som mall", "Save as a template")))
-                    .push(quiet(
-                        look,
-                        tr(
-                            "Orden i mejlet sparas, utan signatur. En mall med samma namn byts ut.",
-                            "The words of the message are kept, without the signature. A template with the same name is replaced.",
-                        ),
-                    ))
-                    .push(f)
-                    .push(r)
-                    .spacing(12);
+                let c = column::with_capacity(4).push(title(head)).push(quiet(look, about)).push(f).push(r).spacing(12);
                 (c.into(), 420.0)
             }
             Dialog::LogOut(a) => {
@@ -809,11 +1064,20 @@ impl App {
         all = all.push(on(
             tr("Dela upp inkorgen", "Part the inbox"),
             tr(
-                "Mejl från människor för sig, aviseringar och nyhetsbrev för sig.",
+                "Mejl från människor för sig, notiser och nyhetsbrev för sig.",
                 "Mail from people by itself, notices and newsletters by themselves.",
             ),
             c.split,
             Setting::Split,
+        ));
+        all = all.push(on(
+            tr("Stavningskontroll", "Spelling"),
+            tr(
+                "Felstavade ord får en annan färg. Tryck på ett för förslag. Datorns ordlistor används, och inget lämnar datorn.",
+                "Words that are spelled wrong get another colour. Press one for suggestions. The computer's dictionaries are used, and nothing leaves it.",
+            ),
+            c.spelling,
+            Setting::Spelling,
         ));
         all = all.push(on(
             tr("Tätare lista", "A denser list"),
@@ -843,10 +1107,29 @@ impl App {
             Setting::Letters,
         ));
         all = all.push(on(
+            tr("Öppna nästa direkt", "Open the next at once"),
+            tr(
+                "När ett samtal är arkiverat eller borttaget. Annars visas listan.",
+                "When a conversation is archived or thrown away. Otherwise the list is shown.",
+            ),
+            c.open_next,
+            Setting::OpenNext,
+        ));
+        let mut told = row::with_capacity(3).spacing(2);
+        for (words, on, dear) in
+            [(tr("Av", "Off"), false, false), (tr("Favoriter", "Favourites"), true, true), (tr("Alla", "All"), true, false)]
+        {
+            let now = c.notify == on && (!on || c.notify_dear == dear);
+            told = told.push(choice(look, words, now, set(Setting::Notify(on, dear))));
+        }
+        all = all.push(setting(
+            look,
             tr("Aviseringar", "Notifications"),
-            tr("När det kommer mejl. Aldrig för nyhetsbrev.", "When mail arrives. Never for newsletters."),
-            c.notify,
-            Setting::Notify,
+            tr(
+                "När det kommer mejl, men aldrig för nyhetsbrev. Tryck på en avsändares bild för att göra den till favorit.",
+                "When mail arrives, but never for newsletters. Press the picture of a sender to make it a favourite.",
+            ),
+            told.into(),
         ));
         all = all.push(on(
             tr("Fortsätt i bakgrunden", "Go on in the background"),
@@ -868,6 +1151,15 @@ impl App {
                 Setting::Autostart,
             ));
         }
+        all = all.push(on(
+            tr("Öppna mejladresser här", "Open mail addresses here"),
+            tr(
+                "När du trycker på en mejladress på en webbsida eller i ett annat program.",
+                "When you press a mail address on a web page or in another program.",
+            ),
+            self.standard,
+            Setting::Standard,
+        ));
 
         if self.panel.installed {
             all = all.push(part(look, tr("AI-agenten", "The AI agent")));
@@ -898,6 +1190,16 @@ impl App {
         }
 
         let x = |m| icon_button(look, "window-close-symbolic", tr("Ta bort", "Remove").into(), false, Some(say(m)));
+        if !self.groups.is_empty() {
+            all = all.push(part(look, tr("Grupper", "Groups")));
+            for g in &self.groups {
+                let names = column::with_capacity(2)
+                    .push(line(g.name.as_str()))
+                    .push(small(crate::write::who(&parse_list(&g.body))).class(color(look.dim)))
+                    .width(Length::Fill);
+                all = all.push(row::with_capacity(2).push(names).push(x(DialogMessage::DropGroup(g.id))).align_y(Vertical::Center));
+            }
+        }
         if !self.templates.is_empty() {
             all = all.push(part(look, tr("Mallar", "Templates")));
             for t in &self.templates {
@@ -925,6 +1227,13 @@ impl App {
             for a in &self.blocked {
                 let who = line(a.full()).width(Length::Fill);
                 all = all.push(row::with_capacity(2).push(who).push(x(DialogMessage::Unblock(a.email.clone()))).align_y(Vertical::Center));
+            }
+        }
+        if !c.words.is_empty() {
+            all = all.push(part(look, tr("Dina egna ord", "Your own words")));
+            for w in &c.words {
+                let word = line(w.as_str()).width(Length::Fill);
+                all = all.push(row::with_capacity(2).push(word).push(x(DialogMessage::ForgetWord(w.clone()))).align_y(Vertical::Center));
             }
         }
         if !c.pictures_from.is_empty() {
@@ -965,6 +1274,17 @@ impl App {
             .spacing(6)
             .into()
     }
+}
+
+/// A line in a list that can be pressed.
+fn pressed<'a>(look: Look, icon: &'static str, words: &'a str, more: String, m: Message) -> Element<'a, Message> {
+    let r = row::with_capacity(3)
+        .push(tinted(icon, 18, look.dim))
+        .push(line(words).width(Length::Fill))
+        .push(small(more).width(Length::Shrink).class(color(look.dim)))
+        .spacing(12)
+        .align_y(Vertical::Center);
+    button::custom(r).padding([8, 10]).width(Length::Fill).class(look.flat(false, look.m)).on_press(m).into()
 }
 
 fn title<'a>(s: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Message> {
@@ -1067,21 +1387,24 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
         }
         both = both.push(c);
     }
-    let send = row::with_capacity(2)
-        .push(line(tr("Skicka", "Send")).size(13.5).width(Length::Shrink))
-        .push(key("Ctrl+Enter"))
-        .push(line(tr("Skicka och arkivera", "Send and archive")).size(13.5).width(Length::Shrink))
-        .push(key("Ctrl+Shift+Enter"))
-        .spacing(10)
-        .align_y(Vertical::Center);
+    let mut send = row::with_capacity(4).spacing(16);
+    for (words, keys) in [
+        (tr("Skicka", "Send"), "Ctrl+Enter"),
+        (tr("Skicka och arkivera", "Send and archive"), "Ctrl+Shift+Enter"),
+        (tr("Ångra det skrivna", "Undo what was written"), "Ctrl+Z"),
+        (tr("Fet, kursiv", "Bold, italic"), "Ctrl+B, I"),
+    ] {
+        let one = row::with_capacity(2).push(line(words).size(13.5).width(Length::Shrink)).push(key(keys));
+        send = send.push(one.spacing(8).align_y(Vertical::Center));
+    }
     let search = tr(
-        "Sök med från: till: ämne: har:bilaga är:oläst är:stjärnmärkt efter:2026-01-31 före:2026-12-31 i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
-        "Search with from: to: subject: has:attachment is:unread is:starred after:2026-01-31 before:2026-12-31 in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
+        "Sök med från: till: med: ämne: har:bilaga är:oläst är:stjärnmärkt är:favorit efter:2026-01-31 före:2026-12-31 äldre:6m nyare:2v i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
+        "Search with from: to: with: subject: has:attachment is:unread is:starred is:favourite after:2026-01-31 before:2026-12-31 older:6m newer:2w in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
     );
     column::with_capacity(4)
         .push(title(Cmd::Keys.title()))
         .push(container(scroll(container(both).padding([0, 14, 0, 0]))).max_height(500.0))
-        .push(send)
+        .push(send.wrap())
         .push(quiet(look, search))
         .spacing(14)
         .into()

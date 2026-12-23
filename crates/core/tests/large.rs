@@ -5,22 +5,27 @@ use std::time::Instant;
 
 use kuvert_core::provider::Provider;
 use kuvert_core::query::Query;
-use kuvert_core::store::{Arrived, Filter, Flags, Role, Store, View};
+use kuvert_core::store::{Arrived, Filter, Flags, Role, Sort, Store, View};
 
 const ALL: u32 = 30_000;
 
 fn letter(n: u32) -> (Arrived, Vec<u8>) {
     let who = n % 700;
+    let files = n.is_multiple_of(5);
     let refs = if n.is_multiple_of(3) { String::new() } else { format!("In-Reply-To: <m{}@x.example>\r\n", n - n % 3) };
     let (month, day, hour) = (1 + n / 3400, 1 + (n / 121) % 28, (n / 5) % 24);
     let header = format!(
-        "From: Person {who} <p{who}@firma{}.example>\r\nTo: jag@exempel.se\r\nSubject: Ärende {} om fakturan och lanseringen\r\nMessage-ID: <m{n}@x.example>\r\n{refs}Date: {day} {} 2025 {hour:02}:{:02}:00 +0100\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "From: Person {who} <p{who}@firma{}.example>\r\nTo: jag@exempel.se\r\nSubject: Ärende {} om fakturan och lanseringen\r\nMessage-ID: <m{n}@x.example>\r\n{refs}Date: {day} {} 2025 {hour:02}:{:02}:00 +0100\r\nMIME-Version: 1.0\r\nContent-Type: {}\r\n\r\n",
         who % 90,
         n - n % 3,
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month as usize - 1],
         n % 60,
+        if files { "multipart/mixed; boundary=x" } else { "text/html; charset=utf-8" },
     );
     let mut raw = header.clone().into_bytes();
+    if files {
+        raw.extend(b"--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n");
+    }
     let words = ["mötet", "lampan", "kajen", "Umeå", "avtalet", "sommar", "bygget", "kvitto", "tåget", "resan"];
     for i in 0..60 {
         raw.extend(
@@ -33,8 +38,13 @@ fn letter(n: u32) -> (Arrived, Vec<u8>) {
             .bytes(),
         );
     }
+    if files {
+        let (mime, end) = if n.is_multiple_of(2) { ("application/pdf", "pdf") } else { ("image/png", "png") };
+        let part = format!("--x\r\nContent-Type: {mime}\r\nContent-Disposition: attachment; filename=\"fil {n}.{end}\"\r\n\r\nabc\r\n");
+        raw.extend(format!("{part}{part}--x--\r\n").bytes());
+    }
     let flags = Flags { seen: !n.is_multiple_of(9), starred: n.is_multiple_of(50), answered: false };
-    (Arrived { uid: n + 1, flags, size: raw.len() as u64, header: header.into_bytes(), received: 1_750_000_000 }, raw)
+    (Arrived { uid: n + 1, flags, draft: false, size: raw.len() as u64, header: header.into_bytes(), received: 1_750_000_000 }, raw)
 }
 
 fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
@@ -99,6 +109,9 @@ fn a_large_box() {
         for q in ["lampan", "fakt", "från:person avtalet", "nummer 12345"] {
             timed(q, || list(&Filter { query: Query::parse(q), ..Filter::new(View::Everywhere) }));
         }
+        timed("files", || assert_eq!(s.files(None, Sort::All, "", 60).unwrap().len(), 60));
+        timed("files, pictures of one", || assert!(!s.files(Some(a), Sort::Pictures, "person 15 png", 60).unwrap().is_empty()));
+        timed("files, none", || assert!(s.files(None, Sort::All, "finns inte", 60).unwrap().is_empty()));
         timed("counts", || s.counts().unwrap());
         timed("folders", || s.folders().unwrap());
         timed("wordless", || s.wordless(a, 400_000, 40).unwrap());

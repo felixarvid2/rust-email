@@ -139,6 +139,24 @@ pub fn parse_day(s: &str) -> Option<i64> {
     Some(date.to_zoned(TimeZone::system()).ok()?.timestamp().as_second())
 }
 
+/// "10d", "2v", "6m" or "1å": the start of the day so long ago.
+pub fn days_ago(s: &str) -> Option<i64> {
+    days_before(s, &local(now()))
+}
+
+fn days_before(s: &str, now: &Zoned) -> Option<i64> {
+    let (at, unit) = s.char_indices().next_back()?;
+    let n: i32 = s[..at].parse().ok().filter(|n| (1..=1200).contains(n))?;
+    let span = match unit {
+        'd' => n.days(),
+        'v' | 'w' => n.weeks(),
+        'm' => n.months(),
+        'å' | 'y' => n.years(),
+        _ => return None,
+    };
+    Some(now.checked_sub(span).ok()?.start_of_day().ok()?.timestamp().as_second()).filter(|t| *t > 0)
+}
+
 /// "2026-12-24", for the server and for the agent.
 pub fn iso_day(t: i64) -> String {
     local(t).date().to_string()
@@ -162,6 +180,20 @@ mod tests {
 
     fn z(s: &str) -> Zoned {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn so_long_ago() {
+        let now = z("2026-12-22T15:00:00[Europe/Stockholm]");
+        let f = |s| days_before(s, &now).map(|t| Timestamp::from_second(t).unwrap().to_zoned(now.time_zone().clone()).date().to_string());
+        assert_eq!(f("10d").as_deref(), Some("2026-12-12"));
+        assert_eq!(f("2v").as_deref(), Some("2026-12-08"));
+        assert_eq!(f("6m").as_deref(), Some("2026-06-22"));
+        assert_eq!(f("1å").as_deref(), Some("2025-12-22"));
+        assert_eq!(f("1y"), f("12m"));
+        for s in ["", "d", "0d", "-3d", "3", "3x", "99999d", "1200å", "é"] {
+            assert_eq!(f(s), None, "{s}");
+        }
     }
 
     #[test]

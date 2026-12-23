@@ -54,11 +54,16 @@ EVENTS = [
     {"title": "Test av sajten med Lina", "place": "Studio Norr", "start": "2027-01-12T13:00", "end": ""},
     {"title": "Lansering av nya sajten", "place": "", "start": "2027-01-14", "end": ""},
 ]
+REVIEW = """- Lina frågar om du **kan vara med på testet**, och det svarar du inte på.
+- Du skriver ”startsidan bifogas”, men **ingen fil är bifogad**.
+"""
 DRAFT = "Hej Lina!\n\nTack, vad skönt att det är bestämt. Tisdag den 12 januari kl. 13 passar bra, så räkna med mig.\n\nStartsidan är klar till den 9:e som vi sa.\n\nHälsningar\nSam"
 
 
 def answer(text):
     task = text.split("TASK: ")[1].split("\n")[0]
+    if "about to send the draft" in task:
+        return REVIEW
     if "JSON list with one item" in task:
         deeds = []
         for i, l in enumerate(re.findall(r"--- Letter \d+ ---\nFrom: (.*)\nTo: .*\nDate: .*\nSubject: (.*)", text), 1):
@@ -84,10 +89,18 @@ def answer(text):
             if "Lina" in l:
                 v.insert(0, {"id": i, "why": "Vill ha ditt besked om testet senast i morgon"})
         return json.dumps(v, ensure_ascii=False)
+    if "that nobody has answered" in task:
+        asked = enumerate(re.findall(r"--- Letter \d+[^\n]*---\nFrom: .*\nTo: (.*)\nDate: .*\nSubject: (.*)", text), 1)
+        return json.dumps([{"id": i, "why": "Om bilen går att låna den 28:e"} for i, (_, s) in asked if "Bilen" in s], ensure_ascii=False)
     if "user's calendar" in task:
         return json.dumps(EVENTS, ensure_ascii=False)
     if "three different replies" in task:
         return json.dumps(REPLIES, ensure_ascii=False)
+    if "somewhere in their mail" in task:
+        return "tåg biljett\nbiljett\nresa"
+    if "from the letters. A search" in task:
+        n = next((i for i, l in enumerate(re.findall(r"--- Letter \d+ ---\nFrom: .*\nTo: .*\nDate: .*\nSubject: (.*)", text), 1) if "biljett" in l), 1)
+        return f"Tåget till Umeå går **den 23 december kl. 08.12** från Stockholm C, vagn 4, plats 27 [{n}].\n\nBiljetten går att boka om fram till avgång [{n}]."
     if "into a search" in task:
         return "från:elbolaget har:bilaga"
     if 'Answer with "Subject: "' in text:

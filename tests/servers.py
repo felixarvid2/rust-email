@@ -28,6 +28,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import traceback
 import time
 import urllib.parse
 from pathlib import Path
@@ -314,6 +315,7 @@ async def main():
     log = open(a.log, "w") if a.log else sys.stderr
     http, imap, smtp = port(), port(), port()
     server, uid = dovecot(base, http, imap)
+    code = 1
     try:
         login, mail = Login(a.life), Mail(base / "mail", uid)
         for account, folder, raw, more in letters.demo() if a.demo else letters.few():
@@ -338,6 +340,9 @@ async def main():
         # Or when the one that started it has gone
         asyncio.get_running_loop().run_in_executor(None, sys.stdin.read).add_done_callback(lambda _: stop.set()) if not sys.stdin.isatty() else None
         await stop.wait()
+        code = 0
+    except (Exception, SystemExit):
+        traceback.print_exc()
     finally:
         server.terminate()
         server.wait()
@@ -345,7 +350,8 @@ async def main():
             print("kept:", base, file=sys.stderr)
         else:
             shutil.rmtree(base, ignore_errors=True)
-        os._exit(0)
+        sys.stderr.flush()
+        os._exit(code)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 //! of mind.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cosmic::Element;
 use cosmic::iced::advanced::text::Wrapping;
@@ -10,20 +11,25 @@ use cosmic::iced::advanced::widget::Operation;
 use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::clipboard::dnd::DndAction;
+use cosmic::iced::clipboard::mime::AllowedMimeTypes;
+use cosmic::iced::keyboard::{Key, Modifiers};
 use cosmic::iced::{Length, Rectangle};
+use cosmic::widget::text_editor::{Action, Cursor, Edit, Position};
 use cosmic::widget::{Id, button, checkbox, column, container, popover, row, text, text_editor, text_input};
-use kuvert_core::address::Address;
+use kuvert_core::address::{Address, parse_list};
 use kuvert_core::ask::Tone;
 use kuvert_core::compose::{self, Draft, Kind};
 use kuvert_core::html::{Block, Source};
 use kuvert_core::{files, size, sv, tr, when};
 
-use crate::app::{App, Menu, Message, Overlay, Task, Undo, blocking, future};
+use crate::app::{App, Left, Menu, Message, Overlay, Task, Undo, blocking, future};
 use crate::art;
 use crate::cmd::Cmd;
 use crate::dialogs::Dialog;
+use crate::history::{Change, History, State};
 use crate::panel::PanelMessage;
 use crate::reader::{menu, paper, plate};
+use crate::spelling::{SpellMessage, Spelling, marked, strip};
 use crate::style::{Look, act, choice, color, dot, fill, gap, icon_button, line, quiet, small, tinted};
 
 /// Seconds of quiet after which a draft is kept.
@@ -39,19 +45,31 @@ pub enum Field {
 /// What was put in the archive when an answer was sent.
 type Moves = Vec<(i64, kuvert_core::store::Op)>;
 
+/// Whom the user may mean by what is written so far.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hint {
+    One(Address),
+    Group(String, Vec<Address>),
+}
+
 #[derive(Debug, Clone)]
 pub enum WriteMessage {
     Who(Field, String),
-    Suggested(u64, Vec<Address>),
+    Suggested(u64, Vec<Hint>),
     /// One of the suggested.
     Take(usize),
     Subject(String),
     /// Tab, in one of the fields, or in the subject.
     Next(Option<Field>),
-    Body(text_editor::Action),
+    Body(Action),
     MoreFields,
+    /// All that it goes to are to have a name together.
+    KeepGroup,
     /// The account, and which of its other addresses, if any.
     From(i64, String),
+    /// What was written, or what was taken back.
+    Undo,
+    Redo,
     Bold,
     Italic,
     List,
@@ -89,6 +107,12 @@ pub enum WriteMessage {
     /// The agent is to write as the user does.
     LikeMe(bool),
     Tone(Tone),
+    /// Whether there is anything to put right before it is sent.
+    Review,
+    Spell(SpellMessage),
+    /// What is on the clipboard: words, a picture or files.
+    Paste,
+    Pasted(Option<Arc<Pasted>>),
 }
 
 pub struct Writing {
@@ -103,7 +127,7 @@ pub struct Writing {
     kept: u64,
     more: bool,
     quote: bool,
-    suggested: Vec<Address>,
+    suggested: Vec<Hint>,
     field: Field,
     sending: bool,
     /// What it answers goes to the archive when it is sent.
@@ -115,6 +139,8 @@ pub struct Writing {
     pub wish: String,
     /// The agent is writing.
     pub busy: bool,
+    pub spelling: Spelling,
+    history: History,
 }
 
 /// The files of a message that is sent on are copies that are gone when the
@@ -135,10 +161,79 @@ fn again(store: &kuvert_core::store::Store, d: &mut Draft) {
     }
 }
 
+/// From another program, and what kind it is.
+#[derive(Debug)]
+pub struct Pasted(Vec<u8>, String);
+
+impl TryFrom<(Vec<u8>, String)> for Pasted {
+    type Error = ();
+
+    fn try_from((data, kind): (Vec<u8>, String)) -> Result<Self, ()> {
+        Ok(Self(data, kind))
+    }
+}
+
+impl AllowedMimeTypes for Pasted {
+    /// The first of these that there is. Words before pictures: those who
+    /// copy words in an office program get a picture of them too.
+    fn allowed() -> std::borrow::Cow<'static, [String]> {
+        ["text/uri-list", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png", "image/jpeg", "image/webp", "image/gif"]
+            .map(String::from)
+            .to_vec()
+            .into()
+    }
+}
+
+fn state(body: &text_editor::Content<cosmic::Renderer>) -> State {
+    let p = body.cursor().position;
+    (body.text(), (p.line, p.column))
+}
+
 impl Writing {
     pub fn set_text(&mut self, s: &str) {
-        self.body = text_editor::Content::with_text(s);
+        if self.body.text().trim_end() == s.trim_end() {
+            return;
+        }
+        self.history.before(Change::Other, || state(&self.body));
+        self.put(s);
         self.turn += 1;
+    }
+
+    /// Another text in the same editor: a new one would not be marked.
+    fn put(&mut self, s: &str) {
+        self.body.perform(Action::SelectAll);
+        self.edit(if s.is_empty() { Edit::Delete } else { Edit::Paste(Arc::new(s.to_string())) });
+    }
+
+    fn edit(&mut self, e: Edit) {
+        self.body.perform(Action::Edit(e));
+    }
+
+    /// Instead of what is chosen.
+    pub fn paste(&mut self, s: String) {
+        self.history.before(Change::Other, || state(&self.body));
+        self.edit(Edit::Paste(Arc::new(s)));
+    }
+
+    /// Goes back to what was written before, or forward again.
+    fn step(&mut self, back: bool) -> bool {
+        let now = state(&self.body);
+        let Some((text, (line, column))) = (if back { self.history.undo(now) } else { self.history.redo(now) }) else { return false };
+        self.put(&text);
+        self.go_to((line, column));
+        true
+    }
+
+    pub fn go_to(&mut self, (line, column): (usize, usize)) {
+        // It may have been written in elsewhere since, and spaces at the end
+        // are not kept
+        let Some(column) = self.body.line(line).map(|l| l.text.floor_char_boundary(column)) else { return };
+        self.body.move_to(Cursor { position: Position { line, column }, selection: None });
+    }
+
+    /// Its number among the drafts, and the account.
+    pub fn saved_as(&self) -> Option<(i64, i64)> {
+        self.saved.filter(|_| !self.sending).map(|id| (id, self.account))
     }
 
     pub fn is_kept_as(&self, id: i64) -> bool {
@@ -161,6 +256,20 @@ impl Writing {
             Field::Bcc => &mut self.draft.bcc,
         }
     }
+}
+
+/// The keys that every program one writes in has. Those that make words bold
+/// or slanted are only for the text, and are seen to there.
+pub fn key(k: &Key, m: Modifiers) -> Option<WriteMessage> {
+    let Key::Character(c) = k else { return None };
+    if !m.control() || m.alt() || m.logo() {
+        return None;
+    }
+    Some(match (c.to_lowercase().as_str(), m.shift()) {
+        ("z", false) => WriteMessage::Undo,
+        ("z", true) | ("y", _) => WriteMessage::Redo,
+        _ => return None,
+    })
 }
 
 fn say(m: WriteMessage) -> Message {
@@ -266,12 +375,17 @@ impl App {
 
     /// Opens a draft, and puts away the one that is open.
     pub fn edit(&mut self, account: i64, mut draft: Draft, saved: Option<i64>) -> Task {
-        let away = self.put_away();
+        let away = match self.put_away() {
+            Ok(t) => t,
+            Err(t) => return t,
+        };
         self.going_on = None;
         if let Some(post) = &self.post {
             again(&post.store, &mut draft);
         }
         let id = self.id();
+        // There is one to go back to, and that is the last
+        self.parked = None;
         self.overlay = None;
         self.menu = None;
         let focus = if draft.to.trim().is_empty() {
@@ -282,6 +396,7 @@ impl App {
             to_body()
         };
         let more = !draft.cc.trim().is_empty() || !draft.bcc.trim().is_empty();
+        self.peek = false;
         self.writing = Some(Writing {
             id,
             account,
@@ -300,8 +415,23 @@ impl App {
             agent: false,
             wish: String::new(),
             busy: false,
+            spelling: Spelling::default(),
+            history: History::default(),
         });
-        Task::batch([away, focus])
+        self.after_words(&self.signature(account));
+        self.learn_names();
+        Task::batch([away, focus, self.load_speller()])
+    }
+
+    /// Where there is something to go on with, it is gone on with after it.
+    fn after_words(&mut self, signature: &str) {
+        let Some(w) = &mut self.writing else { return };
+        let text = w.body.text();
+        let text = text.trim_end();
+        let written = text.strip_suffix(signature.trim_end()).unwrap_or(text).trim_end();
+        if let Some((i, last)) = written.split('\n').enumerate().last().filter(|_| !written.is_empty()) {
+            w.go_to((i, last.len()));
+        }
     }
 
     /// Answers the last that somebody else has written in a conversation.
@@ -320,40 +450,107 @@ impl App {
     pub fn answer_letter(&mut self, kind: Kind, id: i64) -> Task {
         let Some(l) = self.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id)) else { return Task::none() };
         let Some(r) = l.read.clone() else { return self.say(tr("Mejlet har inte kommit än.", "The message has not come yet.")) };
+        if r.body.broken && kind == Kind::Forward {
+            // Its files would be missing
+            return self.say(tr(
+                "Kuvert klarar inte att läsa mejlet. Vidarebefordra det som bilaga i stället.",
+                "Kuvert is not able to read the message. Forward it as a file instead.",
+            ));
+        }
         let (head, account, own) = (l.m.head.clone(), l.m.account, self.own());
-        let mut d = Draft::answer(kind, &head, &r.body.page.words(false, true), &own);
+        // What is marked in it is what the answer is about
+        let marked = l.marked().filter(|_| kind != Kind::Forward);
+        let mut page = r.body.page.clone();
+        // In an answer the pictures are only in the way
+        if kind != Kind::Forward {
+            page.blocks.retain(|b| !matches!(b, Block::Image { .. }));
+            page.quoted = None;
+        }
+        let html = if kind == Kind::Forward || marked.is_some() { None } else { page.for_letter(|_| None) };
+        let mut d = Draft::answer(kind, &head, &marked.unwrap_or_else(|| page.words(false, true)), &own);
+        d.quote_html = html.unwrap_or_default();
         d.body = self.signature(account);
         // From the address that it was sent to
         d.from = self.account_of(account).map(|a| a.reached(&head)).unwrap_or_default();
         // Also those that stood in the text, as that is written anew
         let all = r.body.attachments.clone();
-        let Some(post) = self.post.clone().filter(|_| kind == Kind::Forward && !all.is_empty()) else {
+        let fetched: std::collections::HashSet<String> = l.fetched.keys().cloned().collect();
+        if kind != Kind::Forward {
             return self.edit(account, d, None);
-        };
+        }
+        let (Some(post), pictures) = (self.post.clone(), r.body.pictures.clone()) else { return Task::none() };
         // The files go along, by way of a place that only the user can read
         blocking(
             move || {
                 let raw = post.store.body(id).ok().flatten().unwrap_or_default();
                 d.source = post.store.name_of(id).unwrap_or_default();
+                let mut seen: Vec<(String, usize)> = vec![];
                 for a in all {
-                    if let Some(p) = kuvert_core::message::attachment(&raw, a.index).and_then(|b| files::temporary(&a.name, &b).ok()) {
-                        d.carried.push((p.clone(), id, a.index));
-                        d.files.push(p);
+                    let Some(b) = kuvert_core::message::attachment(&raw, a.index) else { continue };
+                    let Ok(p) = files::temporary(&a.name, &b) else { continue };
+                    if a.inline
+                        && let Some((name, _)) = pictures.iter().find(|(n, x)| *x == b && !seen.iter().any(|s| s.0 == *n))
+                    {
+                        seen.push((name.clone(), a.index));
                     }
+                    d.carried.push((p.clone(), id, a.index));
+                    d.files.push(p);
                 }
+                let place = |s: &Source| match s {
+                    Source::Cid(c) => seen.iter().find(|s| s.0 == *c).map(|s| format!("cid:{}", compose::picture(s.1))),
+                    // Those that were not fetched may tell the sender who reads it
+                    Source::Remote(u) => fetched.contains(u).then(|| u.clone()),
+                    Source::Data(_) => None,
+                };
+                d.quote_html = page.for_letter(place).unwrap_or_default();
                 (d, account)
             },
             |(d, a)| say(WriteMessage::Ready(Box::new(d), a)),
         )
     }
 
+    /// A new message with that one in it, as it came.
+    pub fn send_as_file(&mut self, id: i64) -> Task {
+        let letter = self.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id));
+        let (Some(l), Some(post)) = (letter, self.post.clone()) else { return Task::none() };
+        let (head, account) = (l.m.head.clone(), l.m.account);
+        let mut d = Draft { subject: compose::forwarded(&head.subject), body: self.signature(account), ..Draft::default() };
+        d.from = self.account_of(account).map(|a| a.reached(&head)).unwrap_or_default();
+        let made = move || {
+            let raw = post.store.body(id)?.and_then(|raw| kuvert_core::message::attachment(&raw, kuvert_core::message::WHOLE));
+            let raw = raw.ok_or_else(|| tr("Mejlet har inte kommit än.", "The message has not come yet."))?;
+            let p = files::temporary(&format!("{}.eml", head.title()), &raw)?;
+            d.source = post.store.name_of(id)?;
+            d.carried.push((p.clone(), id, kuvert_core::message::WHOLE));
+            d.files.push(p);
+            Ok::<_, String>(d)
+        };
+        blocking(made, move |r| match r {
+            Ok(d) => say(WriteMessage::Ready(Box::new(d), account)),
+            Err(e) => Message::Done(Err(e)),
+        })
+    }
+
     /// Opens a draft that was begun in another program.
     pub fn go_on(&mut self, id: i64, account: i64) -> Task {
+        self.go_on_from(id, account, false)
+    }
+
+    /// One that has been sent, to change something in it and send it anew.
+    pub fn send_again(&mut self, id: i64, account: i64) -> Task {
+        self.go_on_from(id, account, true)
+    }
+
+    fn go_on_from(&mut self, id: i64, account: i64, sent: bool) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
         let store = post.store.clone();
         let me = self.account_of(account).cloned();
         let read = move || {
             let Some(mut d) = store.draft_from(id)? else { return Ok(None) };
+            if sent {
+                // It is one of its own, and the old one stays
+                d = Draft { kind: Kind::New, answers: String::new(), refs: vec![], copy: String::new(), ..d };
+            }
             let raw = store.body(id)?.unwrap_or_default();
             let body = kuvert_core::message::body(&raw);
             let mut lost = vec![];
@@ -382,6 +579,7 @@ impl App {
         };
         blocking(read, move |r: Result<Option<(Draft, String)>, String>| match r {
             Ok(Some((d, lost))) => say(WriteMessage::GoOn(Box::new(d), account, lost)),
+            Ok(None) if sent => Message::Done(Err(tr("Mejlet har inte kommit än.", "The message has not come yet.").into())),
             Ok(None) => say(WriteMessage::NotHere(id, account)),
             Err(e) => Message::Done(Err(e)),
         })
@@ -396,11 +594,12 @@ impl App {
         }
         blocking(
             move || {
-                if let Some(id) = saved {
-                    post.store.drop_draft(id)?;
+                let mut draft = draft;
+                if let Some(was) = saved.map(|id| post.store.drop_draft(id)).transpose()?.flatten() {
+                    (draft.copy, draft.mine) = (was.copy, was.mine);
                 }
                 // Whatever comes of that one, this can be taken back
-                let mut moves = post.store.trash_copy(&draft.copy).unwrap_or_default();
+                let mut moves = post.store.trash_draft(account, &draft).unwrap_or_default();
                 if let Some(id) = message {
                     moves.extend(post.store.move_to(&[id], kuvert_core::store::Role::Trash, crate::app::PATIENCE)?);
                 }
@@ -413,7 +612,7 @@ impl App {
     }
 
     /// Something was changed: kept when it has been quiet for a while.
-    fn changed(&mut self) -> Task {
+    pub fn changed(&mut self) -> Task {
         let Some(w) = &mut self.writing else { return Task::none() };
         w.turn += 1;
         let turn = w.turn;
@@ -425,7 +624,7 @@ impl App {
 
     /// Writes the draft down if it has changed. At once, and not beside: then
     /// it cannot be kept twice, or after it was sent.
-    fn keep(&mut self) -> Result<bool, String> {
+    pub fn keep(&mut self) -> Result<bool, String> {
         let (Some(w), Some(post)) = (&mut self.writing, &self.post) else { return Ok(false) };
         if w.kept == w.turn || w.sending || (w.saved.is_none() && w.now().is_empty()) {
             return Ok(false);
@@ -443,13 +642,28 @@ impl App {
         }
     }
 
-    /// The draft goes among the drafts, if there is anything in it.
-    pub fn put_away(&mut self) -> Task {
-        let t = self.save_now();
-        if self.writing.take().is_some() {
+    /// The draft goes among the drafts, if there is anything in it. If that
+    /// does not go well it stays where it is, and so does all else: it is
+    /// nowhere but in the window.
+    pub fn put_away(&mut self) -> Result<Task, Task> {
+        let t = match self.keep() {
+            Ok(true) => self.refresh(),
+            Ok(false) => Task::none(),
+            Err(e) => return Err(self.say(format!("{} {e}", tr("Utkastet kunde inte sparas.", "The draft could not be saved.")))),
+        };
+        if let Some(w) = self.writing.take() {
             self.panel.stop_draft();
+            let d = &w.draft;
+            let about = [d.subject.trim(), d.to.trim(), tr("(inget ämne)", "(no subject)")].into_iter().find(|s| !s.is_empty());
+            self.left =
+                w.saved.filter(|_| !w.sending).map(|id| Left { id, about: about.unwrap_or_default().to_string(), at: state(&w.body).1 });
+            if let (Some(id), Some(post)) = (w.saved, &self.post)
+                && post.store.put_down(id).unwrap_or_default()
+            {
+                post.work([w.account]);
+            }
         }
-        t
+        Ok(t)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -460,6 +674,9 @@ impl App {
         if let WriteMessage::GoOn(d, a, lost) = m {
             let t = self.edit(a, *d, None);
             return if lost.is_empty() { t } else { Task::batch([t, self.say(lost)]) };
+        }
+        if let WriteMessage::Spell(m) = m {
+            return self.spell_update(m);
         }
         if let WriteMessage::NotHere(id, account) = m {
             self.going_on = Some(id);
@@ -484,8 +701,19 @@ impl App {
                     return t;
                 }
                 let turn = w.turn;
-                let find =
-                    blocking(move || post.store.people(&start, 5).unwrap_or_default(), move |v| say(WriteMessage::Suggested(turn, v)));
+                let find = move || {
+                    let with = |name: &str| name.to_lowercase().split(' ').any(|w| w.starts_with(&start.to_lowercase()));
+                    let groups = post
+                        .store
+                        .groups()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|g| with(&g.name) || g.name.eq_ignore_ascii_case(&start));
+                    let mut v: Vec<Hint> = groups.take(3).map(|g| Hint::Group(g.name, parse_list(&g.body))).collect();
+                    v.extend(post.store.people(&start, 5).unwrap_or_default().into_iter().map(Hint::One));
+                    v
+                };
+                let find = blocking(find, move |v| say(WriteMessage::Suggested(turn, v)));
                 Task::batch([t, find])
             }
             WriteMessage::Suggested(turn, v) => {
@@ -493,15 +721,34 @@ impl App {
                     // What is written in full needs no help
                     let field = w.field;
                     let written = last_part(w.who(field)).1.to_string();
-                    w.suggested = v.into_iter().filter(|a| a.full() != written && !a.is(&written)).collect();
+                    w.suggested = v.into_iter().filter(|h| !matches!(h, Hint::One(a) if a.full() == written || a.is(&written))).collect();
                 }
                 Task::none()
             }
             WriteMessage::Take(i) => {
-                if let Some(a) = w.suggested.get(i).cloned() {
+                if let Some(h) = w.suggested.get(i).cloned() {
                     let field = w.field;
-                    let s = w.who(field);
-                    *s = format!("{}{}{}, ", last_part(s).0, if last_part(s).0.is_empty() { "" } else { " " }, a.full());
+                    let there = last_part(w.who(field)).0.to_string();
+                    let new = match h {
+                        Hint::One(a) => vec![a],
+                        // Nobody gets it twice
+                        Hint::Group(_, all) => {
+                            let others = [Field::To, Field::Cc, Field::Bcc].into_iter().filter(|f| *f != field);
+                            let mut had: Vec<Address> = others.flat_map(|f| parse_list(w.who(f))).collect();
+                            had.extend(parse_list(&there));
+                            all.into_iter().filter(|a| !had.iter().any(|h| h.is(&a.email))).collect()
+                        }
+                    };
+                    let mut s = there.trim_end().to_string();
+                    for a in new {
+                        s.push_str(if s.is_empty() { "" } else { " " });
+                        s.push_str(&a.full());
+                        s.push(',');
+                    }
+                    if !s.is_empty() {
+                        s.push(' ');
+                    }
+                    *w.who(field) = s;
                     w.suggested.clear();
                 }
                 let id = match w.field {
@@ -525,19 +772,36 @@ impl App {
                     return self.write_update(WriteMessage::Take(0));
                 }
                 w.suggested.clear();
+                let more = w.more;
+                self.learn_names();
                 match f {
-                    Some(Field::To) if w.more => text_input::focus(Id::new("Cc")),
+                    Some(Field::To) if more => text_input::focus(Id::new("Cc")),
                     Some(Field::Cc) => text_input::focus(Id::new("Bcc")),
                     Some(_) => text_input::focus(subject_id()),
                     None => to_body(),
                 }
             }
+            // A press elsewhere is perhaps on the button that makes it bold
+            WriteMessage::Body(Action::ClearSelection) => Task::none(),
             WriteMessage::Body(a) => {
                 let edit = a.is_edit();
+                if let Action::Edit(Edit::Enter) = a
+                    && let Some(t) = self.enter_in_list()
+                {
+                    return t;
+                }
+                let Some(w) = &mut self.writing else { return Task::none() };
+                match Change::of(&a) {
+                    Some(k) => w.history.before(k, || state(&w.body)),
+                    None if matches!(a, Action::Scroll { .. }) => {}
+                    None => w.history.moved(),
+                }
                 w.body.perform(a);
                 w.suggested.clear();
-                if edit { self.changed() } else { Task::none() }
+                let word = self.look_at_word(edit);
+                if edit { Task::batch([self.changed(), word]) } else { word }
             }
+            WriteMessage::KeepGroup => self.ask(Dialog::Group(String::new(), self.together())),
             WriteMessage::MoreFields => {
                 w.more = !w.more;
                 Task::none()
@@ -555,16 +819,25 @@ impl App {
                 }
                 self.changed()
             }
+            WriteMessage::Undo | WriteMessage::Redo => {
+                if !w.step(matches!(m, WriteMessage::Undo)) {
+                    return Task::none();
+                }
+                let word = self.look_at_word(true);
+                Task::batch([self.changed(), word])
+            }
             WriteMessage::Bold => self.around("**"),
             WriteMessage::Italic => self.around("*"),
             WriteMessage::List => {
                 let words = w.body.selection().unwrap_or_default();
-                let new = if words.is_empty() {
-                    "\n- ".to_string()
-                } else {
-                    words.lines().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
+                let empty = w.body.line(w.body.cursor().position.line).is_none_or(|l| l.text.trim().is_empty());
+                let point = |l: &str| if l.trim().is_empty() { String::new() } else { format!("- {l}") };
+                let new = match words.is_empty() {
+                    true if empty => "- ".to_string(),
+                    true => "\n- ".to_string(),
+                    false => words.lines().map(point).collect::<Vec<_>>().join("\n"),
                 };
-                self.paste(new)
+                Task::batch([self.paste(new), to_body()])
             }
             WriteMessage::AddFiles => future(async {
                 let d = cosmic::dialog::file_chooser::open::Dialog::new().title(tr("Bifoga filer", "Attach files"));
@@ -602,6 +875,34 @@ impl App {
                     },
                 )
             }
+            WriteMessage::Paste => {
+                cosmic::iced::clipboard::read_data::<Pasted>().map(|p| cosmic::Action::App(say(WriteMessage::Pasted(p.map(Arc::new)))))
+            }
+            WriteMessage::Pasted(p) => {
+                let Some(p) = p else { return Task::none() };
+                let Pasted(data, kind) = &*p;
+                if let Some(end) = kind.strip_prefix("image/") {
+                    let n =
+                        w.draft.files.iter().filter(|p| p.parent().and_then(|p| p.parent()).is_some_and(|p| p.ends_with("pasted"))).count();
+                    let name = format!("{}{}.{end}", tr("bild", "picture"), if n == 0 { String::new() } else { format!("-{}", n + 1) });
+                    return blocking(
+                        move || files::pasted(&name, &p.0),
+                        |r| match r {
+                            Ok(p) => say(WriteMessage::Added(vec![p])),
+                            Err(e) => Message::Done(Err(e)),
+                        },
+                    );
+                }
+                if kind == "text/uri-list" {
+                    let v = files::dropped(data);
+                    if !v.is_empty() {
+                        return self.write_update(WriteMessage::Added(v));
+                    }
+                }
+                let words = String::from_utf8_lossy(data).replace("\r\n", "\n").replace(['\r', '\0'], "");
+                let link = w.body.selection().and_then(|s| compose::link(&s, &words));
+                if words.is_empty() { Task::none() } else { self.paste(link.unwrap_or(words)) }
+            }
             WriteMessage::DropFile(i) => {
                 if i < w.draft.files.len() {
                     w.draft.files.remove(i);
@@ -610,6 +911,7 @@ impl App {
             }
             WriteMessage::NoQuote => {
                 w.draft.quote.clear();
+                w.draft.quote_html.clear();
                 w.draft.quote_head.clear();
                 self.changed()
             }
@@ -659,7 +961,7 @@ impl App {
                 }
                 self.ask(Dialog::Template(name))
             }
-            WriteMessage::Close => self.put_away(),
+            WriteMessage::Close => self.put_away().unwrap_or_else(|t| t),
             // It is on its way, and is taken back from there
             WriteMessage::Discard if w.sending => Task::none(),
             WriteMessage::Discard => {
@@ -695,7 +997,22 @@ impl App {
                 }
                 self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Rewrite(t, words)))
             }
-            WriteMessage::Ready(..) | WriteMessage::GoOn(..) | WriteMessage::NotHere(..) | WriteMessage::Queued(..) => Task::none(),
+            WriteMessage::Review => {
+                let d = w.now();
+                if d.body.trim().is_empty() {
+                    return self.say(tr("Skriv något först.", "Write something first."));
+                }
+                let names: Vec<_> = d.files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+                let names = if names.is_empty() { "none".into() } else { names.join(", ") };
+                let kind = if d.kind == Kind::Forward { "The letter is forwarded below the draft.\n" } else { "" };
+                let about = format!("{kind}To: {}\nCc: {}\nSubject: {}\nAttached files: {names}", d.to, d.cc, d.subject);
+                self.panel_update(PanelMessage::Ask(kuvert_core::ask::Task::Review(about, d.body)))
+            }
+            WriteMessage::Ready(..)
+            | WriteMessage::GoOn(..)
+            | WriteMessage::NotHere(..)
+            | WriteMessage::Queued(..)
+            | WriteMessage::Spell(_) => Task::none(),
         }
     }
 
@@ -737,6 +1054,18 @@ impl App {
         Task::batch([t, self.toast(words, Some(Undo::Send(id, moves)), seconds)])
     }
 
+    /// All that it goes to, once each.
+    fn together(&self) -> Vec<Address> {
+        let Some(w) = &self.writing else { return vec![] };
+        let mut v: Vec<Address> = vec![];
+        for a in [&w.draft.to, &w.draft.cc, &w.draft.bcc].into_iter().flat_map(|s| parse_list(s)) {
+            if kuvert_core::address::valid(&a.email) && !v.iter().any(|b| b.is(&a.email)) {
+                v.push(a);
+            }
+        }
+        v
+    }
+
     pub fn save_template(&mut self, name: &str) -> Task {
         let (Some(w), Some(post)) = (&self.writing, &self.post) else { return Task::none() };
         let words = w.body.text();
@@ -750,14 +1079,45 @@ impl App {
 
     fn paste(&mut self, s: String) -> Task {
         if let Some(w) = &mut self.writing {
-            w.body.perform(text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(s))));
+            w.paste(s);
         }
         self.changed()
     }
 
+    /// Enter goes on with a list, and twice ends it.
+    fn enter_in_list(&mut self) -> Option<Task> {
+        let w = self.writing.as_mut()?;
+        let c = w.body.cursor();
+        if c.selection.is_some_and(|s| s != c.position) {
+            return None;
+        }
+        let Position { line, column } = c.position;
+        let text = w.body.line(line)?.text.to_string();
+        let (before, after) = text.split_at_checked(column)?;
+        match compose::enter(before, after) {
+            compose::Enter::Next(s) => Some(self.paste(format!("\n{s}"))),
+            compose::Enter::End => {
+                w.history.before(Change::Other, || state(&w.body));
+                let at = |column| Position { line, column };
+                w.body.move_to(Cursor { position: at(text.len()), selection: Some(at(0)) });
+                w.edit(Edit::Delete);
+                Some(self.changed())
+            }
+            compose::Enter::No => None,
+        }
+    }
+
     fn around(&mut self, mark: &str) -> Task {
         let words = self.writing.as_ref().and_then(|w| w.body.selection()).unwrap_or_default();
-        self.paste(format!("{mark}{words}{mark}"))
+        let t = self.paste(format!("{mark}{words}{mark}"));
+        if words.is_empty()
+            && let Some(w) = &mut self.writing
+        {
+            // The words go between them
+            let Position { line, column } = w.body.cursor().position;
+            w.body.move_to(Cursor { position: Position { line, column: column.saturating_sub(mark.len()) }, selection: None });
+        }
+        Task::batch([t, to_body()])
     }
 
     fn send(&mut self, at: Option<i64>) -> Task {
@@ -779,10 +1139,7 @@ impl App {
         blocking(
             move || {
                 let built = draft.build(&from)?;
-                let id = post.store.send(account, &draft, &built, at.unwrap_or_else(|| when::now() + wait))?;
-                if let Some(s) = saved {
-                    post.store.drop_draft(s)?;
-                }
+                let id = post.store.send_saved(saved, account, &draft, &built, at.unwrap_or_else(|| when::now() + wait))?;
                 // It is on its way, whatever comes of this
                 let old = if archive { post.store.answered_in(account, &draft.answers).unwrap_or_default() } else { vec![] };
                 let moves = post.store.move_to(&old, kuvert_core::store::Role::Archive, wait.max(crate::app::PATIENCE)).unwrap_or_default();
@@ -822,9 +1179,18 @@ impl App {
         if self.own().len() > 1 {
             c = c.push(labelled(look, tr("Från", "From"), self.sender_field(look, w)));
         }
-        let mut to = row::with_capacity(2).push(who_field(look, w, Field::To)).spacing(6).align_y(Vertical::Center);
+        let mut to = row::with_capacity(3).push(who_field(look, w, Field::To)).spacing(6).align_y(Vertical::Center);
         if !w.more {
             to = to.push(choice(look, tr("Kopia", "Cc"), false, say(WriteMessage::MoreFields)));
+        }
+        if self.together().len() > 1 {
+            to = to.push(icon_button(
+                look,
+                "kuvert:people",
+                tr("Spara mottagarna som en grupp", "Keep the recipients as a group").into(),
+                false,
+                Some(say(WriteMessage::KeepGroup)),
+            ));
         }
         // The suggestions go with their field, so that no other field changes
         // its place and loses the focus
@@ -862,7 +1228,28 @@ impl App {
             .height(Length::Fill)
             .padding(12)
             .style(paper(look))
+            // Ctrl and a comma opens the settings, and is not to write one
+            .key_binding(|k| {
+                let command = k.modifiers.control() && !k.modifiers.alt();
+                // It is asked when another field is written in too
+                let here = matches!(k.status, text_editor::Status::Focused { .. });
+                let paste = say(WriteMessage::Paste);
+                if let (true, false, Key::Character(c)) = (command && here, k.modifiers.shift(), &k.key) {
+                    match c.to_lowercase().as_str() {
+                        "b" => return Some(text_editor::Binding::Custom(say(WriteMessage::Bold))),
+                        "i" => return Some(text_editor::Binding::Custom(say(WriteMessage::Italic))),
+                        _ => {}
+                    }
+                }
+                match text_editor::Binding::from_key_press(k) {
+                    Some(text_editor::Binding::Insert(_)) if command => None,
+                    Some(text_editor::Binding::Paste) => Some(text_editor::Binding::Custom(paste)),
+                    b => b,
+                }
+            })
             .on_action(|a| say(WriteMessage::Body(a)));
+        let rules = w.rules(self.speller.as_ref().filter(|_| self.config.spelling));
+        let editor = marked(&w.body, rules, 15.0 * self.config.scale(), 12, editor.into());
         let editor = container(container(editor).height(Length::Fill).width(Length::Fill).class(look.framed(
             look.raised()[0],
             look.m,
@@ -878,10 +1265,11 @@ impl App {
             c = c.push(quote(look, w));
         }
         // The place of the editor among these stays the same
-        let all = column::with_capacity(5)
+        let all = column::with_capacity(6)
             .push(container(top).padding([8, 10]))
             .push(container(above).padding([0, 18]))
             .push(editor)
+            .push(strip(look, w))
             .push(container(c).padding([0, 18]))
             .push(self.write_foot(look, w))
             .height(Length::Fill);
@@ -953,6 +1341,7 @@ impl App {
         for t in Tone::ALL {
             tones = tones.push(choice(look, t.words(), false, say(WriteMessage::Tone(t))));
         }
+        tones = tones.push(choice(look, tr("Granska utkastet", "Check the draft"), false, say(WriteMessage::Review)));
         let like = self.config.agent_style;
         let words = tr(
             "Låt som jag: läs också upp till fem mejl som jag har skickat",
@@ -1041,15 +1430,15 @@ impl App {
         let b = |icon, tip: &'static str, m| icon_button(look, icon, tip.into(), false, Some(say(m)));
         let mut r = row::with_capacity(12).push(send).push(later).push(remind).push(gap(8.0, 1.0)).spacing(4).align_y(Vertical::Center);
         r = r.push(b("kuvert:clip", tr("Bifoga filer", "Attach files"), WriteMessage::AddFiles));
-        r = r.push(letter_button(look, "B", tr("Fet", "Bold"), true, WriteMessage::Bold));
-        r = r.push(letter_button(look, "I", tr("Kursiv", "Italic"), false, WriteMessage::Italic));
+        r = r.push(letter_button(look, "B", tr("Fet  (Ctrl+B)", "Bold  (Ctrl+B)"), true, WriteMessage::Bold));
+        r = r.push(letter_button(look, "I", tr("Kursiv  (Ctrl+I)", "Italic  (Ctrl+I)"), false, WriteMessage::Italic));
         r = r.push(b("open-menu-symbolic", tr("Lista", "List"), WriteMessage::List));
         r = r.push(templates);
         r = r.push(fill());
         if self.panel.installed {
             let m = say(WriteMessage::Agent);
             let help = tr("Hjälp mig skriva", "Help me write");
-            r = r.push(if self.panel.open && self.width < 1440.0 {
+            r = r.push(if self.room() < 590.0 {
                 icon_button(look, "kuvert:agent", help.into(), w.agent, Some(m))
             } else {
                 act(look, Some("kuvert:agent"), help, false, Some(m))
@@ -1090,18 +1479,29 @@ fn who_field(_: Look, w: &Writing, f: Field) -> Element<'_, Message> {
     t.into()
 }
 
+/// "Bo, Eva and Nora"
+pub fn who(all: &[Address]) -> String {
+    all.iter().map(|a| a.short().to_string()).collect::<Vec<_>>().join(", ")
+}
+
 fn suggested(look: Look, w: &Writing) -> Element<'_, Message> {
     if w.suggested.is_empty() {
         return gap(1.0, 0.0);
     }
     let mut c = column::with_capacity(w.suggested.len()).spacing(1);
-    for (i, a) in w.suggested.iter().enumerate() {
+    for (i, h) in w.suggested.iter().enumerate() {
+        let (name, more, face) = match h {
+            Hint::One(a) => (a.short().to_string(), a.email.clone(), art::face(look, &a.name, &a.email, 26.0)),
+            Hint::Group(name, all) => {
+                (name.clone(), who(all), container(tinted("kuvert:people", 18, look.accent_text)).center(26.0).into())
+            }
+        };
         let names = row::with_capacity(2)
-            .push(line(a.short()).font(cosmic::font::semibold()).width(Length::Shrink))
-            .push(small(a.email.as_str()).class(color(look.dim)).width(Length::Fill))
+            .push(line(name).font(cosmic::font::semibold()).width(Length::Shrink))
+            .push(small(more).class(color(look.dim)).width(Length::Fill))
             .spacing(9)
             .align_y(Vertical::Center);
-        let r = row::with_capacity(2).push(art::face(look, &a.name, &a.email, 26.0)).push(names).spacing(10).align_y(Vertical::Center);
+        let r = row::with_capacity(2).push(face).push(names).spacing(10).align_y(Vertical::Center);
         c = c.push(
             button::custom(r).padding([5, 10]).width(Length::Fill).class(look.flat(i == 0, look.s)).on_press(say(WriteMessage::Take(i))),
         );

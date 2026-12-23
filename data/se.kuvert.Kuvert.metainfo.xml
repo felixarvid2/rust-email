@@ -16,8 +16,16 @@
   <launchable type="desktop-id">se.kuvert.Kuvert.desktop</launchable>
   <url type="homepage">https://github.com/felixarvid2/rust-email</url>
   <content_rating type="oars-1.1"/>
-  <provides><binary>kuvert</binary><mediatype>x-scheme-handler/mailto</mediatype></provides>
+  <provides><binary>kuvert</binary><mediatype>x-scheme-handler/mailto</mediatype><mediatype>message/rfc822</mediatype></provides>
   <releases>
+    <release version="0.3.0" date="2026-12-23">
+      <description>
+        <p>Questions can be asked about all the mail, and a draft looked at before it is sent. Drafts are the same here and on the phone. Spelling is checked, formatting shows while writing, and all attachments are in one list. Searches can be kept, and large mailboxes open many times faster.</p>
+        <p>The words in PDF and Office files can be searched, read here and used by the agent. Tables and buttons in messages look like it, and stay when a message is sent on. Conversations can be printed, people put in groups, and the trash emptied. A damaged file with mail is mended by itself.</p>
+        <p xml:lang="sv">Det går att ställa frågor om alla mejl och få ett utkast granskat innan det skickas. Utkasten är desamma här och på telefonen. Stavningen kontrolleras, formateringen syns medan du skriver, och alla bilagor finns i en lista. Sökningar går att spara, och stora brevlådor öppnas många gånger snabbare.</p>
+        <p xml:lang="sv">Det som står i PDF- och Office-filer går att söka i och läsa här, och agenten kan ta med det. Tabeller och knappar i mejl ser ut som sådana, och följer med när ett mejl vidarebefordras. Samtal går att skriva ut, mottagare att samla i grupper och papperskorgen att tömma. En skadad fil med mejl lagas av sig själv.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-23">
       <description>
         <p>Mail can be dragged to folders, always sorted from a sender, and unsubscribed from in one place. Invitations can be answered, templates kept, and Kuvert goes on when the window is closed.</p>

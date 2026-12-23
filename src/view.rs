@@ -9,22 +9,26 @@ use cosmic::widget::{self, button, column, container, mouse_area, row, text, tex
 use kuvert_core::engine::State;
 use kuvert_core::message::Category;
 use kuvert_core::store::{Outgoing, Role, Row, Saved, View};
-use kuvert_core::{sv, tr, when};
+use kuvert_core::{query, sv, tr, when};
 
 use crate::app::{App, INBOX, Menu, Message, Overlay, Place, find_id, list_id};
 use crate::art;
 use crate::cmd::Cmd;
 use crate::dialogs::DialogMessage;
-use crate::style::{Look, act, alpha, color, dot, fill, gap, icon_button, line, mix, quiet, scroll, small, tinted};
+use crate::style::{Look, act, alpha, choice, color, dot, fill, gap, icon_button, line, mix, quiet, scroll, small, tinted};
 
 /// Under this only one thing at a time has room.
 pub const NARROW: f32 = 860.0;
+/// Under this the sidebar is only shown when it is asked for.
+pub const TIGHT: f32 = 1060.0;
+/// From this there is room for everything beside each other.
+pub const WIDE: f32 = 1440.0;
 /// How high a conversation in the list is.
 pub fn row_height(dense: bool) -> f32 {
     if dense { 60.0 } else { 82.0 }
 }
 
-const HEAD: f32 = 32.0;
+pub const HEAD: f32 = 32.0;
 const SIDEBAR: f32 = 228.0;
 const PANEL: f32 = 372.0;
 
@@ -64,7 +68,7 @@ impl App {
         }
         let look = Look::now();
         let mut v = vec![icon_button(look, "kuvert:sidebar", Cmd::Sidebar.tip(false), false, Some(Message::Do(Cmd::Sidebar)))];
-        if self.narrow() || !self.sidebar {
+        if !self.side_shown() {
             v.push(icon_button(look, "kuvert:write", Cmd::Write.tip(self.config.letter_keys), false, Some(Message::Do(Cmd::Write))));
         }
         v
@@ -125,7 +129,7 @@ impl App {
         // Each has its place, so that a field keeps the focus when a note comes
         let mut layers = vec![main, gap(0.0, 0.0), gap(0.0, 0.0)];
         if let Some(t) = &self.toast {
-            let side = !self.narrow() && self.sidebar && !(self.panel.open && self.width < 1440.0);
+            let side = self.side_shown();
             layers[2] = toast_view(look, if side { 256.0 } else { 20.0 }, t);
         }
         if let Some(o) = &self.overlay {
@@ -154,7 +158,7 @@ impl App {
     fn locked_view<'a>(&'a self, look: Look, e: &'a str) -> Element<'a, Message> {
         let c = column::with_capacity(4)
             .push(tinted("system-lock-screen-symbolic", 52, look.warn))
-            .push(text::title4(tr("Mejlen är låsta", "The mail is locked")))
+            .push(text::title4(tr("Mejlen gick inte att öppna", "The mail could not be opened")))
             .push(container(text::body(e).class(color(look.dim)).align_x(Horizontal::Center)).max_width(460.0))
             .push(act(look, Some("view-refresh-symbolic"), tr("Försök igen", "Try again"), true, Some(Message::TryAgain)))
             .spacing(14)
@@ -162,16 +166,36 @@ impl App {
         container(c).center(Length::Fill).into()
     }
 
+    fn list_width(&self) -> f32 {
+        (self.width * 0.30).clamp(300.0, 430.0)
+    }
+
+    /// The agent takes the place of the list when there is little room, and so
+    /// does the sidebar.
+    fn list_shown(&self) -> bool {
+        let reading = self.open.is_some() || self.writing.is_some();
+        let side = self.side_shown();
+        if self.narrow() {
+            return (!reading || side) && !self.panel.open;
+        }
+        !reading || !(self.panel.open && self.width <= 1180.0 || side && self.tight())
+    }
+
+    /// How much room there is for what is read or written.
+    pub fn room(&self) -> f32 {
+        if self.narrow() {
+            return self.width - 16.0;
+        }
+        let taken = [(self.side_shown(), SIDEBAR + 8.0), (self.list_shown(), self.list_width() + 8.0), (self.panel.open, PANEL + 8.0)];
+        self.width - 16.0 - taken.iter().filter(|(shown, _)| *shown).map(|(_, w)| w).sum::<f32>()
+    }
+
     fn panes<'a>(&'a self, look: Look) -> Element<'a, Message> {
         let narrow = self.narrow();
-        let wide = self.width > 1180.0;
         let reading = self.open.is_some() || self.writing.is_some();
-        // The words that are read need the room more than the folders do
-        let crowded = self.panel.open && self.width < 1440.0;
-        let side = if narrow { !self.sidebar } else { self.sidebar && !crowded };
-        // The agent takes the place of the list when there is little room
-        let list = if narrow { !reading && !self.panel.open } else { !self.panel.open || wide || !reading };
-        let read = !narrow || (reading && !self.panel.open);
+        let side = self.side_shown();
+        let list = self.list_shown();
+        let read = !narrow || (reading && !self.panel.open && !side);
         // Each has its own place, also when it is not shown: then what is
         // written in the others stays as it is when one comes or goes
         let pane = |e: Option<Element<'a, Message>>, first: bool, width: Length| -> Element<'a, Message> {
@@ -179,7 +203,7 @@ impl App {
             let e = container(e).width(Length::Fill).height(Length::Fill).class(look.plate(look.card, look.l));
             container(e).width(width).padding([0, 0, 0, if first { 0 } else { 8 }]).into()
         };
-        let list_width = if narrow { Length::Fill } else { Length::Fixed((self.width * 0.30).clamp(300.0, 430.0)) };
+        let list_width = if narrow { Length::Fill } else { Length::Fixed(self.list_width()) };
         let panel_width = if narrow { Length::Fill } else { Length::Fixed(PANEL) };
         let middle = read.then(|| if self.writing.is_some() { self.write_view(look) } else { self.reader() });
         row::with_capacity(4)
@@ -229,10 +253,19 @@ impl App {
         if n.outbox > 0 || self.place == Place::Outbox {
             place(Place::Outbox, "go-up-symbolic", tr("Utkorgen", "Outbox"), n.outbox, true);
         }
+        place(Place::Files, "kuvert:clip", Cmd::Files.title(), 0, false);
         place(role(Role::Archive), "kuvert:archive", tr("Arkivet", "Archive"), 0, false);
         place(role(Role::Junk), "kuvert:spam", tr("Skräppost", "Spam"), 0, false);
         place(role(Role::Trash), "user-trash-symbolic", tr("Papperskorgen", "Trash"), 0, false);
 
+        if !self.searches.is_empty() {
+            c = c.push(gap(1.0, 14.0)).push(container(small(tr("Sökningar", "Searches")).class(color(look.faint))).padding([0, 12, 4, 12]));
+        }
+        for s in &self.searches {
+            let on = self.kept_search().is_some_and(|k| k.id == s.id);
+            let icon = tinted("system-search-symbolic", 16, if on { look.accent_text } else { look.dim });
+            c = c.push(side_row(look, icon, s.name.as_str(), 0, false, on, Message::Find(s.body.clone())));
+        }
         c = c.push(gap(1.0, 14.0)).push(container(small(tr("Konton", "Accounts")).class(color(look.faint))).padding([0, 12, 4, 12]));
         if self.accounts.len() > 1 {
             c = c.push(side_row(
@@ -323,9 +356,15 @@ impl App {
 
     // ── The list ────────────────────────────────────────────────────────
 
+    /// The one that is written in the field, if it has been kept.
+    fn kept_search(&self) -> Option<&kuvert_core::store::Template> {
+        let text = self.find.as_ref()?.text.trim();
+        self.searches.iter().find(|s| s.body == text)
+    }
+
     fn list_title(&self) -> String {
         if self.find.is_some() {
-            return tr("Sökresultat", "Search results").into();
+            return self.kept_search().map_or_else(|| tr("Sökresultat", "Search results").into(), |s| s.name.clone());
         }
         match self.place {
             Place::Mail(View::Folder(id)) => self.folders.iter().find(|f| f.id == id).map(|f| f.title.clone()).unwrap_or_default(),
@@ -336,13 +375,14 @@ impl App {
             Place::Mail(View::Everywhere) => tr("Allt", "Everything").into(),
             Place::Drafts => tr("Utkast", "Drafts").into(),
             Place::Outbox => tr("Utkorgen", "Outbox").into(),
+            Place::Files => Cmd::Files.title().into(),
         }
     }
 
     fn list(&self, look: Look) -> Element<'_, Message> {
         let mut head = column::with_capacity(4).spacing(8).padding([12, 12, 8, 16]);
         if self.chosen.is_empty() {
-            let mut r = row::with_capacity(4)
+            let mut r = row::with_capacity(5)
                 .push(text::title4(self.list_title()).font(cosmic::font::semibold()))
                 .push(fill())
                 .spacing(4)
@@ -350,10 +390,13 @@ impl App {
             if self.place == INBOX && self.find.is_none() && self.panel.installed && !self.rows.is_empty() {
                 r = r.push(icon_button(look, "kuvert:agent", Cmd::Tidy.title().into(), false, Some(Message::Do(Cmd::Tidy))));
             }
+            if matches!(self.place, Place::Mail(View::Role(Role::Trash | Role::Junk))) && self.find.is_none() && !self.rows.is_empty() {
+                r = r.push(choice(look, tr("Töm", "Empty"), false, Message::Empty));
+            }
             if self.parted() && self.tab == Category::News {
                 r = r.push(icon_button(look, Cmd::Lists.icon(), Cmd::Lists.title().into(), false, Some(Message::Do(Cmd::Lists))));
             }
-            if !matches!(self.place, Place::Drafts | Place::Outbox) || self.find.is_some() {
+            if !matches!(self.place, Place::Drafts | Place::Outbox | Place::Files) || self.find.is_some() {
                 r = r.push(icon_button(
                     look,
                     "kuvert:mail",
@@ -384,14 +427,18 @@ impl App {
         }
         if let Some(f) = &self.find {
             head = head.push(self.find_note(look, f));
+        } else if self.place == Place::Files {
+            head = head.push(self.files_head(look));
         }
         let body: Element<'_, Message> = match self.place {
             Place::Drafts if self.find.is_none() => self.saved_list(look),
             Place::Outbox if self.find.is_none() => self.outbox_list(look),
+            Place::Files if self.find.is_none() && !self.files.all.is_empty() => self.files_list(look),
             _ if self.rows.is_empty() => self.empty(look),
             _ => self.mail_list(look),
         };
-        column::with_capacity(2).push(head).push(body).height(Length::Fill).into()
+        let left = if self.narrow() { self.parked_view(look) } else { gap(0.0, 0.0) };
+        column::with_capacity(3).push(head).push(body).push(left).height(Length::Fill).into()
     }
 
     fn find_note<'a>(&'a self, look: Look, f: &'a crate::app::Find) -> Element<'a, Message> {
@@ -404,7 +451,37 @@ impl App {
         } else {
             tr("I mejlen på datorn. Enter söker på servern också.", "In the mail on this computer. Enter searches the server too.").into()
         };
-        let mut c = column::with_capacity(2).push(quiet(look, words)).spacing(8);
+        let mut note = row::with_capacity(2).push(container(quiet(look, words)).width(Length::Fill)).spacing(6).align_y(Vertical::Center);
+        if !f.text.trim().is_empty() {
+            let (icon, tip, m) = match self.kept_search() {
+                Some(s) => {
+                    ("kuvert:starred", tr("Ta bort ur de sparade sökningarna", "Remove from the kept searches"), Message::DropSearch(s.id))
+                }
+                None => ("kuvert:star", tr("Spara sökningen i sidlisten", "Keep the search in the sidebar"), Message::KeepSearch),
+            };
+            note = note.push(icon_button(look, icon, tip.into(), false, Some(m)));
+        }
+        // What can be added to the search, for those who do not know the words
+        let since = format!("{}:{}", tr("efter", "after"), when::iso_day(when::now() - 30 * 24 * 3600));
+        let after = tr("efter:", "after:");
+        let mut chips = row::with_capacity(6).spacing(4);
+        for a in &f.people {
+            let from = format!("{}:{}", tr("från", "from"), a.email);
+            if let Some(begun) = query::begun(&f.text) {
+                let text = format!("{}{from} ", &f.text[..f.text.len() - begun.len()]);
+                chips = chips.push(chip(look, format!("{} {}", tr("Från", "From"), a.short()), false, text));
+            }
+        }
+        for (label, start, piece) in [
+            (tr("Har bilaga", "Has a file"), tr("har:bilaga", "has:attachment"), tr("har:bilaga", "has:attachment")),
+            (tr("Olästa", "Unread"), tr("är:oläst", "is:unread"), tr("är:oläst", "is:unread")),
+            (tr("Stjärnmärkta", "Starred"), tr("är:stjärnmärkt", "is:starred"), tr("är:stjärnmärkt", "is:starred")),
+            (tr("Favoriter", "Favourites"), tr("är:favorit", "is:favourite"), tr("är:favorit", "is:favourite")),
+            (tr("Senaste månaden", "The last month"), after, since.as_str()),
+        ] {
+            chips = chips.push(chip(look, label.into(), query::has(&f.text, start), query::toggled(&f.text, start, piece)));
+        }
+        let mut c = column::with_capacity(3).push(note).push(chips.wrap()).spacing(8);
         if self.panel.installed && !f.text.contains(':') && f.text.split_whitespace().count() > 1 {
             c = c.push(act(
                 look,
@@ -448,6 +525,11 @@ impl App {
             }
             c = c.push(self.line_of(look, r));
         }
+        self.rolling(c.into())
+    }
+
+    /// The list, that tells how far down it is.
+    pub fn rolling<'a>(&self, c: Element<'a, Message>) -> Element<'a, Message> {
         scroll(c)
             .id(list_id())
             .on_scroll(|v| Message::Scrolled(v.absolute_offset().y, v.bounds().height, v.content_bounds().height))
@@ -630,8 +712,8 @@ impl App {
         if self.saved.is_empty() {
             return self.empty(look);
         }
-        let all = self.saved.iter().map(|s| saved_row(look, s));
-        scroll(column::with_children(all).padding([0, 8, 12, 8]).spacing(2)).width(Length::Fill).height(Length::Fill).into()
+        let all = self.saved.iter().map(|s| saved_row(look, s, self.draft_at == Some(s.id)));
+        self.rolling(column::with_children(all).padding([0, 8, 12, 8]).spacing(2).into())
     }
 
     fn outbox_list(&self, look: Look) -> Element<'_, Message> {
@@ -643,7 +725,19 @@ impl App {
     }
 }
 
-fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {
+/// A search to go over to.
+fn chip<'a>(look: Look, label: String, on: bool, text: String) -> Element<'a, Message> {
+    let edge = if on { look.accent } else { look.line };
+    let b =
+        button::custom(small(label).width(Length::Shrink)).padding([4, 10]).class(look.flat(on, look.l)).on_press(Message::FindWith(text));
+    container(b).class(look.framed(Color::TRANSPARENT, look.l, edge, 1.0)).into()
+}
+
+pub fn saved_height(s: &Saved) -> f32 {
+    if s.elsewhere { 96.0 } else { 78.0 }
+}
+
+fn saved_row(look: Look, s: &Saved, at: bool) -> Element<'_, Message> {
     let to = if s.draft.to.trim().is_empty() { tr("(ingen mottagare)", "(no recipient)") } else { s.draft.to.as_str() };
     let subject = if s.draft.subject.trim().is_empty() { tr("(inget ämne)", "(no subject)") } else { s.draft.subject.as_str() };
     let mut body = s.draft.body.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
@@ -663,7 +757,9 @@ fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {
         .push_maybe(s.elsewhere.then(|| small(tr("Påbörjat på en annan enhet", "Begun on another device")).class(color(look.accent_text))))
         .spacing(2)
         .width(Length::Fill);
-    let b = button::custom(c).padding([9, 12]).width(Length::Fill).class(look.flat(false, look.m)).on_press(Message::OpenSaved(s.id));
+    let c = container(c).center_y(Length::Fill);
+    let b = button::custom(c).padding([0, 12]).height(saved_height(s)).width(Length::Fill).class(look.row(at));
+    let b = b.on_press(Message::OpenSaved(s.id));
     let drop =
         icon_button(look, "user-trash-symbolic", tr("Kasta utkastet", "Discard the draft").into(), false, Some(Message::DropSaved(s.id)));
     row::with_capacity(2).push(b).push(drop).align_y(Vertical::Center).into()
@@ -803,6 +899,7 @@ mod tests {
             thread,
             account: 1,
             messages: vec![],
+            hit: None,
             date,
             from: kuvert_core::address::Address::default(),
             people: String::new(),

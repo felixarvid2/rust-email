@@ -48,6 +48,15 @@ pub fn opens(name: &str) -> bool {
     ENDS.contains(&ending(name).as_str())
 }
 
+/// Something to read or write in.
+pub fn document(name: &str) -> bool {
+    const ENDS: [&str; 20] = [
+        "pdf", "txt", "md", "csv", "tsv", "odt", "ods", "odp", "odg", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "pages",
+        "numbers", "key",
+    ];
+    ENDS.contains(&ending(name).as_str())
+}
+
 /// Programs, and files that can start one.
 pub fn risky(name: &str) -> bool {
     const ENDS: [&str; 88] = [
@@ -154,7 +163,15 @@ fn downloads() -> PathBuf {
         .unwrap_or_else(|| home().join("Downloads"))
 }
 
-/// Among the downloads, beside what is there already.
+/// A file on the command line, as a link.
+pub fn link(a: &str) -> Option<String> {
+    if a.starts_with("file://") {
+        return Some(a.into());
+    }
+    let p = Path::new(a).canonicalize().ok().filter(|p| p.is_file())?;
+    url::Url::from_file_path(p).ok().map(String::from)
+}
+
 /// Files that are dropped on the window, as a list of links.
 pub fn dropped(list: &[u8]) -> Vec<PathBuf> {
     let list = String::from_utf8_lossy(list);
@@ -162,6 +179,7 @@ pub fn dropped(list: &[u8]) -> Vec<PathBuf> {
     all.filter_map(|l| url::Url::parse(l).ok().filter(|u| u.scheme() == "file")?.to_file_path().ok()).filter(|p| p.is_file()).collect()
 }
 
+/// Among the downloads, beside what is there already.
 pub fn save(name: &str, data: &[u8]) -> Result<PathBuf, String> {
     save_in(&downloads(), name, data)
 }
@@ -195,6 +213,27 @@ pub fn temporary(name: &str, data: &[u8]) -> Result<PathBuf, String> {
     let dir = base.join("kuvert").join(crate::secrets::hex(&crate::secrets::random::<6>()?));
     crate::config::private_dir(&dir).map_err(|e| e.to_string())?;
     save_in(&dir, name, data)
+}
+
+fn pasted_dir() -> PathBuf {
+    crate::config::data_dir().join("pasted")
+}
+
+/// A picture that was pasted in a draft: it has to be there as long as the
+/// draft is.
+pub fn pasted(name: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let dir = pasted_dir().join(crate::secrets::hex(&crate::secrets::random::<8>()?));
+    crate::config::private_dir(&dir).map_err(|e| e.to_string())?;
+    save_in(&dir, name, data)
+}
+
+/// Those that no draft has any longer; `kept` is asked about each folder.
+pub fn sweep_pasted(kept: impl Fn(&str) -> bool) {
+    for d in std::fs::read_dir(pasted_dir()).into_iter().flatten().flatten() {
+        if !d.file_name().to_str().is_some_and(&kept) {
+            let _ = std::fs::remove_dir_all(d.path());
+        }
+    }
 }
 
 /// What is left of the copies.
@@ -280,7 +319,10 @@ mod tests {
         let link = url::Url::from_file_path(&p).unwrap();
         let list =
             format!("# tre\r\n{link}\r\nhttps://a.example/x\r\nfile:///finns/inte\r\n{}\r\n", url::Url::from_file_path(d.path()).unwrap());
-        assert_eq!(dropped(list.as_bytes()), [p]);
+        assert_eq!(dropped(list.as_bytes()), std::slice::from_ref(&p));
+        // And one from the command line
+        assert_eq!(dropped(super::link(&p.to_string_lossy()).unwrap().as_bytes()), [p.canonicalize().unwrap()]);
+        assert_eq!(super::link("/not/there.eml"), None);
         assert!(dropped(b"\xff\0").is_empty());
     }
 }

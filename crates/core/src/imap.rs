@@ -77,7 +77,11 @@ impl From<async_imap::error::Error> for Fail {
 }
 
 async fn within<T, E: Into<Fail>>(f: impl Future<Output = Result<T, E>>) -> Result<T, Fail> {
-    match tokio::time::timeout(PATIENCE, f).await {
+    within_time(PATIENCE, f).await
+}
+
+async fn within_time<T, E: Into<Fail>>(long: Duration, f: impl Future<Output = Result<T, E>>) -> Result<T, Fail> {
+    match tokio::time::timeout(long, f).await {
         Ok(r) => r.map_err(Into::into),
         Err(_) => Err(away()),
     }
@@ -280,10 +284,10 @@ impl Conn {
     async fn ask_in_parts<T>(&mut self, parts: &[String], mut take: impl FnMut(&Response) -> Option<T>) -> Result<Vec<T>, Fail> {
         let (first, rest) = parts.split_first().ok_or_else(|| Fail::Here("imap".into()))?;
         let id = within(self.session.run_command(first)).await?;
-        let mut rest = rest.iter();
+        let (mut rest, mut patience) = (rest.iter(), PATIENCE);
         let mut v = vec![];
         loop {
-            let r = while_it_comes(&self.come, PATIENCE, self.session.read_response()).await?;
+            let r = while_it_comes(&self.come, patience, self.session.read_response()).await?;
             let r = r.map_err(|_| away())?.ok_or_else(away)?;
             match r.parsed() {
                 Response::Done { tag, status, outcome } if *tag == id => {
@@ -295,7 +299,9 @@ impl Conn {
                 }
                 Response::Continue(_) => {
                     let next = rest.next().ok_or_else(away)?;
-                    within(self.session.run_command_untagged(next)).await?;
+                    // One with files takes its time to send, on a slow line
+                    patience = PATIENCE + Duration::from_secs(next.len() as u64 / 20_000);
+                    within_time(patience, self.session.run_command_untagged(next)).await?;
                 }
                 r => {
                     self.news |= is_news(r);
@@ -417,6 +423,7 @@ impl Conn {
             Some(Arrived {
                 uid: uid_of(a)?,
                 flags: flags(a)?,
+                draft: is_draft(a),
                 header: a.iter().find_map(|x| match x {
                     AttributeValue::BodySection { section: Some(_), data, .. } => Some(data.as_deref().unwrap_or_default().to_vec()),
                     _ => None,
@@ -431,9 +438,10 @@ impl Conn {
         .await
     }
 
-    pub async fn marks(&mut self, set: &str) -> Result<Vec<(u32, Flags)>, Fail> {
+    /// The last says whether it is being written.
+    pub async fn marks(&mut self, set: &str) -> Result<Vec<(u32, Flags, bool)>, Fail> {
         self.ask(&format!("UID FETCH {set} (UID FLAGS)"), |r| match r {
-            Response::Fetch(_, a) => Some((uid_of(a)?, flags(a)?)),
+            Response::Fetch(_, a) => Some((uid_of(a)?, flags(a)?, is_draft(a))),
             _ => None,
         })
         .await
@@ -472,26 +480,49 @@ impl Conn {
         Ok(self.search(&[format!("HEADER MESSAGE-ID \"<{message_id}>\"")]).await?.first().copied())
     }
 
-    pub async fn mark(&mut self, uid: u32, star: bool, on: bool) -> Result<(), Fail> {
-        let (sign, flag) = (if on { '+' } else { '-' }, if star { "\\Flagged" } else { "\\Seen" });
-        self.tell(&format!("UID STORE {uid} {sign}FLAGS.SILENT ({flag})")).await
+    /// Puts one among the drafts. Gives its number, if the server has kept its
+    /// name so that it can be found again.
+    pub async fn put_draft(&mut self, folder: &str, raw: &[u8], message_id: &str) -> Result<Option<u32>, Fail> {
+        let raw = std::str::from_utf8(raw).map_err(|e| Fail::Here(e.to_string()))?;
+        let first = format!("APPEND {} (\\Draft \\Seen) {{{}}}", quoted(folder)?, raw.len());
+        self.select(folder).await?;
+        let next = self.selected.as_ref().map_or(0, |s| s.next);
+        self.ask_in_parts(&[first, raw.into()], |_| None::<()>).await?;
+        self.select(folder).await?;
+        let uid = self.find(message_id).await?;
+        if uid.is_none() && next > 0 {
+            // It is not to be left there, when the next one would not take
+            // its place
+            let mut new = self.search(&[format!("UID {next}:*")]).await?;
+            new.retain(|u| *u >= next);
+            if let [one] = new[..] {
+                self.delete(&one.to_string()).await?;
+            }
+        }
+        Ok(uid)
     }
 
-    pub async fn move_to(&mut self, uid: u32, folder: &str) -> Result<(), Fail> {
+    /// `uids`: one, or a set of them.
+    pub async fn mark(&mut self, uids: &str, star: bool, on: bool) -> Result<(), Fail> {
+        let (sign, flag) = (if on { '+' } else { '-' }, if star { "\\Flagged" } else { "\\Seen" });
+        self.tell(&format!("UID STORE {uids} {sign}FLAGS.SILENT ({flag})")).await
+    }
+
+    pub async fn move_to(&mut self, uids: &str, folder: &str) -> Result<(), Fail> {
         let folder = quoted(folder)?;
         if self.can_move {
-            return self.tell(&format!("UID MOVE {uid} {folder}")).await;
+            return self.tell(&format!("UID MOVE {uids} {folder}")).await;
         }
-        self.tell(&format!("UID COPY {uid} {folder}")).await?;
-        self.delete(uid).await
+        self.tell(&format!("UID COPY {uids} {folder}")).await?;
+        self.delete(uids).await
     }
 
-    /// Only this one. Without UIDPLUS it is only marked: EXPUNGE alone would
+    /// Only these. Without UIDPLUS it is only marked: EXPUNGE alone would
     /// take others that some other program has marked.
-    pub async fn delete(&mut self, uid: u32) -> Result<(), Fail> {
-        self.tell(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)")).await?;
+    pub async fn delete(&mut self, uids: &str) -> Result<(), Fail> {
+        self.tell(&format!("UID STORE {uids} +FLAGS.SILENT (\\Deleted)")).await?;
         if self.can_expunge {
-            self.tell(&format!("UID EXPUNGE {uid}")).await?;
+            self.tell(&format!("UID EXPUNGE {uids}")).await?;
         }
         Ok(())
     }
@@ -669,6 +700,10 @@ fn flags(a: &[AttributeValue]) -> Option<Flags> {
     let f = a.iter().find_map(|x| if let AttributeValue::Flags(f) = x { Some(f) } else { None })?;
     let has = |n: &str| f.iter().any(|x| x.eq_ignore_ascii_case(n));
     Some(Flags { seen: has("\\Seen"), starred: has("\\Flagged"), answered: has("\\Answered") })
+}
+
+fn is_draft(a: &[AttributeValue]) -> bool {
+    a.iter().any(|x| matches!(x, AttributeValue::Flags(f) if f.iter().any(|x| x.eq_ignore_ascii_case("\\Draft"))))
 }
 
 fn by_name(title: &str) -> Role {

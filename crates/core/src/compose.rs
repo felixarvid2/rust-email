@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
-use lettre::message::header::ContentType;
-use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
+use lettre::message::header::{ContentTransferEncoding, ContentType};
+use lettre::message::{Attachment, Body, Mailbox, MultiPart, SinglePart};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,8 @@ use crate::{files, html, links, secrets, sv, tr, when};
 
 /// What both providers take, before it grows by a third on the way.
 pub const MAX_FILES: u64 = 20_000_000;
+/// A draft goes to the server again each time that it has been changed.
+const MOST_IN_DRAFT: u64 = 6_000_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -25,6 +27,14 @@ pub enum Kind {
     Reply,
     ReplyAll,
     Forward,
+}
+
+pub fn forwarded(subject: &str) -> String {
+    if is_forward(subject) { subject.to_string() } else { format!("Fwd: {subject}") }
+}
+
+pub fn is_forward(subject: &str) -> bool {
+    FWD.is_match(subject)
 }
 
 /// As it stands while it is written.
@@ -46,6 +56,9 @@ pub struct Draft {
     /// Who wrote what is answered, and when.
     pub quote_head: String,
     pub quote: String,
+    /// The same with its tables, links and pictures, for those that can show
+    /// it. The pictures are among the files.
+    pub quote_html: String,
     pub files: Vec<PathBuf>,
     /// The message that is answered: its id, and those before it.
     pub answers: String,
@@ -65,6 +78,9 @@ pub struct Draft {
     /// Which one on the server it goes on from, by the store's name for it.
     /// That one goes to the trash when this is sent or thrown away.
     pub copy: String,
+    /// The id of what Kuvert has put among the drafts on the server for this
+    /// one. That goes for good when there is a newer, or when this is sent.
+    pub mine: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +106,7 @@ impl Draft {
         let mine = |a: &Address| own.iter().any(|o| a.is(o));
         let mut d = Self { kind, ..Self::default() };
         if kind == Kind::Forward {
-            d.subject = if FWD.is_match(&h.subject) { h.subject.clone() } else { format!("Fwd: {}", h.subject) };
+            d.subject = forwarded(&h.subject);
             let mut s = format!(
                 "---------- {} ----------\n{}: {}\n{}: {}\n{}: {}\n{}: {}",
                 tr("Vidarebefordrat mejl", "Forwarded message"),
@@ -179,6 +195,13 @@ impl Draft {
             )
             .into());
         }
+        if body.broken {
+            return Err(tr(
+                "Kuvert klarar inte att läsa utkastet. Fortsätt på det där det skrevs.",
+                "Kuvert is not able to read the draft. Go on with it where it was written.",
+            )
+            .into());
+        }
         if body.page.cut {
             return Err(tr(
                 "Utkastet är för långt för Kuvert. Fortsätt på det där det skrevs.",
@@ -189,7 +212,9 @@ impl Draft {
         let mut refs = h.refs;
         let answers = refs.pop().unwrap_or_default();
         let [to, cc, bcc] = crate::message::addressed(raw);
-        let (words, escaped) = written(&body.page, body.has_html);
+        let mut page = body.page;
+        let (quote_head, quoted) = take_quote(&mut page).unwrap_or_default();
+        let (words, escaped) = written(&page, body.has_html);
         Ok(Self {
             kind: if answers.is_empty() { Kind::New } else { Kind::Reply },
             to,
@@ -198,6 +223,9 @@ impl Draft {
             subject: h.subject,
             body: words,
             escaped,
+            quote_head,
+            quote: quoted.words(false, true),
+            quote_html: if body.has_html { quoted.for_letter(|_| None).unwrap_or_default() } else { String::new() },
             answers,
             refs,
             copy: copy.into(),
@@ -272,9 +300,26 @@ impl Draft {
     }
 
     pub fn build(&self, from: &Address) -> Result<Built, String> {
-        if let Some(p) = self.problem() {
-            return Err(p);
+        match self.problem() {
+            Some(p) => Err(p),
+            None => self.assemble(from, false),
         }
+    }
+
+    /// As it is so far, for the drafts on the server: without the addresses
+    /// that are only half written, and with those that are hidden. None when
+    /// its files are too large to go there again and again.
+    pub fn unfinished(&self, from: &Address) -> Result<Option<Built>, String> {
+        let size: u64 = self.files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        if size > MOST_IN_DRAFT {
+            return Ok(None);
+        }
+        let whole = |s: &str| write_list(&parse_list(s).into_iter().filter(|a| valid(&a.email)).collect::<Vec<_>>());
+        let d = Self { to: whole(&self.to), cc: whole(&self.cc), bcc: whole(&self.bcc), calendar: String::new(), ..self.clone() };
+        d.assemble(from, true).map(Some)
+    }
+
+    fn assemble(&self, from: &Address, draft: bool) -> Result<Built, String> {
         // Not the computer's name, which the usual programs give away
         let message_id = format!("{}@{}", secrets::hex(&secrets::random::<16>()?), from.domain());
         let mailbox = |a: &Address| -> Result<Mailbox, String> {
@@ -289,6 +334,12 @@ impl Draft {
         }
         for a in &cc {
             m = m.cc(mailbox(a)?);
+        }
+        if draft {
+            m = m.keep_bcc();
+            for a in &bcc {
+                m = m.bcc(mailbox(a)?);
+            }
         }
         m = m.message_id(Some(format!("<{message_id}>")));
         if !self.answers.is_empty() {
@@ -308,7 +359,7 @@ impl Draft {
             }
         }
         // Without this lettre refuses a message with only hidden recipients
-        let envelope = envelope(&from.email, &recipients)?;
+        let envelope = envelope(&from.email, if draft { std::slice::from_ref(&from.email) } else { &recipients })?;
         m = m.envelope(envelope);
         let mut words = MultiPart::alternative().singlepart(SinglePart::plain(self.plain())).singlepart(SinglePart::html(self.html()));
         if !self.calendar.is_empty() {
@@ -316,7 +367,8 @@ impl Draft {
             words = words.singlepart(SinglePart::builder().header(kind).body(self.calendar.clone()));
         }
         let mut size = 0;
-        let mut attached = vec![];
+        let (mut attached, mut within) = (vec![], vec![]);
+        let seen = self.seen();
         for p in &self.files {
             let shown = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let explain = |e: std::io::Error| format!("{shown}: {e}");
@@ -333,8 +385,25 @@ impl Draft {
                     format!("The attachments are too large. Together they can be at most {max}.")
                 });
             }
-            let kind = ContentType::parse(files::mime(&shown)).map_err(|e| e.to_string())?;
-            attached.push(Attachment::new(files::safe_name(&shown)).body(std::fs::read(p).map_err(explain)?, kind));
+            let data = std::fs::read(p).map_err(explain)?;
+            if let Some((name, _)) = seen.iter().find(|(_, s)| *s == p) {
+                let kind = ContentType::parse(files::mime(&shown)).map_err(|e| e.to_string())?;
+                within.push(Attachment::new_inline_with_name(name.clone(), files::safe_name(&shown)).body(data, kind));
+                continue;
+            }
+            // A message in a message may only be sent as it is
+            let whole = |l: &[u8]| l.len() < 990 && l.ends_with(b"\r\n") && !l[..l.len() - 2].iter().any(|b| b"\r\0".contains(b));
+            let plain = || data.is_ascii() && data.split_inclusive(|b| *b == b'\n').all(whole);
+            let a = Attachment::new(files::safe_name(&shown));
+            attached.push(if shown.to_lowercase().ends_with(".eml") && plain() {
+                let kind = ContentType::parse("message/rfc822").map_err(|e| e.to_string())?;
+                a.body(Body::dangerous_pre_encoded(data, ContentTransferEncoding::SevenBit), kind)
+            } else {
+                a.body(data, ContentType::parse(files::mime(&shown)).map_err(|e| e.to_string())?)
+            });
+        }
+        if !within.is_empty() {
+            words = within.into_iter().fold(MultiPart::related().multipart(words), MultiPart::singlepart);
         }
         let message = if attached.is_empty() {
             m.multipart(words)
@@ -342,6 +411,12 @@ impl Draft {
             m.multipart(attached.into_iter().fold(MultiPart::mixed().multipart(words), MultiPart::singlepart))
         };
         Ok(Built { raw: message.map_err(|e| e.to_string())?.formatted(), message_id, recipients })
+    }
+
+    /// The file that a picture in what is sent on is in, as long as it is there.
+    fn seen(&self) -> Vec<(String, &PathBuf)> {
+        let all = self.carried.iter().filter(|(p, ..)| self.files.contains(p));
+        all.map(|(p, _, i)| (picture(*i), p)).filter(|(name, _)| self.quote_html.contains(&format!("\"cid:{name}\""))).collect()
     }
 
     fn plain(&self) -> String {
@@ -379,11 +454,24 @@ impl Draft {
             } else {
                 "margin:8px 0 0;border-left:2px solid #c0c0c0;padding-left:12px;color:#555"
             };
-            s.push_str(&format!("<blockquote class=\"gmail_quote\" style=\"{style}\">{}</blockquote></div>", lines(&self.quote)));
+            static PICTURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<img src="cid:([^"]*)"[^>]*>"#).expect("a rule"));
+            let there = self.seen();
+            // Without those that the user has taken away
+            let seen = |c: &regex::Captures| if there.iter().any(|(n, _)| *n == c[1]) { c[0].to_string() } else { String::new() };
+            let quote =
+                if self.quote_html.is_empty() { lines(&self.quote) } else { PICTURE.replace_all(&self.quote_html, seen).into_owned() };
+            // What is sent on is as it was, and not somebody's quote
+            let what = if self.kind == Kind::Forward { "div" } else { "blockquote" };
+            s.push_str(&format!("<{what} class=\"gmail_quote\" style=\"{style}\">{quote}</{what}></div>"));
         }
         s.push_str("</body></html>");
         s
     }
+}
+
+/// What a picture that is sent on is called within the message.
+pub fn picture(index: usize) -> String {
+    format!("p{index}@kuvert")
 }
 
 pub fn envelope(from: &str, to: &[String]) -> Result<lettre::address::Envelope, String> {
@@ -394,6 +482,40 @@ pub fn envelope(from: &str, to: &[String]) -> Result<lettre::address::Envelope, 
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// What is answered, if it is all that stands last: it is not written on, and
+/// keeps its tables and links. First who wrote it.
+fn take_quote(p: &mut html::Page) -> Option<(String, html::Page)> {
+    let from = p.quoted?;
+    let mut rest = p.blocks.get(from + 1..).filter(|r| !r.is_empty())?.to_vec();
+    for b in &mut rest {
+        if let html::Block::Text { quote, .. } = b {
+            *quote = quote.checked_sub(1)?;
+        }
+    }
+    let html::Block::Text { quote: 0, kind: html::Kind::Text, spans } = &p.blocks[from] else { return None };
+    let words: String = spans.iter().map(|s| s.text.as_str()).collect();
+    // What stands above it in the same paragraph is the user's own
+    let mut own = html::who_wrote(&words)?;
+    let head = words[own..].trim().to_string();
+    let mut above = vec![];
+    for s in spans {
+        let n = own.min(s.text.len());
+        own -= n;
+        above.push(html::Span { text: s.text[..n].into(), ..s.clone() });
+    }
+    above.retain(|s| !s.text.is_empty());
+    p.blocks.truncate(from);
+    if above.iter().any(|s| !s.text.trim().is_empty()) {
+        if let Some(l) = above.last_mut() {
+            l.text = l.text.trim_end().into();
+        }
+        above.retain(|s| !s.text.is_empty());
+        p.blocks.push(html::Block::Text { spans: above, kind: html::Kind::Text, quote: 0 });
+    }
+    p.quoted = None;
+    Some((head, html::Page { blocks: rest, ..html::Page::default() }))
 }
 
 /// The words of a page to write on, and whether some are escaped: with no
@@ -437,10 +559,157 @@ fn markdown(s: &str, escaped: bool) -> String {
     if escaped { out } else { out.replace(SLASH, "\\") }
 }
 
+/// What Enter does in a list.
+#[derive(Debug, PartialEq)]
+pub enum Enter {
+    /// The next line begins with this.
+    Next(String),
+    /// Nothing was written after the sign: the list ends, and it goes away.
+    End,
+    /// It is no list.
+    No,
+}
+
+/// `line` as it is before the cursor, and what is after it.
+pub fn enter(line: &str, after: &str) -> Enter {
+    let words = line.trim_start_matches(' ');
+    let deep = &line[..line.len() - words.len()];
+    let Some((sign, rest)) = words.split_once(' ') else { return Enter::No };
+    let next = match sign {
+        "-" | "*" | "•" => sign.to_string(),
+        _ => {
+            let end = sign.chars().last().filter(|c| matches!(c, '.' | ')'));
+            let Some(n) = end.and_then(|e| sign.strip_suffix(e)).filter(|n| n.len() < 4).and_then(|n| n.parse::<u32>().ok()) else {
+                return Enter::No;
+            };
+            format!("{}{}", n + 1, end.unwrap_or('.'))
+        }
+    };
+    if !rest.trim().is_empty() {
+        Enter::Next(format!("{deep}{next} "))
+    } else if after.trim().is_empty() {
+        Enter::End
+    } else {
+        Enter::No
+    }
+}
+
+/// Words that are to lead to an address.
+pub fn link(words: &str, to: &str) -> Option<String> {
+    let to = to.trim();
+    let one = !words.trim().is_empty() && !words.contains(['\n', '[', ']']) && Url::parse(words.trim()).is_err();
+    let fits = (to.starts_with("https://") || to.starts_with("http://")) && !to.contains(char::is_whitespace) && Url::parse(to).is_ok();
+    (one && fits).then(|| format!("[{words}]({})", to.replace('(', "%28").replace(')', "%29")))
+}
+
+/// How a letter in what is written will look: bits, for each byte of a line.
+pub mod shape {
+    pub const BOLD: u8 = 1;
+    pub const ITALIC: u8 = 2;
+    pub const LINK: u8 = 4;
+    /// A sign that says how to write the others, and is not seen itself.
+    pub const SIGN: u8 = 8;
+    pub const WRONG: u8 = 16;
+}
+
+pub fn shapes(line: &str, escaped: bool) -> Vec<u8> {
+    let mut v = vec![0; line.len()];
+    if !line.contains(['*', '_', '#', '[', '~']) {
+        return v;
+    }
+    // As in markdown() above, but each letter stays where it is
+    let plain = if escaped { line.to_string() } else { line.replace('\\', "\u{1}") };
+    let mut set = |r: std::ops::Range<usize>, bit: u8| v[r].iter_mut().for_each(|b| *b |= bit);
+    for (e, r) in Parser::new_ext(&plain, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
+        let Event::Start(tag) = e else { continue };
+        let (bit, first, last) = match tag {
+            Tag::Strong => (shape::BOLD, 2, 2),
+            Tag::Emphasis => (shape::ITALIC, 1, 1),
+            Tag::Strikethrough => {
+                (0, if plain[r.clone()].starts_with("~~") { 2 } else { 1 }, if plain[r.clone()].ends_with("~~") { 2 } else { 1 })
+            }
+            Tag::Heading { .. } => {
+                let signs = plain[r.clone()].bytes().take_while(|b| *b == b'#').count();
+                (shape::BOLD, signs, 0)
+            }
+            Tag::Link { ref dest_url, .. } if links::allowed(dest_url).is_some() => {
+                let Some(end) = plain[r.clone()].rfind("](") else { continue };
+                (shape::LINK, 1, r.len() - end)
+            }
+            _ => continue,
+        };
+        if first + last > r.len() {
+            continue;
+        }
+        set(r.start + first..r.end - last, bit);
+        set(r.start..r.start + first, shape::SIGN);
+        set(r.end - last..r.end, shape::SIGN);
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::message;
+
+    /// Each letter as what it is: b, i, l, s for a sign, and . for the rest.
+    fn shaped(line: &str) -> String {
+        let letter = |b: u8| match b {
+            0 => '.',
+            _ if b & shape::SIGN != 0 => 's',
+            _ if b & shape::LINK != 0 => 'l',
+            3 => 'x',
+            shape::BOLD => 'b',
+            shape::ITALIC => 'i',
+            _ => '?',
+        };
+        shapes(line, false).into_iter().map(letter).collect()
+    }
+
+    #[test]
+    fn lists_go_on() {
+        let next = |s: &str| Enter::Next(s.into());
+        assert_eq!(enter("- ett", ""), next("- "));
+        assert_eq!(enter("  * ett", " två"), next("  * "));
+        assert_eq!(enter("9. nio", ""), next("10. "));
+        assert_eq!(enter("1) ett", ""), next("2) "));
+        assert_eq!(enter("- ", " "), Enter::End);
+        for no in ["", "hej", "-", "- ".trim(), "2026. Det", "a. b", "-5 grader", "1.5 liter"] {
+            assert_eq!(enter(no, ""), Enter::No, "{no}");
+        }
+        assert_eq!(enter("- ", "ord"), Enter::No);
+    }
+
+    #[test]
+    fn words_that_lead_somewhere() {
+        assert_eq!(link("vår sida", " https://a.se/b_(c) ").as_deref(), Some("[vår sida](https://a.se/b_%28c%29)"));
+        for (words, to) in [
+            ("", "https://a.se"),
+            ("a\nb", "https://a.se"),
+            ("a", "javascript:x"),
+            ("a", "https://a.se och"),
+            ("https://b.se", "https://a.se"),
+        ] {
+            assert_eq!(link(words, to), None);
+        }
+    }
+
+    #[test]
+    fn how_letters_look() {
+        assert_eq!(shaped("a **bc** d"), "..ssbbss..");
+        assert_eq!(shaped("*a **b** c*"), "siissxssiis");
+        assert_eq!(shaped("- _a_ 2*3*4"), "..sis..sis.");
+        assert_eq!(shaped("# Ett"), "sbbbb");
+        assert_eq!(shaped("[a](https://b.se)"), "sl".to_string() + &"s".repeat(15));
+        assert_eq!(shaped("[a](javascript:b)"), ".".repeat(17));
+        // A backslash is only that
+        assert_eq!(shaped("a\\*b* * c"), "..sis....");
+        for s in ["å*ö*", "**", "****", "*", "[](", "[](http://a)", "~a~~", "~~å~~", "#", "**å", "\\", "* * *"] {
+            assert_eq!(shapes(s, false).len(), s.len());
+            shapes(s, true);
+        }
+    }
 
     fn me() -> Address {
         Address::new("Felix Öberg", "jag@exempel.se")
@@ -512,6 +781,35 @@ mod tests {
     }
 
     #[test]
+    fn sent_on_with_its_tables_and_pictures() {
+        let dir = std::env::temp_dir().join(format!("kuvert-on-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [hus, pdf] = ["hus.png", "avtal.pdf"].map(|n| dir.join(n));
+        std::fs::write(&hus, b"\x89PNG").unwrap();
+        std::fs::write(&pdf, "x").unwrap();
+        let page = html::from_html(
+            "<table><tr><td>Kaffe</td><td>45 kr</td></tr></table><p><a href='https://a.example/x'>Mer</a></p><img src='cid:q'>",
+        );
+        let mut d = Draft::answer(Kind::Forward, &head(), &page.words(false, true), &[]);
+        (d.to, d.body) = ("bo@b.se".into(), "Se här".into());
+        d.quote_html = page.for_letter(|_| Some(format!("cid:{}", picture(3)))).unwrap();
+        d.files = vec![pdf.clone(), hus.clone()];
+        d.carried = vec![(hus, 7, 3), (pdf, 7, 1)];
+        let got = |d: &Draft| message::body(&d.build(&me()).unwrap().raw);
+        let b = got(&d);
+        assert_eq!(b.pictures, [("p3@kuvert".to_string(), b"\x89PNG".to_vec())]);
+        let files: Vec<_> = b.attachments.iter().map(|a| (a.name.as_str(), a.inline)).collect();
+        assert_eq!(files, [("hus.png", true), ("avtal.pdf", false)]);
+        assert!(b.page.links().iter().any(|l| l.0 == "https://a.example/x"));
+        assert!(b.page.blocks.iter().any(|b| matches!(b, html::Block::Text { kind: html::Kind::Row(_), quote: 0, .. })), "{:?}", b.page);
+        // A picture that is taken away is in neither place
+        d.files.pop();
+        let b = got(&d);
+        assert!(b.pictures.is_empty() && b.attachments.len() == 1 && !d.html().contains("<img"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn leaving_a_list() {
         let d = Draft::leave("mailto:bort@lista.se,b@c.se?cc=chef@d.se&bcc=x@y.se&subject=Jag%20slutar&body=signoff%20x%0D%0AMer%20text")
             .unwrap();
@@ -550,6 +848,32 @@ mod tests {
     }
 
     #[test]
+    fn a_message_in_a_message() {
+        let send = |inner: &[u8]| {
+            let p = files::temporary("Hej: du.eml", inner).unwrap();
+            let d = Draft { to: "bo@b.se".into(), files: vec![p.clone()], ..Draft::default() };
+            let b = d.build(&me()).unwrap();
+            std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+            let body = crate::message::body(&b.raw);
+            let raw = crate::message::attachment(&b.raw, body.attachments[0].index).unwrap();
+            let same = crate::message::head(&raw).subject;
+            let s = String::from_utf8_lossy(&b.raw).into_owned();
+            let kind = s.split("message/rfc822").nth(1).map(|s| s.split("\r\n\r\n").next().unwrap().to_string());
+            assert!(kind.as_ref().is_none_or(|k| k.contains("Content-Transfer-Encoding: 7bit")), "{kind:?}");
+            (kind.is_some(), body.attachments.len(), same)
+        };
+        let long = format!("X-Long: {}\r\n", "a ".repeat(200));
+        let plain = [long.as_bytes(), b"From: a@b.se\r\nSubject: Hej\r\nMIME-Version: 1.0\r\n\r\nText\r\n"].concat();
+        assert_eq!(send(&plain), (true, 1, "Hej".to_string()));
+        // That kind may not be sent in another form than it has
+        assert_eq!(send("From: a@b.se\r\nSubject: Hej\r\n\r\nPå ön\r\n".as_bytes()), (false, 1, "Hej".to_string()));
+        let whole = |raw: &[u8]| crate::message::attachment(raw, crate::message::WHOLE).unwrap();
+        assert_eq!(whole(&plain), plain);
+        let secret = b"BCC: x@y.se,\r\n\tz@y.se\r\nTo: bo@b.se\r\nresent-bcc: q@y.se\r\n\r\nBcc: i texten\r\n";
+        assert_eq!(whole(secret), b"To: bo@b.se\r\n\r\nBcc: i texten\r\n");
+    }
+
+    #[test]
     fn gone_on_with_from_another_program() {
         let html = "To: bo@b.se, Eva, Kalle <kalle@c.se>\r\nSubject: Avtal\r\nContent-Type: text/html\r\n\r\n<h2>Hej</h2><p>Läs <a href=\"https://docs.example.com/d/a(b)\">avtalet</a> <b>nu </b>och <i>noga</i>.</p><ul><li>ett</ul><p><a href=\"https://a.example/\">https://a.example</a></p>";
         let d = Draft::from_server(html.as_bytes(), "x").unwrap();
@@ -581,6 +905,59 @@ mod tests {
             }
             assert_eq!(sent.contains("href=\"https://a.se/x\""), page.contains("href"), "{sent}");
         }
+        // What is answered is not among what is written, and stays as it is
+        let old =
+            "<table><tr><td>Kaffe</td><td>45 kr</td></tr></table><p><a href='https://a.se/x'>Mer</a></p><hr><blockquote>Förr</blockquote>";
+        let answer = format!(
+            "<div>Hej <b>du</b></div><br><div class=gmail_quote><div class=gmail_attr>Den 1 jan skrev Eva &lt;eva@b.se&gt;:<br></div><blockquote class=gmail_quote style='margin:0'>{old}</blockquote></div>"
+        );
+        let raw = |h: &str| format!("Subject: Re: x\r\nIn-Reply-To: <1@b.se>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{h}");
+        let d = Draft::from_server(raw(&answer).as_bytes(), "x").unwrap();
+        assert_eq!((d.body.as_str(), d.quote_head.as_str(), d.kind), ("Hej **du**", "Den 1 jan skrev Eva <eva@b.se>:", Kind::Reply));
+        assert!(
+            d.quote.starts_with("Kaffe  ·  45 kr") && d.quote_html.contains("<table") && d.quote_html.contains("https://a.se/x"),
+            "{d:?}"
+        );
+        // And again, from what is sent
+        let e = Draft::from_server(raw(&d.html()).as_bytes(), "x").unwrap();
+        assert_eq!((&e.body, &e.quote_head, &e.quote), (&d.body, &d.quote_head, &d.quote));
+        let d = Draft::from_server("Subject: Re: x\r\n\r\nHej\r\n\r\nOn 1 Jan Eva wrote:\r\n> Ett\r\n> två\r\n".as_bytes(), "x").unwrap();
+        assert!(d.body == "Hej" && d.quote == "Ett\ntvå" && d.quote_html.is_empty() && d.plain().ends_with("> Ett\n> två\n"), "{d:?}");
+        // The user's own words just above
+        let d = Draft::from_server(
+            "Subject: Re: x\r\n\r\nHej Anna!\r\n\r\nJag kommer.\r\nDen 1 maj 2026 skrev Anna:\r\n> Kommer du?".as_bytes(),
+            "x",
+        )
+        .unwrap();
+        assert_eq!(
+            (d.body.as_str(), d.quote_head.as_str(), d.quote.as_str()),
+            ("Hej Anna!\n\nJag kommer.", "Den 1 maj 2026 skrev Anna:", "Kommer du?")
+        );
+        let d = Draft::from_server(
+            raw("<p>Hej!</p><div>Jag <b>kommer</b>.<br>Den 1 maj 2026 skrev Anna:</div><blockquote>Kommer du?</blockquote>").as_bytes(),
+            "x",
+        )
+        .unwrap();
+        assert_eq!(
+            (d.body.as_str(), d.quote_head.as_str(), d.quote.as_str()),
+            ("Hej!\n\nJag **kommer**.", "Den 1 maj 2026 skrev Anna:", "Kommer du?")
+        );
+        let d = Draft::from_server(
+            raw("<p>Hej</p><div class=gmail_quote>Mina ord utan rubrik<blockquote>Kommer du?</blockquote></div>").as_bytes(),
+            "x",
+        )
+        .unwrap();
+        assert!(d.quote.is_empty() && d.body.contains("Mina ord"), "{d:?}");
+        for own in [
+            "Den 3 maj skrev jag så här till dig och du har inte svarat",
+            "Den 3 maj kommer jag.<br>Tor 1 jan 2026 10:00 Eva Long<br>skrev:",
+        ] {
+            let d = Draft::from_server(raw(&format!("<p>Hej</p><p>{own}</p><blockquote>Kommer du?</blockquote>")).as_bytes(), "x").unwrap();
+            assert!(d.quote.is_empty() && d.body.contains("Den 3 maj"), "{d:?}");
+        }
+        // Written after it, or between: all of it is written on
+        let d = Draft::from_server(raw(&format!("{answer}<p>Efteråt</p>")).as_bytes(), "x").unwrap();
+        assert!(d.quote.is_empty() && d.body.contains("Efteråt") && d.body.contains("Kaffe"), "{d:?}");
         // The links stay, also when it does not come out quite the same
         let nested = "<ol><li>ett<ol><li><a href=\"https://a.se/x\">två</a></li></ol></li><li>tre</li></ol>";
         let d = Draft::from_server(format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{nested}").as_bytes(), "x").unwrap();

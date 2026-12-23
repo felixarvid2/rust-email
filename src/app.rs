@@ -15,18 +15,20 @@ use cosmic::widget::{Id, text_input};
 use cosmic::{Application, Element};
 use kuvert_core::config::Config;
 use kuvert_core::engine::{Command, Event, State};
-use kuvert_core::message::Category;
+use kuvert_core::message::{self, Auth, Category};
 use kuvert_core::query::Query;
-use kuvert_core::store::{self, Account, Counts, Filter, Folder, Op, Outgoing, Role, Row, Saved, View};
-use kuvert_core::{compose, mails, sv, tr, when};
+use kuvert_core::store::{self, Account, Counts, Filter, Folder, Op, Opened, Outgoing, Role, Row, Saved, View};
+use kuvert_core::{codes, compose, mails, sv, tr, trust, when};
 
 use crate::cmd::Cmd;
 use crate::dialogs::{Always, Dialog, DialogMessage};
+use crate::filed::FilesMessage;
 use crate::login::{LoginMessage, LoginPage};
 use crate::palette::{Palette, PaletteMessage};
 use crate::panel::{Panel, PanelMessage};
 use crate::post::{Job, Parcel, Post};
 use crate::reader::{Conversation, ReadLetter, ReaderMessage};
+use crate::seek::{Seek, SeekMessage};
 use crate::view::Spot;
 use crate::write::{WriteMessage, Writing};
 use crate::{notify, view};
@@ -37,6 +39,8 @@ pub type Task = cosmic::app::Task<Message>;
 /// before the server hears of it.
 pub const PATIENCE: i64 = 6;
 const PAGE: usize = 60;
+/// When all are chosen.
+const MANY: usize = 5000;
 /// The window, at first and at the least.
 pub const SIZE: (f32, f32) = (1280.0, 820.0);
 pub const LEAST: (f32, f32) = (420.0, 360.0);
@@ -45,7 +49,7 @@ pub const QUIT: &str = "quit";
 
 #[derive(Debug, Clone, Default)]
 pub struct Flags {
-    /// A mailto address, or QUIT.
+    /// A mailto address, a file, or QUIT.
     pub args: Vec<String>,
     /// Without a window.
     pub hidden: bool,
@@ -65,6 +69,8 @@ pub enum Place {
     Mail(View),
     Drafts,
     Outbox,
+    /// All the files that came with the mail.
+    Files,
 }
 
 pub const INBOX: Place = Place::Mail(View::Role(Role::Inbox));
@@ -73,25 +79,29 @@ pub const INBOX: Place = Place::Mail(View::Role(Role::Inbox));
 #[derive(Debug, Clone, Default)]
 pub struct Fresh {
     turn: u64,
+    /// How many there could be.
+    limit: usize,
     accounts: Vec<Account>,
     folders: Vec<Folder>,
     counts: Counts,
     rows: Vec<Row>,
     saved: Vec<Saved>,
     outbox: Vec<Outgoing>,
+    searches: Vec<store::Template>,
+    files: Vec<store::Filed>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Nothing,
-    Ready(Parcel<Post>, bool),
+    Ready(Parcel<Post>, Opened),
     Locked(String),
     TryAgain,
     Engine(Event),
     Added(Result<i64, String>),
     Removed(Result<(), String>),
     Fresh(Result<Arc<Fresh>, String>),
-    Read(i64, Result<Vec<ReadLetter>, String>),
+    Read(i64, Result<(usize, Vec<ReadLetter>), String>),
     Do(Cmd),
     /// For one line in the list, whatever is chosen.
     DoTo(Cmd, i64),
@@ -106,6 +116,12 @@ pub enum Message {
     Open(i64),
     Choose(i64),
     ChooseNone,
+    /// All in the trash, or among the spam, is to be deleted.
+    Empty,
+    /// All of it has come from the server, or that takes too long.
+    /// `EmptyNow` with the number of the toast that says that it waits.
+    EmptyNow(u64),
+    Emptying(Result<(Vec<i64>, Vec<i64>, bool), String>),
     /// A line in the list is dragged, to one of the places in the sidebar.
     Drag(i64),
     DragOver(Spot, bool),
@@ -119,6 +135,24 @@ pub enum Message {
     TakeBack(i64),
     SendNow(i64),
     Find(String),
+    /// The same, and the user goes on writing there.
+    FindWith(String),
+    /// For what was written then.
+    FindPeople(String, Vec<kuvert_core::address::Address>),
+    Seek(SeekMessage),
+    Files(FilesMessage),
+    /// Somebody that there is mail from: who, and what is known.
+    Who(kuvert_core::address::Address),
+    Person(Box<Result<store::Person, String>>),
+    Loose(Result<crate::loose::Found, String>),
+    /// A conversation, from a dialog.
+    GoTo(i64),
+    /// Goes on with the draft that was left.
+    Resume,
+    Unpark,
+    /// Asks what the search is to be called.
+    KeepSearch,
+    DropSearch(i64),
     FindSubmit,
     FindClose,
     Moved {
@@ -141,7 +175,8 @@ pub enum Message {
     HideToast(u64),
     UndoToast,
     Tick,
-    New(Vec<store::Message>),
+    /// With what they say.
+    New(Vec<(store::Message, String)>),
     Show(Option<String>),
     /// Read, and maybe archived, from what the desktop showed.
     Handled(i64, i64, bool),
@@ -185,6 +220,16 @@ pub enum Overlay {
 }
 
 /// What just happened, in a few words at the bottom of the window.
+/// The user wants to empty a folder, and what is in it is not known yet.
+#[derive(Debug)]
+struct Emptying {
+    toast: u64,
+    place: Place,
+    all: Vec<(i64, i64)>,
+    /// Those that are waited for.
+    left: Vec<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Toast {
     pub id: u64,
@@ -202,6 +247,8 @@ pub enum Undo {
     Send(i64, Vec<(i64, Op)>),
     Snooze(Vec<i64>),
     Block(String, Vec<(i64, Op)>),
+    /// Only the last newsletter from there was to be kept.
+    OnlyLast(String, Vec<(i64, Op)>),
     /// A sender whose mail always goes to a folder.
     Rule(i64, String, Option<i64>, Vec<(i64, Op)>),
     Mute(Vec<i64>, Vec<(i64, Op)>),
@@ -210,6 +257,19 @@ pub enum Undo {
     Tidied(crate::panel::Tidied),
     /// Which draft, and its subject and text before the agent changed it.
     Draft(u64, String, String),
+    /// A word that was said to be right.
+    Learn(String),
+    /// The name of a kept search, and what is looked for.
+    Search(String, String),
+}
+
+/// A draft that was put away: which, what it is about, and the line and
+/// column where the user was.
+#[derive(Clone)]
+pub struct Left {
+    pub id: i64,
+    pub about: String,
+    pub at: (usize, usize),
 }
 
 pub struct Find {
@@ -218,6 +278,8 @@ pub struct Find {
     pub busy: usize,
     pub asked: bool,
     pub trouble: Option<String>,
+    /// Those that the last word can be the name of.
+    pub people: Vec<kuvert_core::address::Address>,
 }
 
 pub struct App {
@@ -237,6 +299,8 @@ pub struct App {
     pub only_unread: bool,
     pub rows: Vec<Row>,
     pub saved: Vec<Saved>,
+    /// The one of them that the keys are at.
+    pub draft_at: Option<i64>,
     pub outbox: Vec<Outgoing>,
     limit: usize,
     /// Of the filter; what comes for an older one is not shown.
@@ -247,7 +311,14 @@ pub struct App {
     /// How far down the list is, how much of it is seen, and its height.
     pub scrolled: (f32, f32, f32),
     pub find: Option<Find>,
+    pub searches: Vec<store::Template>,
+    pub seek: Option<Seek>,
+    pub files: crate::filed::Page,
     pub chosen: HashSet<i64>,
+    /// Until those that were not in the list are there too.
+    choosing_all: bool,
+    /// The place that is to be emptied, and the folders that are still coming.
+    emptying: Option<Emptying>,
     dragged: Vec<i64>,
     pub over: Option<Spot>,
     /// The keys that are held down when something is pressed.
@@ -260,6 +331,10 @@ pub struct App {
     /// A draft on the server that is being fetched, to be opened.
     pub going_on: Option<i64>,
     pub writing: Option<Writing>,
+    /// The last draft that was put away, and what it is about.
+    pub left: Option<Left>,
+    /// The same, when it was left to read something else.
+    pub parked: Option<Left>,
     pub panel: Panel,
     pub overlay: Option<Overlay>,
     pub menu: Option<Menu>,
@@ -269,20 +344,34 @@ pub struct App {
     pub no_smtp: HashSet<i64>,
     next_id: u64,
     pub width: f32,
+    height: f32,
     pub sidebar: bool,
+    /// It is shown for a moment, where there is no room for it otherwise.
+    pub peek: bool,
     /// A g was pressed, and a place is to follow.
     after_g: bool,
     focused: bool,
-    /// Those that are to go before the end.
+    /// Those that are to go before the end, and the draft with a minus: they
+    /// are numbered apart.
     quitting: Option<Vec<i64>>,
+    /// It has been told that a draft cannot be kept.
+    would_lose: bool,
     pub blocked: Vec<kuvert_core::address::Address>,
     pub rules: Vec<(i64, String, i64)>,
     pub templates: Vec<store::Template>,
+    pub groups: Vec<store::Template>,
     pub autostart: bool,
+    /// Addresses to write to are opened here.
+    pub standard: bool,
+    /// None until something is written, or when there is no dictionary.
+    pub speller: Option<Arc<kuvert_core::spell::Speller>>,
     /// When the clocks were last looked at, to notice that the computer has slept.
     clocks: (i64, std::time::Instant),
     /// From the command line, for when there is an account.
+    /// A mailto address or a file, until there is somewhere to show it.
     mailto: Option<String>,
+    /// A message that is a file.
+    pub loose: Option<crate::loose::Loose>,
 }
 
 pub fn list_id() -> Id {
@@ -353,6 +442,7 @@ impl Application for App {
             only_unread: false,
             rows: vec![],
             saved: vec![],
+            draft_at: None,
             outbox: vec![],
             limit: PAGE,
             turn: 0,
@@ -361,7 +451,13 @@ impl Application for App {
             loaded: false,
             scrolled: (0.0, 600.0, 0.0),
             find: None,
+            searches: vec![],
+            seek: None,
+            files: crate::filed::Page::default(),
+            speller: None,
             chosen: HashSet::new(),
+            choosing_all: false,
+            emptying: None,
             held: keyboard::Modifiers::empty(),
             dragged: vec![],
             over: None,
@@ -371,6 +467,8 @@ impl Application for App {
             then: None,
             going_on: None,
             writing: None,
+            left: None,
+            parked: None,
             panel: Panel::new(),
             overlay: None,
             menu: None,
@@ -379,15 +477,21 @@ impl Application for App {
             no_smtp: HashSet::new(),
             next_id: 1,
             width: 1280.0,
+            height: 800.0,
             sidebar: true,
+            peek: false,
             after_g: false,
             focused: true,
             quitting: None,
+            would_lose: false,
             blocked: vec![],
             rules: vec![],
             templates: vec![],
+            groups: vec![],
             autostart: kuvert_core::config::autostart(),
+            standard: kuvert_core::standard::is_ours(),
             clocks: (when::now(), std::time::Instant::now()),
+            loose: None,
             mailto: flags.args.into_iter().next(),
         };
         if app.mailto.as_deref() == Some(QUIT) {
@@ -424,7 +528,12 @@ impl Application for App {
     }
 
     fn update(&mut self, m: Message) -> Task {
-        self.handle(m)
+        let t = self.handle(m);
+        if self.overlay.is_none() {
+            // It can be large
+            self.loose = None;
+        }
+        t
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -444,9 +553,9 @@ impl Application for App {
     }
 
     /// Menus and what is dragged are surfaces too, and tell their size here.
-    fn on_window_resize(&mut self, id: window::Id, width: f32, _: f32) {
+    fn on_window_resize(&mut self, id: window::Id, width: f32, height: f32) {
         if self.core.main_window_id() == Some(id) {
-            self.width = width;
+            (self.width, self.height) = (width, height);
         }
     }
 
@@ -467,15 +576,24 @@ impl Application for App {
         }
         let link = match m.msg {
             Details::Activate => None,
-            Details::Open { url } => url.into_iter().map(String::from).find(|u| u.to_lowercase().starts_with("mailto:")),
-            Details::ActivateAction { action, .. } => Some(action).filter(|a| a.to_lowercase().starts_with("mailto:")),
+            Details::Open { url } => url.into_iter().map(String::from).find(|u| to_show(u)),
+            Details::ActivateAction { action, .. } => Some(action).filter(|a| to_show(a)),
         };
         let show = self.show(m.activation_token);
         match link {
+            Some(l) if is_file(&l) => Task::batch([show, self.open_link(&l)]),
             Some(l) => Task::batch([show, self.write_to(&l)]),
             None => show,
         }
     }
+}
+
+fn is_file(link: &str) -> bool {
+    link.starts_with("file:")
+}
+
+fn to_show(link: &str) -> bool {
+    link.to_lowercase().starts_with("mailto:") || is_file(link)
 }
 
 fn begin() -> Task {
@@ -555,18 +673,22 @@ impl App {
         self.refreshing = true;
         let (store, filter, turn) = (post.store.clone(), self.filter(), self.turn);
         let (place, looking) = (self.place, self.find.is_some());
+        let (sort, words) = (self.files.sort, self.files.words.clone());
         let read = move || {
             let mut f = Fresh {
                 turn,
+                limit: filter.limit,
                 accounts: store.accounts()?,
                 folders: store.folders()?,
                 counts: store.counts()?,
                 outbox: store.outbox()?,
+                searches: store.searches()?,
                 ..Fresh::default()
             };
             match place {
                 Place::Drafts if !looking => f.saved = store.drafts()?,
                 Place::Outbox if !looking => {}
+                Place::Files if !looking => f.files = store.files(filter.account, sort, &words, filter.limit)?,
                 _ => f.rows = store.list(&filter)?,
             }
             Ok(Arc::new(f))
@@ -575,11 +697,11 @@ impl App {
     }
 
     /// Something else is to be shown in the list.
-    fn turn_page(&mut self) -> Task {
+    pub fn turn_page(&mut self) -> Task {
         self.turn += 1;
         self.limit = PAGE;
         self.loaded = false;
-        self.chosen.clear();
+        self.choose_none();
         self.hover = None;
         self.menu = None;
         self.scrolled.0 = 0.0;
@@ -604,10 +726,19 @@ impl App {
             self.login = Some(LoginPage::default());
         }
         (self.accounts, self.folders, self.counts, self.outbox) = (f.accounts, f.folders, f.counts, f.outbox);
+        self.searches = f.searches;
         if f.turn == self.turn {
-            (self.rows, self.saved, self.loaded) = (f.rows, f.saved, true);
-            self.chosen.retain(|t| self.rows.iter().any(|r| r.thread == *t));
+            (self.rows, self.saved, self.files.all, self.loaded) = (f.rows, f.saved, f.files, true);
+            tasks.push(self.small_pictures());
+            let here: HashSet<i64> = self.rows.iter().map(|r| r.thread).collect();
+            self.chosen.retain(|t| here.contains(t));
+            if f.limit == MANY && std::mem::take(&mut self.choosing_all) {
+                self.chosen = here;
+            }
             self.menu.take_if(|m| matches!(m, Menu::Row(t) if !self.rows.iter().any(|r| r.thread == *t)));
+        }
+        if let Some(l) = self.mailto.take_if(|l| is_file(l)) {
+            tasks.push(self.open_link(&l));
         }
         if self.accounts.is_empty() {
             (self.open, self.writing) = (None, None);
@@ -622,13 +753,24 @@ impl App {
 
     // ── What is chosen ──────────────────────────────────────────────────
 
+    fn choose_none(&mut self) {
+        self.chosen.clear();
+        self.choosing_all = false;
+    }
+
     /// The conversations that a command is for: those that are marked,
     /// otherwise the one that is open or that the cursor is on.
     pub fn target(&self) -> Vec<i64> {
         if !self.chosen.is_empty() {
             return self.rows.iter().map(|r| r.thread).filter(|t| self.chosen.contains(t)).collect();
         }
-        self.open.as_ref().map(|c| c.thread).or(self.cursor).into_iter().collect()
+        // What the keys are at among the files is a file, and not its message
+        let cursor = self.cursor.filter(|_| !self.among_files());
+        self.open.as_ref().map(|c| c.thread).or(cursor).into_iter().collect()
+    }
+
+    fn among_files(&self) -> bool {
+        self.place == Place::Files && self.find.is_none()
     }
 
     /// The messages in a conversation that are in what is shown.
@@ -654,7 +796,7 @@ impl App {
     fn take_out(&mut self, threads: &[i64]) -> Task {
         let at = self.rows.iter().position(|r| threads.contains(&r.thread));
         self.rows.retain(|r| !threads.contains(&r.thread));
-        self.chosen.clear();
+        self.choose_none();
         self.menu.take_if(|m| matches!(m, Menu::Row(t) if threads.contains(t)));
         let next = at.and_then(|i| self.rows.get(i).or(self.rows.last())).map(|r| r.thread);
         let was_open = self.open.as_ref().is_some_and(|c| threads.contains(&c.thread));
@@ -663,7 +805,7 @@ impl App {
         }
         if was_open {
             self.open = None;
-            if let Some(n) = next.filter(|_| !self.narrow()) {
+            if let Some(n) = next.filter(|_| !self.narrow() && self.config.open_next) {
                 return self.open_thread(n);
             }
         }
@@ -740,14 +882,56 @@ impl App {
         blocking(f, Message::Done)
     }
 
+    /// Away from what is read or written, to something else. A draft is easy to
+    /// find again: something was to be looked up for it, perhaps.
+    fn leave(&mut self) -> Result<Task, Task> {
+        let left = self.writing.is_some();
+        let saved = self.put_away()?;
+        if left {
+            self.parked.clone_from(&self.left);
+        }
+        self.open = None;
+        Ok(saved)
+    }
+
+    /// A conversation, and in it one letter.
+    pub fn open_letter(&mut self, thread: i64, letter: i64) -> Task {
+        Task::batch([self.open_at(thread, Some(letter)), crate::seek::to_hit()])
+    }
+
     pub fn open_thread(&mut self, thread: i64) -> Task {
-        self.cursor = Some(thread);
+        self.open_at(thread, None)
+    }
+
+    /// As it stands in the list: at what was searched for.
+    fn open_row(&mut self, thread: i64) -> Task {
+        let hit = self.rows.iter().find(|r| r.thread == thread).and_then(|r| r.hit);
+        let t = self.open_at(thread, hit);
+        if hit.is_some() { Task::batch([t, crate::seek::to_hit()]) } else { t }
+    }
+
+    fn open_at(&mut self, thread: i64, letter: Option<i64>) -> Task {
+        self.peek = false;
         self.menu = None;
         if self.open.as_ref().is_some_and(|c| c.thread == thread) && self.writing.is_none() {
-            return Task::none();
+            self.cursor = Some(thread);
+            let Some((c, letter)) = self.open.as_mut().zip(letter) else { return Task::none() };
+            c.look_at(letter);
+            // It may be older than those that are here
+            let here = c.earlier == 0 && !c.letters.is_empty() || c.letters.iter().any(|l| l.m.id == letter);
+            return if here { Task::none() } else { self.read(thread) };
         }
-        let saved = self.put_away();
-        self.open = Some(Conversation::new(thread));
+        let saved = match self.leave() {
+            Ok(t) => t,
+            Err(t) => return t,
+        };
+        self.cursor = Some(thread);
+        let mut c = Conversation::new(thread);
+        if let Some(letter) = letter {
+            c.look_at(letter);
+        }
+        self.open = Some(c);
+        self.seek = None;
         self.panel.moved_on();
         let top = cosmic::iced::widget::operation::scroll_to(crate::reader::page_id(), AbsoluteOffset { x: 0.0, y: 0.0 });
         Task::batch([saved, self.read(thread), top, self.show_cursor(), unfocus()])
@@ -757,6 +941,10 @@ impl App {
     fn show_cursor(&self) -> Task {
         let height = view::row_height(self.config.dense);
         let Some(y) = self.cursor.and_then(|c| view::place_of(&self.rows, c, height)) else { return Task::none() };
+        self.show_line(y, height)
+    }
+
+    pub fn show_line(&self, y: f32, height: f32) -> Task {
         let (top, seen, _) = self.scrolled;
         let to = if y < top {
             y
@@ -776,14 +964,32 @@ impl App {
         };
         let Some(t) = self.rows.get(to).map(|r| r.thread) else { return Task::none() };
         if self.open.is_some() && self.writing.is_none() && Some(to) != at {
-            return self.open_thread(t);
+            return self.open_row(t);
         }
         self.cursor = Some(t);
         self.show_cursor()
     }
 
+    fn step_draft(&mut self, by: isize) -> Task {
+        let Some(last) = self.saved.len().checked_sub(1) else { return Task::none() };
+        let at = self.draft_at.and_then(|id| self.saved.iter().position(|s| s.id == id));
+        let to = at.map_or(0, |i| i.saturating_add_signed(by).min(last));
+        self.draft_at = Some(self.saved[to].id);
+        let above: f32 = self.saved[..to].iter().map(|s| view::saved_height(s) + 2.0).sum();
+        self.show_line(above, view::saved_height(&self.saved[to]))
+    }
+
     pub fn narrow(&self) -> bool {
         self.width < view::NARROW
+    }
+
+    /// The words that are read need the room more than the folders do.
+    pub fn tight(&self) -> bool {
+        self.width < view::TIGHT || (self.panel.open && self.width < view::WIDE)
+    }
+
+    pub fn side_shown(&self) -> bool {
+        if self.tight() { self.peek } else { self.sidebar }
     }
 
     // ── Messages ────────────────────────────────────────────────────────
@@ -792,7 +998,7 @@ impl App {
     pub fn handle(&mut self, m: Message) -> Task {
         match m {
             Message::Nothing => Task::none(),
-            Message::Ready(p, put_aside) => {
+            Message::Ready(p, opened) => {
                 let Some(post) = p.open() else { return Task::none() };
                 self.locked = None;
                 match post.store.accounts() {
@@ -807,14 +1013,18 @@ impl App {
                 }
                 self.post = Some(post);
                 let t = self.refresh();
-                if put_aside {
-                    let words = tr(
+                let words = match opened {
+                    Opened::Whole => return t,
+                    Opened::Locked => tr(
                         "Mejlen på disken gick inte att läsa med nyckeln i nyckelringen. De har lagts åt sidan och hämtas på nytt.",
                         "The mail on disk could not be read with the key in the keyring. It has been put aside and is fetched again.",
-                    );
-                    return Task::batch([t, self.toast(words.into(), None, 15)]);
-                }
-                t
+                    ),
+                    Opened::Mended => tr(
+                        "Mejlen på disken var skadade och hämtas på nytt. Konton, utkast, mallar och grupper är kvar så långt de gick att läsa. Det du har snoozat ligger i inkorgen igen, och tystade samtal hörs igen. Flyttar som inte hade nått servern får göras om.",
+                        "The mail on disk was damaged and is fetched again. Accounts, drafts, templates and groups are kept as far as they could be read. What you snoozed is in the inbox again, and muted conversations are heard again. Moves that had not reached the server have to be made again.",
+                    ),
+                };
+                Task::batch([t, self.toast(words.into(), None, 30)])
             }
             Message::Locked(e) => {
                 self.locked = Some(e);
@@ -890,7 +1100,7 @@ impl App {
                 Task::none()
             }
             Message::Open(t) if self.held.control() => self.handle(Message::Choose(t)),
-            Message::Open(t) => self.open_thread(t),
+            Message::Open(t) => self.open_row(t),
             Message::Drag(t) => {
                 self.menu = None;
                 self.dragged = if self.chosen.contains(&t) { self.target() } else { vec![t] };
@@ -919,6 +1129,7 @@ impl App {
                 Task::none()
             }
             Message::Choose(t) => {
+                self.choosing_all = false;
                 self.menu = None;
                 if !self.chosen.remove(&t) {
                     self.chosen.insert(t);
@@ -926,8 +1137,49 @@ impl App {
                 self.cursor = Some(t);
                 Task::none()
             }
+            Message::Empty => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let all = self.folders_here();
+                let more: Vec<_> = all.iter().copied().filter(|(_, f)| post.store.floor(*f).is_ok_and(|n| n != 1)).collect();
+                let left: Vec<i64> = more.iter().map(|(_, f)| *f).collect();
+                let waits = !left.is_empty();
+                let words = tr("Hämtar resten av mappen …", "Fetching the rest of the folder …");
+                let shown = if waits { self.toast(words.into(), None, 45) } else { Task::none() };
+                let toast = self.toast.as_ref().filter(|_| waits).map_or(0, |t| t.id);
+                self.emptying = Some(Emptying { toast, place: self.place, all, left });
+                if !waits {
+                    return self.handle(Message::EmptyNow(toast));
+                }
+                for (a, f) in more {
+                    post.job(Job::Tell(a, Command::Whole(f)));
+                }
+                let long = future(async move {
+                    tokio::time::sleep(Duration::from_secs(45)).await;
+                    Message::EmptyNow(toast)
+                });
+                Task::batch([shown, long])
+            }
+            Message::EmptyNow(turn) => {
+                let (Some(e), Some(post)) = (self.emptying.take_if(|e| e.toast == turn), self.post.clone()) else { return Task::none() };
+                self.toast.take_if(|t| t.id == turn);
+                if e.place != self.place || e.all != self.folders_here() || self.find.is_some() || self.overlay.is_some() {
+                    return Task::none();
+                }
+                // Also those that are not in the list yet, or not shown
+                let filter = Filter { unread: false, limit: MANY, ..self.filter() };
+                let folders = self.folders_here();
+                let find = move || {
+                    let rows = post.store.list(&filter)?;
+                    let more = rows.len() == MANY || folders.iter().any(|(_, f)| post.store.floor(*f).is_ok_and(|n| n != 1));
+                    Ok((rows.iter().map(|r| r.thread).collect(), rows.into_iter().flat_map(|r| r.messages).collect(), more))
+                };
+                blocking(find, Message::Emptying)
+            }
+            Message::Emptying(Ok((threads, ..))) if threads.is_empty() => Task::none(),
+            Message::Emptying(Ok((threads, ids, more))) => self.ask(Dialog::DeleteForever(threads, ids, more)),
+            Message::Emptying(Err(e)) => self.say(e),
             Message::ChooseNone => {
-                self.chosen.clear();
+                self.choose_none();
                 Task::none()
             }
             Message::Hover(t, on) => {
@@ -941,11 +1193,12 @@ impl App {
             Message::Scrolled(y, seen, all) => {
                 self.scrolled = (y, seen, all);
                 // Near the end, and there may be more
-                if self.rows.len() >= self.limit && all - y - seen < 600.0 {
+                let n = self.rows.len().max(self.files.all.len());
+                if n >= self.limit && all - y - seen < 600.0 {
                     self.limit += PAGE;
                     return self.refresh();
                 }
-                if self.rows.len() < self.limit && all - y - seen < 40.0 && self.find.is_none() {
+                if n < self.limit && all - y - seen < 40.0 && self.find.is_none() {
                     self.fetch_older();
                 }
                 Task::none()
@@ -978,8 +1231,80 @@ impl App {
                 if text.trim().is_empty() && self.find.is_none() {
                     return Task::none();
                 }
-                self.find = Some(Find { text, busy: 0, asked: false, trouble: None });
-                self.turn_page()
+                // What is found is to be seen
+                let away = if self.narrow() && (self.open.is_some() || self.writing.is_some() || self.panel.open) {
+                    match self.leave() {
+                        Ok(t) => {
+                            self.panel.open = false;
+                            t
+                        }
+                        Err(t) => return t,
+                    }
+                } else {
+                    Task::none()
+                };
+                let begun = kuvert_core::query::begun(&text).map(str::to_string);
+                self.find = Some(Find { text: text.clone(), busy: 0, asked: false, trouble: None, people: vec![] });
+                let t = Task::batch([away, self.turn_page()]);
+                let (Some(name), Some(post)) = (begun, self.post.clone()) else { return t };
+                let find = move || post.store.people(&name, 2).unwrap_or_default();
+                Task::batch([t, blocking(find, move |v| Message::FindPeople(text, v))])
+            }
+            Message::FindWith(text) => {
+                Task::batch([self.handle(Message::Find(text)), text_input::focus(find_id()), text_input::move_cursor_to_end(find_id())])
+            }
+            Message::FindPeople(text, v) => {
+                if let Some(f) = self.find.as_mut().filter(|f| f.text == text) {
+                    f.people = v;
+                }
+                Task::none()
+            }
+            Message::Resume => {
+                let (Some(Left { id, at, .. }), Some(post)) = (self.parked.take(), &self.post) else { return Task::none() };
+                match post.store.drafts().map(|v| v.into_iter().find(|s| s.id == id && !s.elsewhere)) {
+                    Ok(Some(s)) => {
+                        let t = self.edit(s.account, s.draft, Some(id));
+                        if let Some(w) = &mut self.writing {
+                            w.go_to(at);
+                        }
+                        t
+                    }
+                    Ok(None) => self.say(tr("Utkastet finns inte kvar.", "The draft is not there any longer.")),
+                    Err(e) => self.say(e),
+                }
+            }
+            Message::Unpark => {
+                self.parked = None;
+                Task::none()
+            }
+            Message::Seek(m) => self.seek_update(m),
+            Message::Files(m) => self.files_update(m),
+            Message::Who(a) => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                blocking(move || Box::new(post.store.person(&a, 4)), Message::Person)
+            }
+            Message::Loose(r) => self.loose_read(r),
+            Message::Person(r) => match *r {
+                Ok(p) => self.ask(Dialog::Person(Box::new(p))),
+                Err(e) => self.say(e),
+            },
+            Message::GoTo(thread) => {
+                self.overlay = None;
+                self.open_thread(thread)
+            }
+            Message::KeepSearch => {
+                let Some(f) = &self.find else { return Task::none() };
+                let name = f.text.trim().chars().take(40).collect();
+                self.ask(Dialog::Search(name))
+            }
+            Message::DropSearch(id) => {
+                let (Some(s), Some(post)) = (self.searches.iter().find(|s| s.id == id).cloned(), &self.post) else { return Task::none() };
+                if let Err(e) = post.store.drop_search(id) {
+                    return self.say(e);
+                }
+                let t = self.refresh();
+                let said = self.toast(tr("Sökningen är borttagen", "The search is removed").into(), Some(Undo::Search(s.name, s.body)), 6);
+                Task::batch([t, said])
             }
             Message::FindSubmit => {
                 let Some(post) = &self.post else { return Task::none() };
@@ -989,7 +1314,7 @@ impl App {
                 f.busy = accounts.len();
                 f.trouble = None;
                 for a in accounts {
-                    post.job(Job::Tell(a, Command::Search(Query::parse(&f.text))));
+                    post.job(Job::Tell(a, Command::Search(Box::new(Query::parse(&f.text)))));
                 }
                 unfocus()
             }
@@ -1200,7 +1525,11 @@ impl App {
             Event::Changed => self.refresh(),
             Event::New(ids) => {
                 let Some(post) = self.post.clone().filter(|_| self.config.notify) else { return Task::none() };
-                let read = move || ids.iter().filter_map(|i| post.store.message(*i).ok().flatten()).collect();
+                let some = self.config.notify_dear;
+                let read = move || {
+                    let told = |id: &&i64| !some || post.store.place_of(**id).is_ok_and(|p| p.1);
+                    ids.iter().filter(told).filter_map(|i| Some(said(&post.store, post.store.message(*i).ok()??))).collect()
+                };
                 blocking(read, Message::New)
             }
             Event::Body(id) if self.going_on == Some(id) => {
@@ -1223,6 +1552,15 @@ impl App {
                 }
                 if let Some(l) = self.open.as_mut().and_then(|c| c.letters.iter_mut().find(|l| l.m.id == id)) {
                     l.trouble = Some(e);
+                }
+                Task::none()
+            }
+            Event::Kept(id) => {
+                if let Some(left) = &mut self.quitting {
+                    left.retain(|l| *l != -id);
+                    if left.is_empty() {
+                        return cosmic::iced::exit();
+                    }
                 }
                 Task::none()
             }
@@ -1250,6 +1588,12 @@ impl App {
                 let words = tr("Mejlet skickades inte och ligger i utkorgen.", "The message was not sent, and is in the outbox.");
                 Task::batch([t, self.toast(format!("{words} {e}"), None, 12)])
             }
+            Event::Whole(folder) => {
+                let Some(e) = &mut self.emptying else { return Task::none() };
+                e.left.retain(|f| *f != folder);
+                let turn = e.toast;
+                if e.left.is_empty() { self.handle(Message::EmptyNow(turn)) } else { Task::none() }
+            }
             Event::Searched(_, r) => {
                 if let Some(f) = &mut self.find {
                     f.busy = f.busy.saturating_sub(1);
@@ -1267,24 +1611,28 @@ impl App {
     }
 
     /// New mail, for the desktop to show. Newsletters can wait.
-    fn tell_of(&mut self, all: &[store::Message]) -> Task {
-        let all: Vec<_> = all.iter().filter(|m| m.head.category != Category::News).collect();
-        if self.focused && self.place == INBOX {
+    fn tell_of(&mut self, all: &[(store::Message, String)]) -> Task {
+        if self.focused && self.place == INBOX || !self.config.notify {
             return Task::none();
         }
         if all.len() > 3 {
-            let from: Vec<&str> = all.iter().take(4).map(|m| m.head.from.short()).collect();
+            let from: Vec<&str> = all.iter().take(4).map(|(m, _)| m.head.from.short()).collect();
             let title = if sv() { format!("{} nya mejl", all.len()) } else { format!("{} new messages", all.len()) };
-            return notify_of(all[0].thread, None, title, from.join(", "));
+            return notify_of(all[0].0.thread, None, title, from.join(", "));
         }
-        Task::batch(all.into_iter().map(|m| {
+        Task::batch(all.iter().map(|(m, said)| {
             // One of the user's own, that nobody has answered
             let who = match m.head.to.first() {
                 Some(a) if m.role == Role::Sent && sv() => format!("Inget svar från {}", a.short()),
                 Some(a) if m.role == Role::Sent => format!("No answer from {}", a.short()),
                 _ => m.head.from.short().to_string(),
             };
-            notify_of(m.thread, (m.role == Role::Inbox).then_some((m.account, m.id)), who, m.head.title().to_string())
+            notify_of(
+                m.thread,
+                (m.role == Role::Inbox).then_some((m.account, m.id)),
+                who,
+                format!("{}\n{said}", m.head.title()).trim_end().into(),
+            )
         }))
     }
 
@@ -1303,9 +1651,10 @@ impl App {
         blocking(
             move || {
                 let woken = post.store.wake(when::now()).unwrap_or_default();
-                woken.iter().filter_map(|i| post.store.message(*i).ok().flatten()).collect::<Vec<_>>()
+                woken.iter().filter_map(|i| Some((post.store.message(*i).ok()??, String::new()))).collect::<Vec<_>>()
             },
-            |v| if v.is_empty() { Message::Nothing } else { Message::Engine(Event::New(v.iter().map(|m| m.id).collect())) },
+            // Asked for by the user, so it is told of whoever it is from
+            |v| if v.is_empty() { Message::Nothing } else { Message::New(v) },
         )
         .chain(message(Message::Engine(Event::Changed)))
     }
@@ -1337,6 +1686,17 @@ impl App {
                     Ok(())
                 })
             }
+            Undo::OnlyLast(email, moves) => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
+                self.only_last_shown(&email, false);
+                self.write_down(move || {
+                    post.store.keep_only_last(&email, false)?;
+                    post.store.undo(&moves)?;
+                    post.work(accounts);
+                    Ok(())
+                })
+            }
             Undo::Rule(account, email, was, moves) => {
                 let Some(post) = self.post.clone() else { return Task::none() };
                 self.write_down(move || {
@@ -1346,6 +1706,8 @@ impl App {
                     Ok(())
                 })
             }
+            Undo::Learn(word) => self.unlearn(&word),
+            Undo::Search(name, query) => self.keep_search(&name, &query),
             Undo::Mute(ids, moves) => {
                 let Some(post) = self.post.clone() else { return Task::none() };
                 let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
@@ -1395,6 +1757,7 @@ impl App {
                 if let Some(w) = self.writing.as_mut().filter(|w| w.id == which) {
                     w.draft.subject = subject;
                     w.set_text(&text);
+                    return self.changed();
                 }
                 Task::none()
             }
@@ -1416,43 +1779,58 @@ impl App {
 
     /// What has not left yet comes back as a draft.
     fn take_back(&mut self, id: i64) -> Task {
-        let Some(post) = &self.post else { return Task::none() };
+        let Some(post) = self.post.clone() else { return Task::none() };
+        // The one that is open first: else there is no place for that one
+        let saved = match self.put_away() {
+            Ok(t) => t,
+            Err(t) => return t,
+        };
         match post.store.unsend(id) {
             Ok(Some(o)) => {
-                let t = self.edit(o.account, o.draft, None);
+                let t = Task::batch([saved, self.edit(o.account, o.draft, None)]);
                 // It is nowhere else now, so it is a draft from the start
                 if let Some(w) = &mut self.writing {
                     w.touched();
                 }
                 Task::batch([t, self.save_now(), self.refresh()])
             }
-            Ok(None) => self.say(tr("Det hann skickas.", "It had already been sent.")),
-            Err(e) => self.say(e),
+            Ok(None) => Task::batch([saved, self.say(tr("Det hann skickas.", "It had already been sent."))]),
+            Err(e) => Task::batch([saved, self.say(e)]),
         }
     }
 
-    fn fetch_older(&mut self) {
-        let Some(post) = &self.post else { return };
-        let ids: Vec<(i64, i64)> = match self.place {
+    /// The accounts and the folders of what is shown.
+    fn folders_here(&self) -> Vec<(i64, i64)> {
+        match self.place {
             Place::Mail(View::Role(r)) => {
                 let mine = |f: &&Folder| f.role == r && self.account.is_none_or(|a| a == f.account);
                 self.folders.iter().filter(mine).map(|f| (f.account, f.id)).collect()
             }
             Place::Mail(View::Folder(id)) => self.folders.iter().filter(|f| f.id == id).map(|f| (f.account, f.id)).collect(),
             _ => vec![],
-        };
-        for (a, f) in ids {
+        }
+    }
+
+    fn fetch_older(&mut self) {
+        let Some(post) = &self.post else { return };
+        for (a, f) in self.folders_here() {
             post.job(Job::Tell(a, Command::Older(f)));
         }
     }
 
     pub fn go(&mut self, p: Place) -> Task {
+        let saved = match self.put_away() {
+            Ok(t) => t,
+            Err(t) => return t,
+        };
         self.place = p;
+        self.peek = false;
         self.find = None;
         self.open = None;
         self.cursor = None;
         self.only_unread = false;
         self.panel.moved_on();
+        self.files.all_again();
         if let (Some(post), Place::Mail(v)) = (&self.post, p) {
             for f in &self.folders {
                 if matches!(v, View::Folder(id) if id == f.id) || matches!(v, View::Role(r) if r == f.role && r != Role::Inbox) {
@@ -1463,8 +1841,15 @@ impl App {
         if matches!(p, Place::Mail(View::Folder(_))) {
             self.account = None;
         }
-        let saved = self.put_away();
         Task::batch([saved, self.turn_page()])
+    }
+
+    pub fn keep_search(&mut self, name: &str, query: &str) -> Task {
+        let Some(post) = &self.post else { return Task::none() };
+        match post.store.save_search(name, query) {
+            Ok(()) => self.refresh(),
+            Err(e) => self.say(e),
+        }
     }
 
     /// The window goes away, but the mail goes on coming if the user wants.
@@ -1474,7 +1859,10 @@ impl App {
             return self.quit();
         }
         let Some(id) = self.core.main_window_id() else { return Task::none() };
-        let saved = self.put_away();
+        let saved = match self.put_away() {
+            Ok(t) => t,
+            Err(t) => return t,
+        };
         (self.open, self.overlay, self.menu, self.focused) = (None, None, None, false);
         let mut all = vec![saved, window::close(id)];
         if !self.config.background_told {
@@ -1525,11 +1913,28 @@ impl App {
         Task::batch([open.discard().chain(forward), self.refresh()])
     }
 
+    fn kept_or_told(&mut self) -> Result<(), Task> {
+        match self.keep() {
+            Err(e) if !std::mem::replace(&mut self.would_lose, true) => Err(self.say(format!(
+                "{} {e}",
+                tr(
+                    "Utkastet kunde inte sparas. Avsluta en gång till för att göra det ändå.",
+                    "The draft could not be saved. Quit again to do so all the same."
+                )
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     fn quit(&mut self) -> Task {
         if self.quitting.is_some() {
             return cosmic::iced::exit();
         }
-        let _ = self.save_now();
+        // The first time it is only told that it would be lost
+        if let Err(t) = self.kept_or_told() {
+            return t;
+        }
+        let draft = self.writing.as_ref().and_then(|w| w.saved_as());
         let Some(post) = self.post.clone() else { return cosmic::iced::exit() };
         // What is only waiting for a change of mind goes now
         let now = when::now();
@@ -1541,22 +1946,27 @@ impl App {
             .filter(|o| o.error.is_none() && o.send_at <= now + 60)
             .map(|o| (o.id, o.account))
             .collect();
-        if soon.is_empty() {
+        // The draft can be gone on with elsewhere, if there is a connection
+        let draft = draft.filter(|(id, a)| {
+            matches!(self.states.get(a), Some(State::Online | State::Busy)) && post.store.put_down(*id).unwrap_or_default()
+        });
+        if soon.is_empty() && draft.is_none() {
             return cosmic::iced::exit();
         }
-        self.quitting = Some(soon.iter().map(|(id, _)| *id).collect());
+        self.quitting = Some(soon.iter().map(|(id, _)| *id).chain(draft.map(|(id, _)| -id)).collect());
+        let (words, patience) = if soon.is_empty() {
+            (tr("Sparar utkastet på servern innan Kuvert stängs …", "Saving the draft on the server before Kuvert closes …"), 6)
+        } else {
+            (tr("Skickar mejlet innan Kuvert stängs …", "Sending the message before Kuvert closes …"), 20)
+        };
         for (id, _) in &soon {
             let _ = post.store.send_again(*id, now);
         }
-        post.work(soon.into_iter().map(|(_, a)| a));
+        post.work(soon.into_iter().chain(draft).map(|(_, a)| a));
         let id = self.id();
-        self.toast = Some(Toast {
-            id,
-            text: tr("Skickar mejlet innan Kuvert stängs …", "Sending the message before Kuvert closes …").into(),
-            undo: None,
-        });
-        future(async {
-            tokio::time::sleep(Duration::from_secs(20)).await;
+        self.toast = Some(Toast { id, text: words.into(), undo: None });
+        future(async move {
+            tokio::time::sleep(Duration::from_secs(patience)).await;
             Message::QuitNow
         })
     }
@@ -1588,17 +1998,37 @@ impl App {
                 _ => Task::none(),
             };
         }
+        if self.writing.is_some()
+            && let Some(m) = crate::write::key(key, m)
+        {
+            return self.write_update(m);
+        }
         if let Some(c) = Cmd::from_key(key, m) {
-            return self.run(c);
+            // What is behind the draft is not what is meant
+            return if self.writing.is_some() && c.is_for_mail() { Task::none() } else { self.run(c) };
         }
         // A draft that is being written is not a list
         if self.writing.is_some() {
             return Task::none();
         }
+        // A little of what was seen is seen still
+        let page = (self.height - 220.0).max(120.0);
+        let turn = |by: f32| {
+            let by = AbsoluteOffset { x: 0.0, y: by };
+            let id = if self.open.is_some() { crate::reader::page_id() } else { list_id() };
+            cosmic::iced::widget::operation::scroll_by(id, by)
+        };
+        if matches!(key, Key::Character(c) if c == " ") && self.open.is_some() && !m.control() {
+            return turn(if m.shift() { -page } else { page });
+        }
         if let Key::Named(n) = key {
             return match n {
-                Named::ArrowDown => self.step(1),
-                Named::ArrowUp => self.step(-1),
+                Named::PageDown => turn(page),
+                Named::PageUp => turn(-page),
+                Named::Home => turn(-1e6),
+                Named::End => turn(1e6),
+                Named::ArrowDown => self.run(Cmd::Next),
+                Named::ArrowUp => self.run(Cmd::Previous),
                 Named::Enter => self.run(Cmd::Open),
                 Named::Delete | Named::Backspace => self.run(Cmd::Delete),
                 _ => Task::none(),
@@ -1629,8 +2059,11 @@ impl App {
             return self.write_update(WriteMessage::Close);
         }
         if !self.chosen.is_empty() {
-            self.chosen.clear();
+            self.choose_none();
             return Task::none();
+        }
+        if self.seek.is_some() && self.open.is_some() {
+            return self.seek_update(SeekMessage::Close);
         }
         if self.open.take().is_some() {
             return Task::none();
@@ -1648,27 +2081,59 @@ impl App {
         match c {
             Cmd::Write => self.edit_new(),
             Cmd::Undo => self.undo(),
+            Cmd::Next | Cmd::Previous if self.among_files() => self.step_file(if c == Cmd::Next { 1 } else { -1 }),
+            Cmd::Open if self.among_files() => self.open_file(),
+            Cmd::Next | Cmd::Previous if self.place == Place::Drafts && self.find.is_none() => {
+                self.step_draft(if c == Cmd::Next { 1 } else { -1 })
+            }
+            Cmd::Open if self.place == Place::Drafts && self.find.is_none() => match self.draft_at {
+                Some(id) if self.saved.iter().any(|s| s.id == id) => self.handle(Message::OpenSaved(id)),
+                _ => self.step_draft(0),
+            },
             Cmd::Next => self.step(1),
             Cmd::Previous => self.step(-1),
+            Cmd::NextLetter | Cmd::LastLetter if self.writing.is_none() => {
+                // The words that are looked for have a place of their own
+                self.seek = None;
+                let there = self.open.as_mut().is_some_and(|o| o.turn(if c == Cmd::NextLetter { 1 } else { -1 }));
+                if there { crate::seek::to_hit() } else { Task::none() }
+            }
+            Cmd::NextLetter | Cmd::LastLetter => Task::none(),
             Cmd::Open => match self.cursor.or(self.rows.first().map(|r| r.thread)) {
-                Some(t) => self.open_thread(t),
+                Some(t) => self.open_row(t),
                 None => Task::none(),
             },
             Cmd::Back => self.escape(),
+            Cmd::Choose | Cmd::ChooseAll if self.among_files() => Task::none(),
             Cmd::Choose => match self.cursor {
                 Some(t) => self.handle(Message::Choose(t)),
                 None => Task::none(),
             },
             Cmd::ChooseAll => {
                 self.chosen = self.rows.iter().map(|r| r.thread).collect();
+                // Also those that would have come when the list was scrolled
+                self.choosing_all = self.rows.len() >= self.limit && self.limit < MANY;
+                if self.choosing_all {
+                    self.limit = MANY;
+                    return self.refresh();
+                }
                 Task::none()
             }
-            Cmd::Find => text_input::focus(find_id()),
+            Cmd::FindHere if self.open.is_some() && self.writing.is_none() && !(self.narrow() && self.panel.open) => self.seek_start(),
+            Cmd::Print if self.writing.is_none() => self.print(None),
+            Cmd::Print => Task::none(),
+            Cmd::Find | Cmd::FindHere => text_input::focus(find_id()),
             Cmd::Palette => self.open_palette(),
             Cmd::Agent => self.toggle_panel(),
-            Cmd::Summary | Cmd::Replies | Cmd::Translate | Cmd::Check | Cmd::Events | Cmd::Brief | Cmd::Waiting | Cmd::Tidy => {
-                self.ask_for(c)
-            }
+            Cmd::Summary
+            | Cmd::Replies
+            | Cmd::Translate
+            | Cmd::Check
+            | Cmd::Events
+            | Cmd::Brief
+            | Cmd::Waiting
+            | Cmd::Silent
+            | Cmd::Tidy => self.ask_for(c),
             Cmd::Sync => {
                 if let Some(p) = &self.post {
                     p.job(Job::All(Command::Sync));
@@ -1691,7 +2156,8 @@ impl App {
                 if self.parted() { self.handle(Message::Tab(next)) } else { Task::none() }
             }
             Cmd::Sidebar => {
-                self.sidebar = !self.sidebar;
+                let shown = if self.tight() { &mut self.peek } else { &mut self.sidebar };
+                *shown = !*shown;
                 Task::none()
             }
             Cmd::Larger | Cmd::Smaller | Cmd::UsualSize => {
@@ -1708,6 +2174,7 @@ impl App {
             Cmd::Snoozed => self.go(Place::Mail(View::Snoozed)),
             Cmd::Sent => self.go(role(Role::Sent)),
             Cmd::Drafts => self.go(Place::Drafts),
+            Cmd::Files => self.go(Place::Files),
             Cmd::Archived => self.go(role(Role::Archive)),
             Cmd::Spammed => self.go(role(Role::Junk)),
             Cmd::Trash => self.go(role(Role::Trash)),
@@ -1718,6 +2185,7 @@ impl App {
             Cmd::Lists => self.show_lists(),
             Cmd::Settings => {
                 self.look_up();
+                self.standard = kuvert_core::standard::is_ours();
                 self.ask(Dialog::settings())
             }
             Cmd::Keys => self.ask(Dialog::Keys),
@@ -1732,6 +2200,7 @@ impl App {
             self.blocked = p.store.blocked().unwrap_or_default();
             self.rules = p.store.rules().unwrap_or_default();
             self.templates = p.store.templates().unwrap_or_default();
+            self.groups = p.store.groups().unwrap_or_default();
         }
     }
 
@@ -1791,7 +2260,7 @@ impl App {
             }
             Cmd::Delete if here == Some(Role::Trash) => {
                 let ids = self.messages_of(target);
-                self.ask(Dialog::DeleteForever(target.to_vec(), ids))
+                self.ask(Dialog::DeleteForever(target.to_vec(), ids, false))
             }
             Cmd::Delete => self.move_to(target, Role::Trash),
             Cmd::Spam if here == Some(Role::Junk) => self.move_to(target, Role::Inbox),
@@ -1840,7 +2309,7 @@ impl App {
             }
             Cmd::Snooze | Cmd::MoveTo => {
                 if !target.iter().any(|t| self.chosen.contains(t)) {
-                    self.chosen.clear();
+                    self.choose_none();
                     self.cursor = Some(target[0]);
                     if self.open.as_ref().is_some_and(|c| c.thread != target[0]) {
                         self.open = None;
@@ -1865,7 +2334,8 @@ impl App {
 
     pub fn delete_forever(&mut self, threads: &[i64], ids: Vec<i64>) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
-        let accounts = self.accounts_of(threads);
+        // Not all of them have to be in the list
+        let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
         let shown = self.take_out(threads);
         let t = self.write_down(move || {
             post.store.delete(&ids)?;
@@ -1874,6 +2344,28 @@ impl App {
         });
         Task::batch([shown, t])
     }
+}
+
+/// A new message, with a warning, the code in it or how it begins.
+fn said(store: &store::Store, m: store::Message) -> (store::Message, String) {
+    if m.head.auth == Auth::Fail {
+        return (
+            m,
+            tr("Kan vara en bluff: det är inte avsändaren som har skickat det.", "May be a scam: the sender did not send it.").into(),
+        );
+    }
+    let Some(raw) = store.body(m.id).ok().flatten() else { return (m, String::new()) };
+    let body = message::body(&raw);
+    let page = &body.page;
+    let notes = trust::notes(&m.head, &store.known(&m).unwrap_or_default(), &page.links(), &body.attachments);
+    if let Some(n) = notes.into_iter().find(|n| n.level == trust::Level::Danger) {
+        return (m, n.words);
+    }
+    let s = match codes::code_of(&m.head, &page.words(false, false)) {
+        Some(code) => format!("{} {code}", tr("Kod:", "Code:")),
+        None => message::preview(page).chars().take(140).collect(),
+    };
+    (m, s)
 }
 
 /// With what can be done with one message without the window.

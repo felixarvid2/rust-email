@@ -2,6 +2,7 @@
 //! asks: its pictures, and to be taken off a list. A letter must not get
 //! Kuvert to knock on the router, tell more than it has to, or wait for ever.
 
+use image::ImageDecoder as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,18 +86,61 @@ impl std::fmt::Debug for Picture {
 /// Read by safe code, with a limit: a small file can be a picture that would
 /// fill the memory.
 pub fn decode(data: &[u8]) -> Option<Picture> {
-    let mut r = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
-    let mut l = image::Limits::default();
-    l.max_image_width = Some(12_000);
-    l.max_image_height = Some(12_000);
-    l.max_alloc = Some(200_000_000);
-    r.limits(l);
-    let mut i = r.decode().ok()?;
+    let mut i = whole(data)?;
     if i.width() > MAX_SIDE || i.height() > MAX_SIDE * 3 {
         i = i.resize(MAX_SIDE, MAX_SIDE * 3, image::imageops::FilterType::Triangle);
     }
     let i = i.into_rgba8();
     (i.width() > 3 || i.height() > 3).then(|| Picture { width: i.width(), height: i.height(), rgba: i.into_raw() })
+}
+
+/// A picture as an address that holds all of it.
+pub fn as_address(data: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    use image::ImageFormat as F;
+    let kind = image::guess_format(data).ok().filter(|f| matches!(f, F::Png | F::Jpeg | F::Gif | F::WebP))?;
+    Some(format!("data:{};base64,{}", kind.to_mime_type(), base64::engine::general_purpose::STANDARD.encode(data)))
+}
+
+impl Picture {
+    pub fn png(&self) -> Option<Vec<u8>> {
+        let mut out = std::io::Cursor::new(vec![]);
+        image::write_buffer_with_format(&mut out, &self.rgba, self.width, self.height, image::ColorType::Rgba8, image::ImageFormat::Png)
+            .ok()?;
+        Some(out.into_inner())
+    }
+}
+
+/// The middle of a picture, as a small square.
+pub fn thumb(data: &[u8], side: u32) -> Option<Picture> {
+    let i = whole(data)?;
+    let least = i.width().min(i.height());
+    let i = i.crop_imm((i.width() - least) / 2, (i.height() - least) / 2, least, least);
+    let i = i.thumbnail_exact(side, side).into_rgba8();
+    Some(Picture { width: side, height: side, rgba: i.into_raw() })
+}
+
+const MOST_IN_MEMORY: u64 = 200_000_000;
+
+fn whole(data: &[u8]) -> Option<image::DynamicImage> {
+    let mut r = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
+    let mut l = image::Limits::default();
+    l.max_image_width = Some(12_000);
+    l.max_image_height = Some(12_000);
+    l.max_alloc = Some(MOST_IN_MEMORY);
+    r.limits(l);
+    let mut decoder = r.into_decoder().ok()?;
+    // The limit is only for what the decoder itself needs
+    if decoder.total_bytes() > MOST_IN_MEMORY {
+        return None;
+    }
+    // Phones write beside the picture how they were held
+    let turned = decoder.orientation().ok();
+    let mut i = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(o) = turned {
+        i.apply_orientation(o);
+    }
+    Some(i)
 }
 
 /// All the pictures in a letter that can be had, by their addresses.
@@ -160,6 +204,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_picture_taken_on_its_side() {
+        let mut jpeg = std::io::Cursor::new(vec![]);
+        image::RgbImage::new(40, 20).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let mut jpeg = jpeg.into_inner();
+        let exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut part = vec![0xff, 0xe1, 0, exif.len() as u8 + 2];
+        part.extend(exif);
+        jpeg.splice(2..2, part);
+        let p = decode(&jpeg).unwrap();
+        assert_eq!((p.width, p.height), (20, 40));
+        assert_eq!(thumb(&jpeg, 8).unwrap().rgba.len(), 8 * 8 * 4);
+    }
+
+    #[test]
+    fn a_small_file_that_would_fill_the_memory() {
+        // 7000 × 7000 with 16 bits for each colour: 392 MB, of nothing
+        let mut png = std::io::Cursor::new(vec![]);
+        let black = image::ImageBuffer::<image::Rgba<u16>, _>::new(7000, 7000);
+        black.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        assert!(png.get_ref().len() < 3_000_000 && whole(png.get_ref()).is_none());
+    }
+
+    #[test]
     fn where_letters_may_not_reach() {
         let f = |s: &str| fit(&Url::parse(s).unwrap());
         assert!(f("https://a.example.com/x.png"));
@@ -193,7 +260,10 @@ mod tests {
     fn pictures_with_limits() {
         let mut png = vec![];
         image::DynamicImage::new_rgb8(2000, 10).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        assert_eq!(decode(&png).unwrap().width, MAX_SIDE);
+        let p = decode(&png).unwrap();
+        assert_eq!(p.width, MAX_SIDE);
+        assert!(as_address(&p.png().unwrap()).unwrap().starts_with("data:image/png;base64,iVBOR"));
+        assert!(as_address(b"<svg onload=x>").is_none());
         let mut dot = vec![];
         image::DynamicImage::new_rgb8(1, 1).write_to(&mut std::io::Cursor::new(&mut dot), image::ImageFormat::Png).unwrap();
         assert!(decode(&dot).is_none() && decode(b"GIF89a").is_none() && decode(b"").is_none());

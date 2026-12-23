@@ -12,7 +12,7 @@ StartupNotify=true
 Categories=Network;Email;
 Keywords=mail;e-mail;gmail;hotmail;outlook;inbox;
 Keywords[sv]=mejl;mail;e-post;epost;gmail;hotmail;outlook;inkorg;
-MimeType=x-scheme-handler/mailto;
+MimeType=x-scheme-handler/mailto;message/rfc822;
 Actions=write;quit;
 
 [Desktop Action write]

@@ -22,14 +22,18 @@ pub enum Cmd {
     Mute,
     Block,
     MoveTo,
+    Print,
     Undo,
     Next,
     Previous,
+    NextLetter,
+    LastLetter,
     Open,
     Back,
     Choose,
     ChooseAll,
     Find,
+    FindHere,
     Palette,
     Agent,
     Summary,
@@ -39,6 +43,7 @@ pub enum Cmd {
     Events,
     Brief,
     Waiting,
+    Silent,
     Tidy,
     Sync,
     Lists,
@@ -53,6 +58,7 @@ pub enum Cmd {
     Snoozed,
     Sent,
     Drafts,
+    Files,
     Archived,
     Spammed,
     Trash,
@@ -63,7 +69,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 59] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -79,14 +85,18 @@ impl Cmd {
         Self::Mute,
         Self::Block,
         Self::MoveTo,
+        Self::Print,
         Self::Undo,
         Self::Next,
         Self::Previous,
+        Self::NextLetter,
+        Self::LastLetter,
         Self::Open,
         Self::Back,
         Self::Choose,
         Self::ChooseAll,
         Self::Find,
+        Self::FindHere,
         Self::Palette,
         Self::Agent,
         Self::Summary,
@@ -96,6 +106,7 @@ impl Cmd {
         Self::Events,
         Self::Brief,
         Self::Waiting,
+        Self::Silent,
         Self::Tidy,
         Self::Sync,
         Self::Lists,
@@ -110,6 +121,7 @@ impl Cmd {
         Self::Snoozed,
         Self::Sent,
         Self::Drafts,
+        Self::Files,
         Self::Archived,
         Self::Spammed,
         Self::Trash,
@@ -136,13 +148,17 @@ impl Cmd {
             Self::Mute => tr("Tysta samtalet", "Mute the conversation"),
             Self::Block => tr("Blockera avsändaren", "Block the sender"),
             Self::MoveTo => tr("Flytta till mapp", "Move to folder"),
+            Self::Print => tr("Skriv ut samtalet", "Print the conversation"),
             Self::Undo => tr("Ångra", "Undo"),
             Self::Next => tr("Nästa", "Next"),
             Self::Previous => tr("Föregående", "Previous"),
+            Self::NextLetter => tr("Nästa mejl i samtalet", "Next message in the conversation"),
+            Self::LastLetter => tr("Förra mejlet i samtalet", "Previous message in the conversation"),
             Self::Open => tr("Öppna", "Open"),
             Self::Back => tr("Tillbaka", "Back"),
             Self::Choose => tr("Markera", "Select"),
             Self::ChooseAll => tr("Markera alla", "Select all"),
+            Self::FindHere => tr("Sök i samtalet", "Search in the conversation"),
             Self::Find => tr("Sök", "Search"),
             Self::Palette => tr("Allt i ett fält", "Everything in one field"),
             Self::Agent => tr("AI-agenten", "The AI agent"),
@@ -153,6 +169,7 @@ impl Cmd {
             Self::Events => tr("Till kalendern", "To the calendar"),
             Self::Brief => tr("Dagens post i korthet", "The day's mail in short"),
             Self::Waiting => tr("Vem väntar på svar?", "Who waits for an answer?"),
+            Self::Silent => tr("Vem har inte svarat mig?", "Who has not answered me?"),
             Self::Tidy => tr("Städa inkorgen", "Tidy the inbox"),
             Self::Sync => tr("Hämta mejl", "Get mail"),
             Self::OnlyUnread => tr("Visa bara olästa", "Show only unread"),
@@ -166,6 +183,7 @@ impl Cmd {
             Self::Snoozed => tr("Snoozat", "Snoozed"),
             Self::Sent => tr("Skickat", "Sent"),
             Self::Drafts => tr("Utkast", "Drafts"),
+            Self::Files => tr("Bilagor", "Attachments"),
             Self::Archived => tr("Arkivet", "Archive"),
             Self::Spammed => tr("Skräpposten", "Spam"),
             Self::Trash => tr("Papperskorgen", "Trash"),
@@ -188,6 +206,7 @@ impl Cmd {
                 | Self::Events
                 | Self::Brief
                 | Self::Waiting
+                | Self::Silent
                 | Self::Tidy
         )
     }
@@ -209,15 +228,18 @@ impl Cmd {
             Self::Mute => "kuvert:mute",
             Self::Block => "kuvert:block",
             Self::MoveTo => "folder-symbolic",
+            Self::Print => "document-print-symbolic",
             Self::Undo => "edit-undo-symbolic",
             Self::Next => "pan-down-symbolic",
             Self::Previous => "pan-up-symbolic",
+            Self::NextLetter => "pan-down-symbolic",
+            Self::LastLetter => "pan-up-symbolic",
             Self::Open | Self::NextTab => "go-next-symbolic",
             Self::Back => "go-previous-symbolic",
             Self::Choose | Self::ChooseAll => "object-select-symbolic",
-            Self::Find => "system-search-symbolic",
+            Self::Find | Self::FindHere => "system-search-symbolic",
             Self::Palette | Self::Keys => "input-keyboard-symbolic",
-            Self::Agent | Self::Summary | Self::Replies | Self::Brief | Self::Waiting | Self::Tidy => "kuvert:agent",
+            Self::Agent | Self::Summary | Self::Replies | Self::Brief | Self::Waiting | Self::Silent | Self::Tidy => "kuvert:agent",
             Self::Translate => "kuvert:translate",
             Self::Check => "kuvert:shield",
             Self::Events => "kuvert:calendar",
@@ -228,6 +250,7 @@ impl Cmd {
             Self::UsualSize => "kuvert:usual",
             Self::Sent => "kuvert:sent",
             Self::Drafts => "edit-symbolic",
+            Self::Files => "kuvert:clip",
             Self::Login => "list-add-symbolic",
             Self::Lists => "kuvert:lists",
             Self::Settings => "emblem-system-symbolic",
@@ -251,14 +274,18 @@ impl Cmd {
             Self::Snooze => ("Ctrl+B", "b"),
             Self::Mute => ("", "m"),
             Self::MoveTo => ("Ctrl+Shift+V", "v"),
+            Self::Print => ("Ctrl+P", ""),
             Self::Undo => ("Ctrl+Z", "z"),
             Self::Next => ("↓", "j"),
             Self::Previous => ("↑", "k"),
+            Self::NextLetter => ("", "n"),
+            Self::LastLetter => ("", "p"),
             Self::Open => ("Enter", "o"),
             Self::Back => ("Esc", "u"),
             Self::Choose => ("", "x"),
             Self::ChooseAll => ("Ctrl+A", ""),
-            Self::Find => ("Ctrl+F", "/"),
+            Self::Find => ("Ctrl+L", "/"),
+            Self::FindHere => ("Ctrl+F", ""),
             Self::Palette => ("Ctrl+K", ""),
             Self::Agent => ("Ctrl+J", ""),
             Self::Sync => ("F5", ""),
@@ -272,6 +299,7 @@ impl Cmd {
             Self::Snoozed => ("Ctrl+3", "g b"),
             Self::Sent => ("Ctrl+4", "g t"),
             Self::Drafts => ("Ctrl+5", "g d"),
+            Self::Files => ("Ctrl+7", "g f"),
             Self::Archived => ("Ctrl+6", "g a"),
             Self::Settings => ("Ctrl+,", ""),
             Self::Keys => ("F1", "?"),
@@ -312,9 +340,11 @@ impl Cmd {
             ("u", false) => Self::Unread,
             ("b", false) => Self::Snooze,
             ("v", true) => Self::MoveTo,
+            ("p", false) => Self::Print,
             ("z", false) => Self::Undo,
             ("a", false) => Self::ChooseAll,
-            ("f", false) => Self::Find,
+            ("l", false) => Self::Find,
+            ("f", false) => Self::FindHere,
             ("k", false) => Self::Palette,
             ("j", false) => Self::Agent,
             // "=" is where "+" is on many keyboards
@@ -327,10 +357,29 @@ impl Cmd {
             ("4", _) => Self::Sent,
             ("5", _) => Self::Drafts,
             ("6", _) => Self::Archived,
+            ("7", _) => Self::Files,
             (",", _) => Self::Settings,
             ("q", _) => Self::Quit,
             _ => return None,
         })
+    }
+
+    /// Something that is done to a conversation.
+    pub fn is_for_mail(self) -> bool {
+        matches!(
+            self,
+            Self::Archive
+                | Self::Star
+                | Self::Unread
+                | Self::Snooze
+                | Self::MoveTo
+                | Self::ChooseAll
+                | Self::Reply
+                | Self::ReplyAll
+                | Self::Forward
+                | Self::Undo
+                | Self::NextTab
+        )
     }
 
     /// A single letter, as it is written; `g`: after a g.

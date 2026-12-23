@@ -142,6 +142,11 @@ impl Look {
         self.colored(rest, over, down, if on { self.accent_text } else { self.text }, radius)
     }
 
+    /// A line in a list, that the keys may be at.
+    pub fn row(self, at: bool) -> cosmic::theme::Button {
+        if at { self.colored(self.hover, self.hover, self.press, self.text, self.m) } else { self.flat(false, self.m) }
+    }
+
     pub fn colored(self, rest: Color, over: Color, down: Color, ink: Color, radius: f32) -> cosmic::theme::Button {
         let accent = self.accent;
         let look = self;

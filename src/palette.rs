@@ -6,6 +6,7 @@ use cosmic::iced::Length;
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::keyboard::key::Named;
 use cosmic::widget::{Id, button, column, container, row, text_input};
+use kuvert_core::ask::Task as Ask;
 use kuvert_core::store::{Role, View};
 use kuvert_core::{fuzzy, tr};
 
@@ -79,7 +80,11 @@ impl App {
                     | Cmd::Translate
                     | Cmd::Check
             );
-            if (ai && !self.panel.installed) || (needs && !target) || matches!(c, Cmd::Palette | Cmd::Next | Cmd::Previous | Cmd::Back) {
+            if (ai && !self.panel.installed)
+                || (needs && !target)
+                || (c == Cmd::Print && (self.open.is_none() || self.writing.is_some()))
+                || matches!(c, Cmd::Palette | Cmd::Next | Cmd::Previous | Cmd::NextLetter | Cmd::LastLetter | Cmd::Back)
+            {
                 continue;
             }
             let bonus = if needs { 6 } else { 4 };
@@ -97,6 +102,16 @@ impl App {
                     message: Message::Go(Place::Mail(View::Folder(f.id))),
                 },
             );
+        }
+        for s in &self.searches {
+            let c = Choice {
+                icon: "system-search-symbolic",
+                title: s.name.clone(),
+                more: s.body.clone(),
+                keys: "",
+                message: Message::Find(s.body.clone()),
+            };
+            add(3, c);
         }
         v.sort_by_key(|(p, _)| std::cmp::Reverse(*p));
         let mut v: Vec<Choice> = v.into_iter().map(|(_, c)| c).collect();
@@ -129,9 +144,20 @@ impl App {
                     keys: "",
                     message: Message::Panel(crate::panel::PanelMessage::Find(q.into())),
                 });
+                v.push(Choice {
+                    icon: "kuvert:agent",
+                    title: format!("{} ”{q}”", tr("Fråga alla mejl", "Ask all mail")),
+                    more: String::new(),
+                    keys: "",
+                    message: Message::Panel(crate::panel::PanelMessage::Ask(Ask::Mailbox(q.into(), vec![]))),
+                });
             }
         }
-        v.truncate(SHOWN + 3);
+        v.truncate(SHOWN + 4);
+        // A question is more likely to be asked than to be looked for
+        if q.ends_with('?') && self.panel.installed {
+            v.rotate_right(1);
+        }
         v
     }
 

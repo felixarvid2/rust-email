@@ -28,8 +28,28 @@ const FOLDERS: usize = 40;
 const SMTP_PATIENCE: Duration = Duration::from_secs(90);
 /// How many are fetched the first time, and when older ones are asked for.
 const PAGE: u32 = 300;
+/// How many changes the server is asked for at once.
+const TOGETHER: usize = 100;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Does {
+    /// Star or seen, on or off.
+    Flag(bool, bool),
+    Move(i64),
+    Delete,
+}
+
+/// The same thing done with several.
+struct Alike {
+    folder: i64,
+    validity: u32,
+    does: Does,
+    uids: Vec<u32>,
+}
 /// Those that are larger wait until they are opened.
 const LARGE: u64 = 400_000;
+/// One that is told of is fetched first, if it is smaller than this.
+const SMALL: u64 = 300_000;
 const HUGE: u64 = 80_000_000;
 const AROUND: Duration = Duration::from_secs(5 * 60);
 
@@ -55,12 +75,16 @@ pub enum Event {
     Body(i64),
     NoBody(i64, String),
     Sent(i64),
+    /// A draft is among those on the server, or will not come there now.
+    Kept(i64),
     NotSent(i64, String),
     /// The account may not send as usual: the user has to log in again and
     /// give leave for the other way.
     NoSmtp(i64),
     /// The server has looked; how many it found that were not here.
     Searched(i64, Result<usize, String>),
+    /// All that is in a folder has come, or as much as could be got.
+    Whole(i64),
     /// Something that the server would not do.
     Refused(String),
 }
@@ -75,7 +99,9 @@ pub enum Command {
     /// A folder is looked at.
     Folder(i64),
     Older(i64),
-    Search(Query),
+    /// All that is in a folder, as it is to be emptied.
+    Whole(i64),
+    Search(Box<Query>),
     NewFolder(String),
 }
 
@@ -193,7 +219,9 @@ impl Engine {
             commands: rx,
             known: false,
             held: None,
+            rest: vec![],
             folders: HashMap::new(),
+            no_drafts: false,
         };
         let sender = Sender {
             account: account.id,
@@ -261,8 +289,13 @@ struct Reader {
     known: bool,
     /// What the user asked for when the connection turned out to be dead.
     held: Option<Command>,
+    /// Folders that all is asked for of, when nobody waits for anything else.
+    rest: Vec<i64>,
     /// How the user's own folders looked when they were last looked through.
     folders: HashMap<i64, Vec<u32>>,
+    /// What is put among the drafts cannot be found there again, so nothing
+    /// more is.
+    no_drafts: bool,
 }
 
 impl Reader {
@@ -377,11 +410,19 @@ impl Reader {
             if self.work(&mut c).await? {
                 continue;
             }
+            if let Some(id) = self.rest.pop() {
+                self.command(&mut c, Command::Whole(id)).await?;
+                continue;
+            }
             if inbox {
                 inbox = false;
                 self.say(Event::State(self.account, State::Busy));
                 self.sync_role(&mut c, Role::Inbox).await?;
                 self.known = true;
+                continue;
+            }
+            // After the inbox: on a bad line it may take long, or come to nothing
+            if self.draft(&mut c).await? {
                 continue;
             }
             if round.is_none_or(|t| t.elapsed() > AROUND) {
@@ -414,9 +455,10 @@ impl Reader {
                 inbox = true;
                 continue;
             }
-            let next = self
-                .store
-                .next_op(self.account)?
+            let next = [self.store.next_op(self.account)?, self.store.next_draft(self.account)?]
+                .into_iter()
+                .flatten()
+                .min()
                 .map_or(AROUND, |t| Duration::from_secs(u64::try_from(t - when::now()).unwrap_or(0).max(1)));
             let woken = c.wait(next.min(AROUND), self.commands.recv()).await.map_err(|(f, cmd)| {
                 self.held = cmd.flatten();
@@ -463,6 +505,26 @@ impl Reader {
                 }
             },
             Command::Older(id) => self.older(c, id).await.or_else(lost),
+            Command::Whole(id) => {
+                // Or nothing is known of it yet
+                let mut r = if self.store.floor(id)? == 0 { self.sync(c, id).await } else { Ok(()) };
+                for _ in 0..100 {
+                    if r.is_err() {
+                        break;
+                    }
+                    // What the user does meanwhile goes first
+                    if !self.commands.is_empty() {
+                        self.rest.push(id);
+                        return Ok(());
+                    }
+                    if self.store.floor(id)? <= 1 {
+                        break;
+                    }
+                    r = self.older(c, id).await;
+                }
+                self.say(Event::Whole(id));
+                r.or_else(lost)
+            }
             Command::Search(q) => {
                 let r = self.search(c, &q).await;
                 self.say(Event::Searched(self.account, r.as_ref().map(|n| *n).map_err(|f| f.words().to_string())));
@@ -527,7 +589,14 @@ impl Reader {
         let (exists, validity) = c.select(&name).await?;
         c.looks();
         self.store.validity(folder, validity)?;
-        self.look_through(c, folder, role, exists).await?;
+        let whole = self.look_through(c, folder, role, exists).await?;
+        if role == Role::Drafts && whole && self.store.drafts_seen(folder)? > 0 {
+            self.say(Event::Changed);
+        }
+        if role == Role::Drafts {
+            // All of them, as one that is not known of may have been sent
+            self.whole(c, folder, 20).await?;
+        }
         // What was moved here should have been among those
         for (id, message_id) in self.store.unsettled(folder)? {
             let uid = c.find(&message_id).await?;
@@ -537,7 +606,14 @@ impl Reader {
         Ok(())
     }
 
-    async fn look_through(&mut self, c: &mut Conn, folder: i64, role: Role, exists: u32) -> Result<(), Fail> {
+    /// Gmail has what is being written among all the mail too.
+    fn has_drafts_too(&self, role: Role) -> bool {
+        role == Role::Archive && self.login.provider == Provider::Google
+    }
+
+    /// True if all that is there is known now.
+    async fn look_through(&mut self, c: &mut Conn, folder: i64, role: Role, exists: u32) -> Result<bool, Fail> {
+        let not_drafts = self.has_drafts_too(role);
         let known: HashMap<u32, _> = self.store.uids(folder)?.into_iter().collect();
         if exists == 0 {
             if !known.is_empty() {
@@ -548,7 +624,7 @@ impl Reader {
                 // All of it is known, and the first that comes is new
                 self.store.set_floor(folder, 1)?;
             }
-            return Ok(());
+            return Ok(true);
         }
         let floor = self.store.floor(folder)?;
         if floor == 0 {
@@ -558,8 +634,9 @@ impl Reader {
             let mut lowest = u32::MAX;
             while to >= first {
                 let from = to.saturating_sub(74).max(first);
-                let got = c.heads(&format!("{from}:{to}"), false).await?;
+                let mut got = c.heads(&format!("{from}:{to}"), false).await?;
                 lowest = got.iter().map(|a| a.uid).min().unwrap_or(lowest).min(lowest);
+                got.retain(|a| !(not_drafts && a.draft));
                 self.store.arrived(folder, &got)?;
                 self.say(Event::Changed);
                 if from == 1 {
@@ -569,66 +646,88 @@ impl Reader {
             }
             if lowest == u32::MAX {
                 // They went away meanwhile, or the server is confused
-                return Ok(());
+                return Ok(false);
             }
             self.store.set_floor(folder, if first == 1 { 1 } else { lowest })?;
-            return Ok(());
+            return Ok(first == 1);
         }
         let mut now = c.marks(&format!("{floor}:*")).await?;
         if now.is_empty() {
             // There are some, but the server shows none: it is not to be
             // taken to mean that all are gone
-            return Ok(());
+            return Ok(false);
         }
         // "n:*" always gives the last one, though it be below
-        now.retain(|(uid, _)| *uid >= floor);
+        now.retain(|(uid, ..)| *uid >= floor);
         let below: Vec<u32> = known.keys().copied().filter(|u| *u < floor).collect();
         for some in below.chunks(500) {
             now.extend(c.marks(&imap::set(some)).await?);
         }
-        let there: HashSet<u32> = now.iter().map(|(u, _)| *u).collect();
+        now.retain(|(.., draft)| !(not_drafts && *draft));
+        let there: HashSet<u32> = now.iter().map(|(u, ..)| *u).collect();
         let gone: Vec<u32> = known.keys().copied().filter(|u| !there.contains(u)).collect();
         let mut changed = !gone.is_empty();
         self.store.gone(folder, &gone)?;
-        let marks: Vec<_> = now.iter().filter(|(u, f)| known.get(u).is_some_and(|k| k != f)).copied().collect();
+        let marks: Vec<_> = now.iter().filter(|(u, f, _)| known.get(u).is_some_and(|k| k != f)).map(|(u, f, _)| (*u, *f)).collect();
         changed |= self.store.flags_now(folder, &marks)? > 0;
         // Read after the marks: one may have been moved meanwhile
         let leaving = self.store.leaving(folder)?;
-        let mut new: Vec<u32> = now.iter().map(|(u, _)| *u).filter(|u| !known.contains_key(u) && !leaving.contains(u)).collect();
+        let mut new: Vec<u32> = now.iter().map(|(u, ..)| *u).filter(|u| !known.contains_key(u) && !leaving.contains(u)).collect();
         new.sort_unstable_by(|a, b| b.cmp(a));
         for some in new.chunks(75) {
             let ids = self.store.arrived(folder, &c.heads(&imap::set(some), true).await?)?;
             self.say(Event::Changed);
             changed = false;
             if role == Role::Inbox && self.known && !ids.is_empty() {
-                self.tell_of(&ids)?;
+                self.tell_of(c, &ids).await?;
             }
         }
         if changed {
             self.say(Event::Changed);
         }
-        Ok(())
+        Ok(floor == 1)
     }
 
-    fn tell_of(&self, ids: &[i64]) -> Result<(), Fail> {
-        let mut v = vec![];
+    /// Those that are few are fetched at once, so that what they say, and a
+    /// code in them, can be told of too.
+    async fn tell_of(&self, c: &mut Conn, ids: &[i64]) -> Result<(), Fail> {
+        let (mut v, mut some) = (vec![], vec![]);
         for id in ids {
             if let Some(m) = self.store.message(*id)?
                 && !m.flags.seen
-                && m.head.category != Category::News
+                && self.store.place_of(*id)?.0 != Category::News
                 && !m.head.from.is(&self.login.email)
             {
                 v.push(*id);
+                some.extend(m.uid.filter(|_| m.size < SMALL).map(|u| (*id, u)));
             }
         }
-        if !v.is_empty() {
-            self.say(Event::New(v));
+        if v.is_empty() {
+            return Ok(());
+        }
+        let got = if v.len() <= 3 { self.fetch(c, &some).await } else { Ok(HashSet::new()) };
+        let any = got.as_ref().is_ok_and(|g| !g.is_empty());
+        self.say(Event::New(v));
+        if any {
+            self.say(Event::Changed);
+        }
+        got.map(|_| ())
+    }
+
+    /// `most`: so many times more is asked for.
+    async fn whole(&mut self, c: &mut Conn, folder: i64, most: usize) -> Result<(), Fail> {
+        for _ in 0..most {
+            if self.store.floor(folder)? <= 1 {
+                break;
+            }
+            self.older(c, folder).await?;
         }
         Ok(())
     }
 
     async fn older(&mut self, c: &mut Conn, folder: i64) -> Result<(), Fail> {
-        let Some((name, _)) = self.store.folder(folder)? else { return Ok(()) };
+        let Some((name, role)) = self.store.folder(folder)? else { return Ok(()) };
+        let not_drafts = self.has_drafts_too(role);
         let floor = self.store.floor(folder)?;
         if floor <= 1 {
             return Ok(());
@@ -640,7 +739,9 @@ impl Reader {
         let all = c.search(&[format!("UID 1:{}", floor - 1)]).await?;
         let some = &all[..all.len().min(PAGE as usize)];
         for part in some.chunks(75) {
-            self.store.arrived(folder, &c.heads(&imap::set(part), true).await?)?;
+            let mut got = c.heads(&imap::set(part), true).await?;
+            got.retain(|a| !(not_drafts && a.draft));
+            self.store.arrived(folder, &got)?;
             self.say(Event::Changed);
         }
         self.store.set_floor(folder, if some.len() == all.len() { 1 } else { *some.last().unwrap_or(&1) })?;
@@ -664,7 +765,7 @@ impl Reader {
         }
         let mut found = 0;
         for f in folders {
-            let Some((name, _)) = self.store.folder(f)? else { continue };
+            let Some((name, role)) = self.store.folder(f)? else { continue };
             let (exists, validity) = c.select(&name).await?;
             // One that has never been looked at has no floor to stand on yet
             if exists == 0 || self.store.validity(f, validity)? {
@@ -693,8 +794,10 @@ impl Reader {
             };
             let hits: Vec<u32> = hits.into_iter().take(80).filter(|u| !known.contains(u)).collect();
             if !hits.is_empty() {
-                self.store.arrived(f, &c.heads(&imap::set(&hits), true).await?)?;
-                found += hits.len();
+                let mut got = c.heads(&imap::set(&hits), true).await?;
+                got.retain(|a| !(a.draft && self.has_drafts_too(role)));
+                self.store.arrived(f, &got)?;
+                found += got.len();
                 // The words, so that they are found here too
                 let (mut some, mut size) = (vec![], 0);
                 for (id, folder, uid, s) in self.store.wordless(self.account, LARGE, 400)? {
@@ -783,17 +886,101 @@ impl Reader {
         let v = self.store.waiting(self.account, when::now())?;
         let any = !v.is_empty();
         let mut look: HashSet<i64> = HashSet::new();
-        for w in v {
-            if !self.store.begin(w.id)? {
+        let mut rest = &v[..];
+        while !rest.is_empty() {
+            let (what, n) = self.alike(rest)?;
+            let (now, later) = rest.split_at(n);
+            rest = later;
+            let now = self.store.begin(now)?;
+            if let Some(what) = what.filter(|_| now.len() > 1)
+                && let Some(to) = self.together(c, &what, &now).await?
+            {
+                self.store.all_done(&now)?;
+                look.extend(to);
                 continue;
             }
-            match self.one(c, &w).await {
+            self.each(c, &now, &mut look).await?;
+        }
+        // They have new numbers where they have come
+        for f in look {
+            self.sync(c, f).await.or_else(lost)?;
+        }
+        Ok(any)
+    }
+
+    /// How many of the first are the same thing done with different messages
+    /// in the same folder, and what that is. One is always one.
+    fn alike(&self, v: &[Waiting]) -> Result<(Option<Alike>, usize), Fail> {
+        let mut first: Option<Alike> = None;
+        for (n, w) in v.iter().take(TOGETHER).enumerate() {
+            let this = match &w.op {
+                Op::Flag { message, star, on } => self.store.message(*message)?.and_then(|m| {
+                    let does = Does::Flag(*star, *on);
+                    Some(Alike { folder: m.folder, validity: 0, does, uids: vec![m.uid?] })
+                }),
+                Op::Move { from, uid: Some(u), validity, to, .. } => {
+                    Some(Alike { folder: *from, validity: *validity, does: Does::Move(*to), uids: vec![*u] })
+                }
+                Op::Delete { from, uid: Some(u), validity, own: false, .. } => {
+                    Some(Alike { folder: *from, validity: *validity, does: Does::Delete, uids: vec![*u] })
+                }
+                _ => None,
+            };
+            match (&mut first, this) {
+                (None, None) => return Ok((None, 1)),
+                (None, t) => first = t,
+                (Some(f), Some(t)) if (f.folder, f.validity, f.does) == (t.folder, t.validity, t.does) => f.uids.extend(t.uids),
+                _ => return Ok((first, n)),
+            }
+        }
+        Ok((first, v.len().min(TOGETHER)))
+    }
+
+    /// Many at once, which is a great deal faster. None if it has to be done
+    /// one by one: then the server says which of them it is that it will not.
+    async fn together(&mut self, c: &mut Conn, a: &Alike, now: &[Waiting]) -> Result<Option<Vec<i64>>, Fail> {
+        let Some((name, _)) = self.store.folder(a.folder)? else { return Ok(None) };
+        let validity = match c.selected().filter(|s| s.name == name) {
+            Some(s) => s.validity,
+            None => match c.select(&name).await {
+                Ok((_, v)) => v,
+                Err(Fail::No(_)) => return Ok(None),
+                Err(f) => return Err(f),
+            },
+        };
+        if self.store.validity(a.folder, validity)? || (a.validity != 0 && a.validity != validity) {
+            return Ok(None);
+        }
+        // Some may have been taken back since they were counted
+        let uids = match self.alike(now)? {
+            (Some(b), n) if n == now.len() => b.uids,
+            _ => return Ok(None),
+        };
+        let all = imap::set(&uids);
+        let (r, to) = match a.does {
+            Does::Flag(star, on) => (c.mark(&all, star, on).await, None),
+            Does::Move(to) => {
+                let Some((there, _)) = self.store.folder(to)? else { return Ok(None) };
+                (c.move_to(&all, &there).await, Some(to))
+            }
+            Does::Delete => (c.delete(&all).await, None),
+        };
+        match r {
+            Ok(()) => Ok(Some(to.into_iter().collect())),
+            Err(Fail::No(_)) => Ok(None),
+            Err(f) => Err(f),
+        }
+    }
+
+    async fn each(&mut self, c: &mut Conn, v: &[Waiting], look: &mut HashSet<i64>) -> Result<(), Fail> {
+        for w in v {
+            match self.one(c, w).await {
                 Ok(to) => {
                     self.store.done(w.id)?;
                     look.extend(to);
                 }
                 Err(Fail::No(s)) => {
-                    if self.store.failed(&w)? {
+                    if self.store.failed(w)? {
                         self.say(Event::Refused(format!(
                             "{} ({s})",
                             tr(
@@ -807,11 +994,65 @@ impl Reader {
                 Err(f) => return Err(f),
             }
         }
-        // They have new numbers where they have come
-        for f in look {
-            self.sync(c, f).await.or_else(lost)?;
+        Ok(())
+    }
+
+    /// Puts a draft that has been changed here among those on the server, so
+    /// that it can be gone on with on the phone. True if there was one.
+    async fn draft(&mut self, c: &mut Conn) -> Result<bool, Fail> {
+        let Some((id, d)) = self.store.draft_due(self.account, when::now())? else { return Ok(false) };
+        let there = self.store.folder_of(self.account, Role::Drafts)?.filter(|_| !self.no_drafts);
+        let r = match there {
+            Some(f) => self.put_draft(c, f, id, &d).await,
+            None => Ok(false),
+        };
+        match r {
+            Ok(true) => {}
+            // Not before it has been changed
+            Ok(false) => self.store.draft_waits(id, &d, None)?,
+            Err(Fail::No(s) | Fail::Here(s)) => {
+                eprintln!("kuvert: {s}");
+                self.store.draft_waits(id, &d, Some(when::now() + 3600))?;
+            }
+            Err(f) => return Err(f),
         }
-        Ok(any)
+        self.say(Event::Kept(id));
+        Ok(true)
+    }
+
+    async fn put_draft(&mut self, c: &mut Conn, folder: i64, id: i64, d: &compose::Draft) -> Result<bool, Fail> {
+        let Some((name, _)) = self.store.folder(folder)? else { return Ok(false) };
+        let Some(from) = self.store.accounts()?.into_iter().find(|a| a.id == self.account).map(|a| a.address_of(&d.from)) else {
+            return Ok(false);
+        };
+        let draft = d.clone();
+        let built = tokio::task::spawn_blocking(move || draft.unfinished(&from)).await.map_err(|e| Fail::Here(e.to_string()))??;
+        let Some(b) = built else { return Ok(false) };
+        if !self.store.draft_goes(id, &b.message_id)? {
+            return Ok(true);
+        }
+        if c.put_draft(&name, &b.raw, &b.message_id).await?.is_none() {
+            self.no_drafts = true;
+            return Ok(false);
+        }
+        self.store.draft_went(id, self.account, d, &b.message_id)?;
+        self.work(c).await?;
+        self.sync(c, folder).await?;
+        self.say(Event::Changed);
+        Ok(true)
+    }
+
+    /// Takes away for good what Kuvert itself has put among the drafts.
+    async fn take_away(&self, c: &mut Conn, uid: u32, message_id: &str) -> Result<(), Fail> {
+        let trash = self.store.folder_of(self.account, Role::Trash)?.map(|f| self.store.folder(f)).transpose()?.flatten();
+        let Some((trash, _)) = trash.filter(|_| self.login.provider == Provider::Google) else { return c.delete(&uid.to_string()).await };
+        // At Gmail it would only lose its label, and be left among all the mail
+        c.move_to(&uid.to_string(), &trash).await?;
+        c.select(&trash).await?;
+        match c.find(message_id).await? {
+            Some(uid) => c.delete(&uid.to_string()).await,
+            None => Ok(()),
+        }
     }
 
     /// The folders to look through after it.
@@ -822,7 +1063,7 @@ impl Reader {
                 // It is gone, and so is what was to be done
                 None => return Ok(vec![]),
             },
-            Op::Move { from, uid, message_id, validity, .. } | Op::Delete { from, uid, message_id, validity } => {
+            Op::Move { from, uid, message_id, validity, .. } | Op::Delete { from, uid, message_id, validity, .. } => {
                 (*from, *uid, message_id.clone(), *validity)
             }
         };
@@ -834,12 +1075,14 @@ impl Reader {
         // A number from before the server began to count again is that of
         // another message now
         let anew = self.store.validity(folder, validity)? || (then != 0 && then != validity);
+        let own = matches!(w.op, Op::Delete { own: true, .. });
         let uid = match uid.filter(|_| !anew) {
             Some(u) => u,
-            None => c
-                .find(&message_id)
-                .await?
-                .ok_or_else(|| Fail::No(tr("mejlet finns inte där längre", "the message is no longer there").into()))?,
+            None => match c.find(&message_id).await? {
+                Some(u) => u,
+                None if own => return Ok(vec![]),
+                None => return Err(Fail::No(tr("mejlet finns inte där längre", "the message is no longer there").into())),
+            },
         };
         // One that went on before its number was known may have been listed
         // where it was for a moment
@@ -848,13 +1091,14 @@ impl Reader {
             _ => vec![],
         };
         match &w.op {
-            Op::Flag { star, on, .. } => c.mark(uid, *star, *on).await?,
+            Op::Flag { star, on, .. } => c.mark(&uid.to_string(), *star, *on).await?,
             Op::Move { to, .. } => {
                 let Some((there, _)) = self.store.folder(*to)? else { return Ok(vec![]) };
-                c.move_to(uid, &there).await?;
+                c.move_to(&uid.to_string(), &there).await?;
                 look.push(*to);
             }
-            Op::Delete { .. } => c.delete(uid).await?,
+            Op::Delete { .. } if own => self.take_away(c, uid, &message_id).await?,
+            Op::Delete { .. } => c.delete(&uid.to_string()).await?,
         }
         Ok(look)
     }

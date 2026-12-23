@@ -8,9 +8,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-fn dir(var: &str, fallback: &str) -> PathBuf {
-    let base = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(fallback));
-    base.join("kuvert")
+fn base(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(fallback))
+}
+
+pub(crate) fn config_home() -> PathBuf {
+    base("XDG_CONFIG_HOME", ".config")
+}
+
+pub(crate) fn data_home() -> PathBuf {
+    base("XDG_DATA_HOME", ".local/share")
 }
 
 pub fn home() -> PathBuf {
@@ -18,11 +25,11 @@ pub fn home() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    dir("XDG_CONFIG_HOME", ".config")
+    config_home().join("kuvert")
 }
 
 pub fn data_dir() -> PathBuf {
-    dir("XDG_DATA_HOME", ".local/share")
+    data_home().join("kuvert")
 }
 
 /// A folder that only the user can look into.
@@ -69,15 +76,23 @@ pub struct Config {
     pub split: bool,
     /// Two rows for each conversation in the list, and not three.
     pub dense: bool,
+    /// The next conversation is opened when one is archived or thrown away.
+    pub open_next: bool,
     /// Single letters do things, as in Gmail.
     pub letter_keys: bool,
     pub notify: bool,
+    /// Only of mail from those that the user cares most about.
+    pub notify_dear: bool,
     /// Goes on getting mail when its window is closed.
     pub background: bool,
     /// The user has been told of that.
     pub background_told: bool,
     /// How large the text in the messages is, in percent.
     pub text_size: u32,
+    /// Words that are spelled wrong are marked.
+    pub spelling: bool,
+    /// Those that are right although no dictionary has them.
+    pub words: Vec<String>,
     /// Senders whose pictures are fetched from the network without asking.
     pub pictures_from: Vec<String>,
     /// Accounts that Microsoft does not let send with SMTP.
@@ -90,6 +105,8 @@ pub struct Config {
     /// What it writes is to sound like the user: it reads some of what the
     /// user has sent.
     pub agent_style: bool,
+    /// It reads the files too, and not only the messages.
+    pub agent_files: bool,
     pub oauth: Clients,
 }
 
@@ -99,16 +116,21 @@ impl Default for Config {
             undo_seconds: 10,
             split: true,
             letter_keys: true,
+            open_next: true,
             notify: true,
+            notify_dear: false,
             background: true,
             background_told: false,
             text_size: 100,
             dense: false,
+            spelling: true,
+            words: vec![],
             pictures_from: vec![],
             no_smtp: vec![],
             agent_reader: None,
             agent_only_here: false,
             agent_style: false,
+            agent_files: false,
             oauth: Clients::default(),
         }
     }
@@ -148,8 +170,7 @@ const AUTOSTART: &str =
     "[Desktop Entry]\nType=Application\nName=Kuvert\nIcon=se.kuvert.Kuvert\nExec=kuvert --background\nTerminal=false\nNoDisplay=true\n";
 
 fn autostart_file() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config"));
-    base.join("autostart/se.kuvert.Kuvert.desktop")
+    config_home().join("autostart/se.kuvert.Kuvert.desktop")
 }
 
 /// Whether Kuvert begins when the user logs in to the computer.
