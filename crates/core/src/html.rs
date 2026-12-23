@@ -637,7 +637,7 @@ impl Layout {
             None if st.heading > 0 => Kind::Heading(st.heading),
             None => Kind::Text,
         };
-        self.page.blocks.push(Block::Text { spans, kind, quote: st.quote });
+        self.page.blocks.push(Block::Text { spans: told_apart(spans), kind, quote: st.quote });
     }
 
     fn write(&mut self, text: &str, st: &Style) {
@@ -769,7 +769,7 @@ impl Layout {
                     self.page.blocks.push(Block::Rule);
                 }
             }
-            "b" | "strong" | "th" => {
+            "b" | "strong" => {
                 new.span.bold = true;
                 self.children(h, &new, depth);
             }
@@ -855,8 +855,8 @@ impl Layout {
                 self.button(h, from);
             }
             "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "nav" | "center" | "tbody" | "thead"
-            | "tfoot" | "td" | "caption" | "dl" | "dt" | "dd" | "figure" | "figcaption" | "fieldset" | "form" | "legend" | "details"
-            | "summary" => {
+            | "tfoot" | "td" | "th" | "caption" | "dl" | "dt" | "dd" | "figure" | "figcaption" | "fieldset" | "form" | "legend"
+            | "details" | "summary" => {
                 // The number of an item stands before its first paragraph
                 let marker = if self.spans.is_empty() { self.marker.take() } else { None };
                 self.flush(st);
@@ -1150,6 +1150,27 @@ impl Layout {
     }
 }
 
+/// Links after each other are not seen as one: the space is not in them.
+fn told_apart(spans: Vec<Span>) -> Vec<Span> {
+    let mut v: Vec<Span> = Vec::with_capacity(spans.len());
+    for mut s in spans {
+        if let Some(last) = v.last_mut()
+            && last.link.is_some()
+            && s.link.is_some()
+            && last.link != s.link
+        {
+            let (a, b) = (last.text.trim_end_matches(' ').len(), s.text.trim_start_matches(' ').len());
+            if a > 0 && b > 0 && (a < last.text.len() || b < s.text.len()) {
+                last.text.truncate(a);
+                s.text.drain(..s.text.len() - b);
+                v.push(Span { text: " ".into(), ..Span::default() });
+            }
+        }
+        v.push(s);
+    }
+    v
+}
+
 /// Whether the words of a cell stand at its right side. Some say so for the
 /// paragraph in it.
 fn to_the_right(h: &Handle, depth: usize) -> bool {
@@ -1165,6 +1186,10 @@ fn to_the_right(h: &Handle, depth: usize) -> bool {
 
 /// Whether it has a colour behind it that is more than a shade of paper.
 fn painted(h: &Handle) -> bool {
+    let named = |c: &str| c.starts_with("btn") || c.starts_with("button") || c.ends_with("-btn") || c.ends_with("-button");
+    if attr(h, "class").is_some_and(|c| c.to_lowercase().split_whitespace().any(named)) {
+        return true;
+    }
     let style = attr(h, "style").unwrap_or_default();
     let behind = css(&style, "background-color").or(css(&style, "background")).map(String::from).or_else(|| attr(h, "bgcolor"));
     behind.and_then(|b| ink(&b)).is_some_and(|c| {
@@ -1498,6 +1523,8 @@ mod tests {
         let tile = |t: &str| format!("<span style='display:inline-block;width:30px'>{t}</span>");
         assert_eq!(words(&["4", "8", "2"].map(tile).concat()), "482");
         assert_eq!(words(&format!("<b>Hem</b>{}{}", tile("Om <b>oss</b>"), tile("Kontakt"))), "Hem Om oss Kontakt");
+        let p = from_html("<a href='https://a.example/1'>Hem </a><a href='https://a.example/2'>Kontakt</a>");
+        assert!(matches!(&p.blocks[0], Block::Text { spans, .. } if spans.len() == 3 && spans[1].link.is_none()), "{p:?}");
         // The size of a box is not that of what is in it
         for h in [
             "<td style='font-size:0px'><div style='font-size:16px'>A</div></td>",
@@ -1603,6 +1630,12 @@ mod tests {
             )),
             [true, true]
         );
+        assert_eq!(is(&format!("<table class='btn btn-primary'><tr><td>{a}</td></tr></table>")), [true]);
+        // Some lay out all of the letter in such
+        let p =
+            from_html("<table><tr><th class=columns><p>Hej</p><p>Vi ses</p></th></tr></table><table><tr><th>A</th><th>B</th></tr></table>");
+        let bold: Vec<bool> = p.blocks.iter().map(|b| matches!(b, Block::Text { spans, .. } if spans[0].bold)).collect();
+        assert_eq!(bold, [false, false, true]);
         // Paper, words around it, or nowhere to go
         assert_eq!(is(&format!("<td bgcolor=#f4f4f4>{a}</td><div style='background:#fff'>{a}</div>")), [false, false]);
         assert_eq!(is(&format!("<div style='background:#000'>Eller {a}</div><div style='background:#000'>Hej</div>")), [false, false]);
