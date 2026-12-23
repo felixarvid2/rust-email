@@ -183,6 +183,10 @@ pub enum ReaderMessage {
     Saved(Result<String, String>),
     Original(i64),
     Print(i64),
+    /// A new message, with that one as a file.
+    AsFile(i64),
+    /// The same once more, to change something in it first.
+    Again(i64),
     /// The whole message, as a file that every mail program can read.
     Keep(i64),
     Select(i64),
@@ -493,6 +497,11 @@ impl App {
                     |r| say(ReaderMessage::Saved(r)),
                 )
             }
+            ReaderMessage::AsFile(id) => self.send_as_file(id),
+            ReaderMessage::Again(id) => match find(self, id) {
+                Some((m, _)) => self.send_again(id, m.account),
+                None => Task::none(),
+            },
             ReaderMessage::Keep(id) => {
                 let Some((m, _)) = find(self, id) else { return Task::none() };
                 blocking(
@@ -1141,6 +1150,12 @@ fn letter_menu(look: Look, l: &Letter) -> Element<'_, Message> {
         (Cmd::ReplyAll.icon(), Cmd::ReplyAll.title().to_string(), say(ReaderMessage::Answer(compose::Kind::ReplyAll, id))),
         (Cmd::Forward.icon(), Cmd::Forward.title().to_string(), say(ReaderMessage::Answer(compose::Kind::Forward, id))),
     ];
+    if l.read.is_some() {
+        if l.m.role == Role::Sent {
+            v.push(("kuvert:write", tr("Skicka igen …", "Send again …").into(), say(ReaderMessage::Again(id))));
+        }
+        v.push(("kuvert:clip", tr("Vidarebefordra som bilaga", "Forward as a file").into(), say(ReaderMessage::AsFile(id))));
+    }
     if let Some(r) = &l.read {
         v.push(("insert-text-symbolic", tr("Markera text", "Select text").into(), say(ReaderMessage::Select(id))));
         v.push((

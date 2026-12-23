@@ -29,7 +29,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Avanmälan med ett tryck | Gmail, Apple Mail | |
 | Alla prenumerationer på ett ställe, de du läser minst först | Gmail, Outlook | |
 | Behåll bara det senaste brevet från en avsändare, så slängs de äldre av sig själva | Outlook | |
-| Sök med `från:anna har:bilaga -utkast större:5M i:skickat`, eller tryck på förslagen under fältet | Gmail | Ctrl+L |
+| Sök med `från:anna har:bilaga -utkast äldre:6m större:5M i:skickat`, eller tryck på förslagen under fältet | Gmail | Ctrl+L |
 | Spara en sökning, så ligger den i sidofältet | Thunderbird, Apple Mail, Outlook | |
 | Sök i samtalet som är öppet, och gå från träff till träff | Gmail, Apple Mail | Ctrl+F |
 | Gör någon till favorit: mejlen är alltid viktiga, och du kan få aviseringar bara från favoriter | Apple Mail, Outlook | |
@@ -43,6 +43,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Lägg alltid mejl från en avsändare i en viss mapp, som skapas på stället | Gmail, Outlook, Thunderbird | `v` |
 | Påminnelse om ingen svarar | Gmail, Superhuman, Spark | |
 | Mallar för det du ofta skriver | Gmail, Outlook, Spark | |
+| Skicka ett gammalt mejl igen med ändringar, eller vidarebefordra ett som bilaga | Thunderbird, Outlook | |
 | Svara på bara det du har markerat i mejlet | Thunderbird, Apple Mail | |
 | Skriv från fler av dina adresser, och svara från den mejlet kom till | Gmail, Outlook, Thunderbird | |
 | Börja på ett utkast här och fortsätt på telefonen, eller tvärtom | Gmail, Apple Mail | |
@@ -54,6 +55,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Arkivera eller markera som läst direkt i notisen | Gmail på Android | |
 | Dra in filer i mejlet, eller spara ett mejl som fil | Thunderbird, Apple Mail | |
 | Högerklick för allt som går att göra, Skift och Ctrl för att markera flera | Thunderbird, Outlook, Apple Mail | |
+| Markera alla i en mapp eller sökning, även de som ligger längre ner | Gmail | Ctrl+A |
 | Dra mejl till en mapp, arkivet eller papperskorgen | Alla stora klienter | |
 | Större eller mindre text i mejlen, och en tätare lista | Gmail, Thunderbird, Outlook | Ctrl +/− |
 | Mejl hämtas och skickas när fönstret är stängt | Thunderbird, Outlook | |

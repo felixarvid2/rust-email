@@ -160,6 +160,12 @@ impl Query {
                 ("före" | "before" | "innan", d) if when::parse_day(d).is_some() => {
                     *(if not { &mut q.after } else { &mut q.before }) = when::parse_day(d);
                 }
+                ("nyare" | "newer" | "newer_than", d) if when::days_ago(d).is_some() => {
+                    *(if not { &mut q.before } else { &mut q.after }) = when::days_ago(d);
+                }
+                ("äldre" | "older" | "older_than", d) if when::days_ago(d).is_some() => {
+                    *(if not { &mut q.after } else { &mut q.before }) = when::days_ago(d);
+                }
                 ("större" | "larger", n) if size(n).is_some() => *(if not { &mut q.smaller } else { &mut q.larger }) = size(n),
                 ("mindre" | "smaller", n) if size(n).is_some() => *(if not { &mut q.larger } else { &mut q.smaller }) = size(n),
                 ("i" | "in", r) if place(r).is_some() => {
@@ -317,6 +323,10 @@ mod tests {
         assert_eq!(q.fts_not().unwrap(), "\"påminnelse\"* OR people_from:\"bo\"* OR \"god jul\"*");
         assert_eq!(Query::parse("a -b -från:c larger:10k").imap(), ["TEXT \"a\" NOT TEXT \"b\" NOT FROM \"c\" LARGER 10000"]);
         assert_eq!(Query::parse("segelbåten -möte -x").plain().unwrap().imap(), ["TEXT \"segelb\" NOT TEXT \"x\""]);
+        let q = Query::parse("äldre:6m newer_than:2y");
+        assert_eq!((q.before, q.after), (when::days_ago("6m"), when::days_ago("2y")));
+        let q = Query::parse("-äldre:3d äldre:ek");
+        assert_eq!((q.before, q.after, q.words.len()), (None, when::days_ago("3d"), 1));
         let q = Query::parse("-i:papperskorgen -större:5M -före:2026-01-01 -efter:2026-02-01");
         assert!(q.words.is_empty() && q.not.is_empty() && q.larger.is_none() && q.place.is_none());
         assert_eq!((q.outside, q.smaller), (vec![Role::Trash], Some(5_000_000)));

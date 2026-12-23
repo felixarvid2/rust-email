@@ -1342,8 +1342,8 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
         send = send.push(one.spacing(8).align_y(Vertical::Center));
     }
     let search = tr(
-        "Sök med från: till: med: ämne: har:bilaga är:oläst är:stjärnmärkt är:favorit efter:2026-01-31 före:2026-12-31 i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
-        "Search with from: to: with: subject: has:attachment is:unread is:starred is:favourite after:2026-01-31 before:2026-12-31 in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
+        "Sök med från: till: med: ämne: har:bilaga är:oläst är:stjärnmärkt är:favorit efter:2026-01-31 före:2026-12-31 äldre:6m nyare:2v i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
+        "Search with from: to: with: subject: has:attachment is:unread is:starred is:favourite after:2026-01-31 before:2026-12-31 older:6m newer:2w in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
     );
     column::with_capacity(4)
         .push(title(Cmd::Keys.title()))

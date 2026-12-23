@@ -420,8 +420,14 @@ fn name(part: &mail_parser::MessagePart, mime: &str) -> String {
     }
 }
 
+/// The place of the message itself, when it goes along as a file.
+pub const WHOLE: usize = u32::MAX as usize;
+
 /// One of the files, by its place in `Body::attachments`.
 pub fn attachment(raw: &[u8], index: usize) -> Option<Vec<u8>> {
+    if index == WHOLE {
+        return Some(raw.to_vec()).filter(|r| !r.is_empty());
+    }
     let m = MessageParser::default().parse(raw)?;
     let part = m.attachments().nth(index)?;
     Some(part.contents().to_vec())

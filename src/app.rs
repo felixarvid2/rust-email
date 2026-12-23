@@ -39,6 +39,8 @@ pub type Task = cosmic::app::Task<Message>;
 /// before the server hears of it.
 pub const PATIENCE: i64 = 6;
 const PAGE: usize = 60;
+/// When all are chosen.
+const MANY: usize = 5000;
 /// The window, at first and at the least.
 pub const SIZE: (f32, f32) = (1280.0, 820.0);
 pub const LEAST: (f32, f32) = (420.0, 360.0);
@@ -295,6 +297,8 @@ pub struct App {
     pub seek: Option<Seek>,
     pub files: crate::filed::Page,
     pub chosen: HashSet<i64>,
+    /// Until those that were not in the list are there too.
+    choosing_all: bool,
     dragged: Vec<i64>,
     pub over: Option<Spot>,
     /// The keys that are held down when something is pressed.
@@ -429,6 +433,7 @@ impl Application for App {
             files: crate::filed::Page::default(),
             speller: None,
             chosen: HashSet::new(),
+            choosing_all: false,
             held: keyboard::Modifiers::empty(),
             dragged: vec![],
             over: None,
@@ -670,6 +675,7 @@ impl App {
         self.limit = PAGE;
         self.loaded = false;
         self.chosen.clear();
+        self.choosing_all = false;
         self.hover = None;
         self.menu = None;
         self.scrolled.0 = 0.0;
@@ -698,7 +704,12 @@ impl App {
         if f.turn == self.turn {
             (self.rows, self.saved, self.files.all, self.loaded) = (f.rows, f.saved, f.files, true);
             tasks.push(self.small_pictures());
-            self.chosen.retain(|t| self.rows.iter().any(|r| r.thread == *t));
+            let here: HashSet<i64> = self.rows.iter().map(|r| r.thread).collect();
+            self.chosen.retain(|t| here.contains(t));
+            // Unless something was changed by hand meanwhile
+            if self.choosing_all && here.len() > PAGE && !self.chosen.is_empty() {
+                (self.chosen, self.choosing_all) = (here, false);
+            }
             self.menu.take_if(|m| matches!(m, Menu::Row(t) if !self.rows.iter().any(|r| r.thread == *t)));
         }
         if let Some(l) = self.mailto.take_if(|l| is_file(l)) {
@@ -1983,6 +1994,12 @@ impl App {
             },
             Cmd::ChooseAll => {
                 self.chosen = self.rows.iter().map(|r| r.thread).collect();
+                // Also those that would have come when the list was scrolled
+                self.choosing_all = self.rows.len() >= self.limit && self.limit < MANY;
+                if self.choosing_all {
+                    self.limit = MANY;
+                    return self.refresh();
+                }
                 Task::none()
             }
             Cmd::FindHere if self.open.is_some() && self.writing.is_none() && !(self.narrow() && self.panel.open) => self.seek_start(),

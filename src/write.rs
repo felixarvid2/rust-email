@@ -469,13 +469,47 @@ impl App {
         )
     }
 
+    /// A new message with that one in it, as it came.
+    pub fn send_as_file(&mut self, id: i64) -> Task {
+        let letter = self.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id));
+        let (Some(l), Some(post)) = (letter, self.post.clone()) else { return Task::none() };
+        let (head, account) = (l.m.head.clone(), l.m.account);
+        let mut d = Draft { subject: compose::forwarded(&head.subject), body: self.signature(account), ..Draft::default() };
+        d.from = self.account_of(account).map(|a| a.reached(&head)).unwrap_or_default();
+        let made = move || {
+            let raw = post.store.body(id)?.ok_or_else(|| tr("Mejlet har inte kommit än.", "The message has not come yet."))?;
+            let p = files::temporary(&format!("{}.eml", head.title()), &raw)?;
+            d.source = post.store.name_of(id)?;
+            d.carried.push((p.clone(), id, kuvert_core::message::WHOLE));
+            d.files.push(p);
+            Ok::<_, String>(d)
+        };
+        blocking(made, move |r| match r {
+            Ok(d) => say(WriteMessage::Ready(Box::new(d), account)),
+            Err(e) => Message::Done(Err(e)),
+        })
+    }
+
     /// Opens a draft that was begun in another program.
     pub fn go_on(&mut self, id: i64, account: i64) -> Task {
+        self.go_on_from(id, account, false)
+    }
+
+    /// One that has been sent, to change something in it and send it anew.
+    pub fn send_again(&mut self, id: i64, account: i64) -> Task {
+        self.go_on_from(id, account, true)
+    }
+
+    fn go_on_from(&mut self, id: i64, account: i64, sent: bool) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
         let store = post.store.clone();
         let me = self.account_of(account).cloned();
         let read = move || {
             let Some(mut d) = store.draft_from(id)? else { return Ok(None) };
+            if sent {
+                // It is one of its own, and the old one stays
+                d = Draft { kind: Kind::New, answers: String::new(), refs: vec![], copy: String::new(), ..d };
+            }
             let raw = store.body(id)?.unwrap_or_default();
             let body = kuvert_core::message::body(&raw);
             let mut lost = vec![];
@@ -504,6 +538,7 @@ impl App {
         };
         blocking(read, move |r: Result<Option<(Draft, String)>, String>| match r {
             Ok(Some((d, lost))) => say(WriteMessage::GoOn(Box::new(d), account, lost)),
+            Ok(None) if sent => Message::Done(Err(tr("Mejlet har inte kommit än.", "The message has not come yet.").into())),
             Ok(None) => say(WriteMessage::NotHere(id, account)),
             Err(e) => Message::Done(Err(e)),
         })

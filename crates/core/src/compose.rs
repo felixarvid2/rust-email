@@ -29,6 +29,10 @@ pub enum Kind {
     Forward,
 }
 
+pub fn forwarded(subject: &str) -> String {
+    if FWD.is_match(subject) { subject.to_string() } else { format!("Fwd: {subject}") }
+}
+
 /// As it stands while it is written.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,7 +99,7 @@ impl Draft {
         let mine = |a: &Address| own.iter().any(|o| a.is(o));
         let mut d = Self { kind, ..Self::default() };
         if kind == Kind::Forward {
-            d.subject = if FWD.is_match(&h.subject) { h.subject.clone() } else { format!("Fwd: {}", h.subject) };
+            d.subject = forwarded(&h.subject);
             let mut s = format!(
                 "---------- {} ----------\n{}: {}\n{}: {}\n{}: {}\n{}: {}",
                 tr("Vidarebefordrat mejl", "Forwarded message"),
@@ -361,8 +365,12 @@ impl Draft {
                     format!("The attachments are too large. Together they can be at most {max}.")
                 });
             }
-            let kind = ContentType::parse(files::mime(&shown)).map_err(|e| e.to_string())?;
-            attached.push(Attachment::new(files::safe_name(&shown)).body(std::fs::read(p).map_err(explain)?, kind));
+            let data = std::fs::read(p).map_err(explain)?;
+            // A message in a message may only be sent as it is
+            let plain = || data.is_ascii() && data.split(|b| *b == b'\n').all(|l| l.len() < 990);
+            let kind = if shown.to_lowercase().ends_with(".eml") && plain() { "message/rfc822" } else { files::mime(&shown) };
+            let kind = ContentType::parse(kind).map_err(|e| e.to_string())?;
+            attached.push(Attachment::new(files::safe_name(&shown)).body(data, kind));
         }
         let message = if attached.is_empty() {
             m.multipart(words)
@@ -722,6 +730,25 @@ mod tests {
         d.to = "a@b.se, trasig".into();
         assert!(d.problem().unwrap().contains("trasig"));
         assert!(Draft::default().is_empty() && Draft::default().problem().is_some());
+    }
+
+    #[test]
+    fn a_message_in_a_message() {
+        let send = |inner: &[u8]| {
+            let p = files::temporary("Hej: du.eml", inner).unwrap();
+            let d = Draft { to: "bo@b.se".into(), files: vec![p.clone()], ..Draft::default() };
+            let b = d.build(&me()).unwrap();
+            std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+            let body = crate::message::body(&b.raw);
+            let raw = crate::message::attachment(&b.raw, body.attachments[0].index).unwrap();
+            let same = crate::message::head(&raw).subject;
+            (String::from_utf8_lossy(&b.raw).contains("message/rfc822"), body.attachments.len(), same)
+        };
+        let plain = b"From: a@b.se\r\nSubject: Hej\r\nMIME-Version: 1.0\r\n\r\nText\r\n";
+        assert_eq!(send(plain), (true, 1, "Hej".to_string()));
+        // That kind may not be sent in another form than it has
+        assert_eq!(send("From: a@b.se\r\nSubject: Hej\r\n\r\nPå ön\r\n".as_bytes()), (false, 1, "Hej".to_string()));
+        assert_eq!(crate::message::attachment(plain, crate::message::WHOLE).unwrap(), plain);
     }
 
     #[test]
