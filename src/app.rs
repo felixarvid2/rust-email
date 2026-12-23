@@ -116,6 +116,9 @@ pub enum Message {
     Open(i64),
     Choose(i64),
     ChooseNone,
+    /// All in the trash, or among the spam, is to be deleted.
+    Empty,
+    Emptying(Result<(Vec<i64>, Vec<i64>), String>),
     /// A line in the list is dragged, to one of the places in the sidebar.
     Drag(i64),
     DragOver(Spot, bool),
@@ -1086,6 +1089,19 @@ impl App {
                 self.cursor = Some(t);
                 Task::none()
             }
+            Message::Empty => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                // Also those that are not in the list yet, or not shown
+                let filter = Filter { unread: false, limit: MANY, ..self.filter() };
+                let find = move || {
+                    let rows = post.store.list(&filter)?;
+                    Ok((rows.iter().map(|r| r.thread).collect(), rows.into_iter().flat_map(|r| r.messages).collect()))
+                };
+                blocking(find, Message::Emptying)
+            }
+            Message::Emptying(Ok((threads, _))) if threads.is_empty() => Task::none(),
+            Message::Emptying(Ok((threads, ids))) => self.ask(Dialog::DeleteForever(threads, ids)),
+            Message::Emptying(Err(e)) => self.say(e),
             Message::ChooseNone => {
                 self.choose_none();
                 Task::none()
@@ -2228,7 +2244,8 @@ impl App {
 
     pub fn delete_forever(&mut self, threads: &[i64], ids: Vec<i64>) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
-        let accounts = self.accounts_of(threads);
+        // Not all of them have to be in the list
+        let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
         let shown = self.take_out(threads);
         let t = self.write_down(move || {
             post.store.delete(&ids)?;

@@ -15,7 +15,7 @@ use crate::app::{App, INBOX, Menu, Message, Overlay, Place, find_id, list_id};
 use crate::art;
 use crate::cmd::Cmd;
 use crate::dialogs::DialogMessage;
-use crate::style::{Look, act, alpha, color, dot, fill, gap, icon_button, line, mix, quiet, scroll, small, tinted};
+use crate::style::{Look, act, alpha, choice, color, dot, fill, gap, icon_button, line, mix, quiet, scroll, small, tinted};
 
 /// Under this only one thing at a time has room.
 pub const NARROW: f32 = 860.0;
@@ -358,13 +358,16 @@ impl App {
     fn list(&self, look: Look) -> Element<'_, Message> {
         let mut head = column::with_capacity(4).spacing(8).padding([12, 12, 8, 16]);
         if self.chosen.is_empty() {
-            let mut r = row::with_capacity(4)
+            let mut r = row::with_capacity(5)
                 .push(text::title4(self.list_title()).font(cosmic::font::semibold()))
                 .push(fill())
                 .spacing(4)
                 .align_y(Vertical::Center);
             if self.place == INBOX && self.find.is_none() && self.panel.installed && !self.rows.is_empty() {
                 r = r.push(icon_button(look, "kuvert:agent", Cmd::Tidy.title().into(), false, Some(Message::Do(Cmd::Tidy))));
+            }
+            if matches!(self.place, Place::Mail(View::Role(Role::Trash | Role::Junk))) && self.find.is_none() && !self.rows.is_empty() {
+                r = r.push(choice(look, tr("Töm", "Empty"), false, Message::Empty));
             }
             if self.parted() && self.tab == Category::News {
                 r = r.push(icon_button(look, Cmd::Lists.icon(), Cmd::Lists.title().into(), false, Some(Message::Do(Cmd::Lists))));
