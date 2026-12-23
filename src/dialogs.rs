@@ -43,6 +43,8 @@ pub enum Dialog {
     Template(String),
     /// What the search that is written in the field is to be called.
     Search(String),
+    /// Somebody that there is mail from.
+    Person(Box<store::Person>),
     /// A file that is a picture: of which message, and in which place.
     Picture(i64, usize, String, crate::reader::Picture),
 }
@@ -101,6 +103,10 @@ pub enum DialogMessage {
     HasLeft(i64, Result<(), String>),
     ThrowAll(i64),
     Thrown(i64, String, Result<Vec<(i64, store::Op)>, String>),
+    /// All the mail, or all the files, from an address.
+    AllFrom(String),
+    FilesFrom(String),
+    WriteTo(String),
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +196,20 @@ impl App {
     #[allow(clippy::too_many_lines)]
     pub fn dialog_update(&mut self, m: DialogMessage) -> Task {
         match m {
+            DialogMessage::AllFrom(email) => {
+                self.overlay = None;
+                self.handle(Message::Find(format!("{}:{email}", tr("med", "with"))))
+            }
+            DialogMessage::FilesFrom(email) => {
+                self.overlay = None;
+                let t = self.go(crate::app::Place::Files);
+                let there = self.files_update(crate::filed::FilesMessage::Words(email));
+                Task::batch([t, there])
+            }
+            DialogMessage::WriteTo(who) => {
+                self.overlay = None;
+                self.reader_update(ReaderMessage::WriteTo(who))
+            }
             DialogMessage::Close => {
                 if matches!(self.dialog(), Some(Dialog::Login)) && !self.accounts.is_empty() {
                     self.login = None;
@@ -405,6 +425,65 @@ impl App {
         }
     }
 
+    fn person_view<'a>(&'a self, look: Look, p: &'a store::Person) -> Element<'a, Message> {
+        let a = &p.address;
+        let own = self.own().iter().any(|o| a.is(o));
+        let mut names = column::with_capacity(3).spacing(2).width(Length::Fill).push(title(a.short()));
+        if !a.name.is_empty() {
+            names = names.push(small(a.email.as_str()).class(color(look.dim)));
+        }
+        let known = match (p.got, own) {
+            (_, true) => tr("Det är du.", "This is you.").into(),
+            (0, _) if p.written => tr("Du har skrivit hit, men inte fått något.", "You have written here, but got nothing.").into(),
+            (0, _) => tr("Ni har inte skrivit till varandra.", "You have not written to each other.").into(),
+            (n, _) => {
+                let since = when::iso_day(p.first);
+                let answer = if p.written { "" } else { tr(" Du har aldrig svarat.", " You have never answered.") };
+                if sv() {
+                    format!("{n} mejl sedan {since}.{answer}")
+                } else {
+                    format!("{n} {} since {since}.{answer}", if n == 1 { "message" } else { "messages" })
+                }
+            }
+        };
+        names = names.push(quiet(look, known));
+        let top = row::with_capacity(2).push(art::face(look, &a.name, &a.email, 56.0)).push(names).spacing(16).align_y(Vertical::Center);
+        let mut c = column::with_capacity(14).push(top).push(gap(1.0, 4.0)).spacing(2).width(Length::Fill);
+        if p.blocked {
+            let words = tr("Blockerad: mejl härifrån går till papperskorgen.", "Blocked: mail from here goes to the trash.").to_string();
+            c = c.push(crate::reader::plate(look, look.warn, "dialog-warning-symbolic", words, None));
+        }
+        if !p.recent.is_empty() {
+            c = c.push(part(look, tr("Senaste samtalen", "The latest conversations")));
+        }
+        for r in &p.recent {
+            c = c.push(pressed(look, "kuvert:mail", &r.subject, when::short(r.date), Message::GoTo(r.thread)));
+        }
+        if !p.files.is_empty() {
+            c = c.push(part(look, tr("Senaste filerna", "The latest files")));
+        }
+        for f in &p.files {
+            let Some(file) = &f.file else { continue };
+            let show = Message::Files(crate::filed::FilesMessage::Show(f.thread, f.message));
+            c = c.push(pressed(look, crate::reader::file_icon(file), &file.name, when::short(f.date), show));
+        }
+        let mut r = row::with_capacity(4).push(act(
+            look,
+            Some("kuvert:write"),
+            tr("Skriv", "Write"),
+            true,
+            Some(say(DialogMessage::WriteTo(a.full()))),
+        ));
+        if !p.recent.is_empty() {
+            r = r.push(act(look, None, tr("Alla mejl", "All mail"), false, Some(say(DialogMessage::AllFrom(a.email.clone())))));
+        }
+        if !p.files.is_empty() {
+            r = r.push(act(look, None, tr("Alla filer", "All files"), false, Some(say(DialogMessage::FilesFrom(a.email.clone())))));
+        }
+        r = r.push(act(look, None, tr("Kopiera adressen", "Copy the address"), false, Some(say(DialogMessage::Copy(a.email.clone())))));
+        c.push(gap(1.0, 12.0)).push(r.spacing(8).wrap()).into()
+    }
+
     fn lists_view<'a>(&self, look: Look, all: Option<&'a [List]>) -> Element<'a, Message> {
         let head = row::with_capacity(2)
             .push(title(Cmd::Lists.title()))
@@ -550,6 +629,7 @@ impl App {
             Dialog::Login => (container(self.login_view(look)).padding(8).into(), 580.0),
             Dialog::Settings(None) => (self.settings_view(look), 640.0),
             Dialog::Settings(Some(e)) => (account_view(look, e), 560.0),
+            Dialog::Person(p) => (self.person_view(look, p), 480.0),
             Dialog::Lists(all) => (self.lists_view(look, all.as_deref()), 640.0),
             Dialog::Keys => (keys_view(look), 720.0),
             Dialog::Snooze => {
@@ -1020,6 +1100,17 @@ impl App {
     }
 }
 
+/// A line in a list that can be pressed.
+fn pressed<'a>(look: Look, icon: &'static str, words: &'a str, more: String, m: Message) -> Element<'a, Message> {
+    let r = row::with_capacity(3)
+        .push(tinted(icon, 18, look.dim))
+        .push(line(words).width(Length::Fill))
+        .push(small(more).width(Length::Shrink).class(color(look.dim)))
+        .spacing(12)
+        .align_y(Vertical::Center);
+    button::custom(r).padding([8, 10]).width(Length::Fill).class(look.flat(false, look.m)).on_press(m).into()
+}
+
 fn title<'a>(s: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Message> {
     text::title4(s).font(cosmic::font::semibold()).width(Length::Fill).into()
 }
@@ -1131,8 +1222,8 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
         send = send.push(one.spacing(8).align_y(Vertical::Center));
     }
     let search = tr(
-        "Sök med från: till: ämne: har:bilaga är:oläst är:stjärnmärkt efter:2026-01-31 före:2026-12-31 i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
-        "Search with from: to: subject: has:attachment is:unread is:starred after:2026-01-31 before:2026-12-31 in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
+        "Sök med från: till: med: ämne: har:bilaga är:oläst är:stjärnmärkt efter:2026-01-31 före:2026-12-31 i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
+        "Search with from: to: with: subject: has:attachment is:unread is:starred after:2026-01-31 before:2026-12-31 in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
     );
     column::with_capacity(4)
         .push(title(Cmd::Keys.title()))

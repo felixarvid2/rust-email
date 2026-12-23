@@ -70,7 +70,10 @@ impl App {
                 self.files.words = w;
                 self.turn_page()
             }
-            FilesMessage::Show(thread, letter) => self.open_letter(thread, letter),
+            FilesMessage::Show(thread, letter) => {
+                self.overlay = None;
+                self.open_letter(thread, letter)
+            }
             FilesMessage::Small(v) => {
                 self.files.making = false;
                 if self.files.small.len() + v.len() > KEPT {

@@ -142,7 +142,7 @@ impl Task {
     }
 }
 
-const OPERATORS: &str = "Operators: från: till: ämne: har:bilaga är:oläst är:stjärnmärkt efter:YYYY-MM-DD före:YYYY-MM-DD i:skickat i:arkivet i:papperskorgen större:5M. With - first (-word, -från:name) it must not be there. Other words are looked for in the text, and all must be there, so use few of them.";
+const OPERATORS: &str = "Operators: från: till: med: (from or to) ämne: har:bilaga är:oläst är:stjärnmärkt efter:YYYY-MM-DD före:YYYY-MM-DD i:skickat i:arkivet i:papperskorgen större:5M. With - first (-word, -från:name) it must not be there. Other words are looked for in the text, and all must be there, so use few of them.";
 const MOST_SEARCHES: usize = 4;
 
 /// What of a letter is never sent: addresses in links may be keys to the

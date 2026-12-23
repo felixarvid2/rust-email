@@ -10,6 +10,8 @@ pub struct Query {
     pub from: Vec<String>,
     pub to: Vec<String>,
     pub subject: Vec<String>,
+    /// Those it is from or to.
+    pub with: Vec<String>,
     /// What must not be there, with the column it is about, if any.
     pub not: Vec<(Column, String)>,
     /// Some(true): only those with files.
@@ -31,6 +33,7 @@ pub enum Column {
     From,
     To,
     Subject,
+    With,
 }
 
 fn place(s: &str) -> Option<Role> {
@@ -46,11 +49,12 @@ fn place(s: &str) -> Option<Role> {
 
 impl Column {
     fn fts(self) -> &'static str {
-        ["", "people_from:", "people_to:", "subject:"][self as usize]
+        ["", "people_from:", "people_to:", "subject:", "{people_from people_to}:"][self as usize]
     }
 
-    fn imap(self) -> &'static str {
-        ["TEXT", "FROM", "TO", "SUBJECT"][self as usize]
+    /// With `OR` first when it is to be in either of two places.
+    fn imap(self) -> &'static [&'static str] {
+        [&["TEXT"][..], &["FROM"], &["TO"], &["SUBJECT"], &["OR FROM", "TO"]][self as usize]
     }
 }
 
@@ -134,12 +138,14 @@ impl Query {
                     Column::From => &mut q.from,
                     Column::To => &mut q.to,
                     Column::Subject => &mut q.subject,
+                    Column::With => &mut q.with,
                 };
                 to.push(words.into());
             };
             match (key.as_str(), value.as_str()) {
                 ("från" | "from", _) => add(Column::From, v),
                 ("till" | "to", _) => add(Column::To, v),
+                ("med" | "with", _) => add(Column::With, v),
                 ("ämne" | "subject", _) => add(Column::Subject, v),
                 ("har" | "has", "bilaga" | "bilagor" | "fil" | "filer" | "attachment" | "file") => q.files = Some(!not),
                 ("är" | "is", "oläst" | "olästa" | "unread") => q.unread = Some(!not),
@@ -170,12 +176,21 @@ impl Query {
         *self == Self::default()
     }
 
+    fn columns(&self) -> [(Column, &Vec<String>); 5] {
+        [
+            (Column::Any, &self.words),
+            (Column::From, &self.from),
+            (Column::To, &self.to),
+            (Column::Subject, &self.subject),
+            (Column::With, &self.with),
+        ]
+    }
+
     /// For the full text table with the columns people_from, people_to,
     /// subject and body. Everything is in quotes, so nothing in it is taken
     /// for the language of FTS5.
     pub fn fts(&self) -> Option<String> {
-        let of = [(Column::Any, &self.words), (Column::From, &self.from), (Column::To, &self.to), (Column::Subject, &self.subject)];
-        let v: Vec<String> = of.iter().flat_map(|(c, words)| words.iter().filter_map(|w| phrase(*c, w))).collect();
+        let v: Vec<String> = self.columns().into_iter().flat_map(|(c, words)| words.iter().filter_map(move |w| phrase(c, w))).collect();
         (!v.is_empty()).then(|| v.join(" AND "))
     }
 
@@ -204,11 +219,15 @@ impl Query {
                 parts.push(w);
             }
         };
-        for (c, words) in [(Column::Any, &self.words), (Column::From, &self.from), (Column::To, &self.to), (Column::Subject, &self.subject)]
-        {
-            words.iter().for_each(|w| add(c.imap(), Some(w)));
+        for (c, words) in self.columns() {
+            for w in words {
+                c.imap().iter().for_each(|k| add(k, Some(w)));
+            }
         }
-        self.not.iter().for_each(|(c, w)| add(&format!("NOT {}", c.imap()), Some(w)));
+        for (c, w) in &self.not {
+            add("NOT", None);
+            c.imap().iter().for_each(|k| add(k, Some(w)));
+        }
         match self.unread {
             Some(true) => add("UNSEEN", None),
             Some(false) => add("SEEN", None),
@@ -253,9 +272,10 @@ impl Query {
             from: less(&self.from),
             to: less(&self.to),
             subject: less(&self.subject),
+            with: less(&self.with),
             ..self.clone()
         };
-        [&q.words, &q.from, &q.to, &q.subject].iter().any(|v| !v.is_empty()).then_some(q)
+        q.columns().iter().any(|(_, v)| !v.is_empty()).then_some(q)
     }
 }
 
@@ -298,6 +318,15 @@ mod tests {
         assert_eq!((q.outside, q.smaller), (vec![Role::Trash], Some(5_000_000)));
         assert_eq!((q.after, q.before), (when::parse_day("2026-01-01"), when::parse_day("2026-02-01")));
         assert_eq!(Query::parse("i:köket större:x - --a").words, ["i:köket", "större:x"]);
+    }
+
+    #[test]
+    fn from_or_to() {
+        let q = Query::parse("med:eva with:åsa -med:bo");
+        assert_eq!(q.with, ["eva", "åsa"]);
+        assert_eq!(q.fts().unwrap(), "{people_from people_to}:\"eva\"* AND {people_from people_to}:\"åsa\"*");
+        assert_eq!(q.imap(), ["OR FROM \"eva\" TO \"eva\" OR FROM {4}", "åsa TO {4}", "åsa NOT OR FROM \"bo\" TO \"bo\""]);
+        assert_eq!(q.plain().unwrap().with, ["eva"]);
     }
 
     #[test]

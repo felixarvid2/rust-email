@@ -131,6 +131,11 @@ pub enum Message {
     FindPeople(String, Vec<kuvert_core::address::Address>),
     Seek(SeekMessage),
     Files(FilesMessage),
+    /// Somebody that there is mail from: who, and what is known.
+    Who(kuvert_core::address::Address),
+    Person(Box<Result<store::Person, String>>),
+    /// A conversation, from a dialog.
+    GoTo(i64),
     /// Goes on with the draft that was left.
     Resume,
     Unpark,
@@ -1100,6 +1105,18 @@ impl App {
             }
             Message::Seek(m) => self.seek_update(m),
             Message::Files(m) => self.files_update(m),
+            Message::Who(a) => {
+                let Some(post) = self.post.clone() else { return Task::none() };
+                blocking(move || Box::new(post.store.person(&a, 4)), Message::Person)
+            }
+            Message::Person(r) => match *r {
+                Ok(p) => self.ask(Dialog::Person(Box::new(p))),
+                Err(e) => self.say(e),
+            },
+            Message::GoTo(thread) => {
+                self.overlay = None;
+                self.open_thread(thread)
+            }
             Message::KeepSearch => {
                 let Some(f) = &self.find else { return Task::none() };
                 let name = f.text.trim().chars().take(40).collect();

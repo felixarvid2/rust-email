@@ -804,8 +804,9 @@ impl App {
             more = more.popup(letter_menu(look, l));
         }
         let date = small(when::long(h.date)).width(Length::Shrink).class(color(look.dim));
+        let face = mouse_area(art::face(look, &h.from.name, &h.from.email, 40.0)).on_press(Message::Who(h.from.clone()));
         let head = row::with_capacity(6)
-            .push(art::face(look, &h.from.name, &h.from.email, 40.0))
+            .push(face.interaction(cosmic::iced::mouse::Interaction::Pointer))
             .push(gap(4.0, 1.0))
             .push(names)
             .push(date)
@@ -1008,7 +1009,7 @@ fn details(look: Look, l: &Letter) -> Element<'_, Message> {
             let b = button::custom(small(a.full()).width(Length::Shrink))
                 .padding([2, 8])
                 .class(look.colored(look.hover, look.press, look.press, look.text, look.s));
-            r = r.push(b.on_press(say(ReaderMessage::WriteTo(a.full()))));
+            r = r.push(b.on_press(Message::Who(a.clone())));
         }
         let label = small(label).width(70.0).class(color(look.dim));
         let c2 = std::mem::replace(&mut c, column::with_capacity(0));

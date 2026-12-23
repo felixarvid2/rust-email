@@ -164,6 +164,20 @@ pub struct Filed {
     pub file: Option<Attachment>,
 }
 
+/// What is known here of somebody that the user has mail with.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Person {
+    pub address: Address,
+    /// So many letters have come, and when the first of those that are here did.
+    pub got: usize,
+    pub first: i64,
+    /// The user has written there.
+    pub written: bool,
+    pub blocked: bool,
+    pub recent: Vec<Row>,
+    pub files: Vec<Filed>,
+}
+
 /// Kinds of files, by what they are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sort {
@@ -1041,6 +1055,39 @@ impl Store {
         }
         t.commit().map_err(e)?;
         Ok(!some.is_empty())
+    }
+
+    pub fn person(&self, a: &Address, most: usize) -> R<Person> {
+        let email = a.email.to_lowercase();
+        let (got, first) = self
+            .r()
+            .query_row(
+                "SELECT count(DISTINCT hash), COALESCE(MIN(date), 0) FROM messages m JOIN folders f ON f.id = m.folder WHERE from_email = ?1 AND f.role NOT IN (3, 4)",
+                [&email],
+                |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)),
+            )
+            .map_err(e)?;
+        let (name, written, blocked) = self
+            .r()
+            .query_row("SELECT name, written > 0, blocked FROM senders WHERE email = ?1", [&email], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()
+            .map_err(e)?
+            .unwrap_or_default();
+        let name = if a.name.trim().is_empty() { name } else { a.name.clone() };
+        let f = Filter { query: Query::parse(&format!("med:{email}")), limit: most, ..Filter::new(View::Everywhere) };
+        let recent = self.list(&f)?;
+        let files = self.files(None, Sort::All, &email, most)?.into_iter().filter(|f| f.file.is_some()).collect();
+        Ok(Person {
+            address: Address { name, email: a.email.clone() },
+            got: usize::try_from(got).unwrap_or(0),
+            first,
+            written,
+            blocked,
+            recent,
+            files,
+        })
     }
 
     /// The files in all the mail, the newest first. `words` are looked for in
@@ -2538,6 +2585,8 @@ mod tests {
         let v = s.files(None, Sort::All, "faktura", 9).unwrap();
         assert_eq!((v.len(), v[0].who.email.as_str(), v[0].sent), (1, "bo@b.se", false));
         assert!(s.files(None, Sort::All, "skickad", 9).unwrap()[0].sent && s.files(Some(a + 1), Sort::All, "", 9).unwrap().is_empty());
+        let p = s.person(&Address { name: String::new(), email: "Eva@b.se".into() }, 3).unwrap();
+        assert_eq!((p.address.name.as_str(), p.got, p.recent.len(), p.files.len(), p.written), ("Eva Berg", 2, 2, 2, false));
         // As it is after an older version
         s.c().execute_batch("INSERT INTO unnamed SELECT DISTINCT hash FROM attachments; DELETE FROM attachments;").unwrap();
         assert!(s.name_files().unwrap() && !s.name_files().unwrap());
