@@ -103,14 +103,20 @@ pub fn thumb(data: &[u8], side: u32) -> Option<Picture> {
     Some(Picture { width: side, height: side, rgba: i.into_raw() })
 }
 
+const MOST_IN_MEMORY: u64 = 200_000_000;
+
 fn whole(data: &[u8]) -> Option<image::DynamicImage> {
     let mut r = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
     let mut l = image::Limits::default();
     l.max_image_width = Some(12_000);
     l.max_image_height = Some(12_000);
-    l.max_alloc = Some(200_000_000);
+    l.max_alloc = Some(MOST_IN_MEMORY);
     r.limits(l);
     let mut decoder = r.into_decoder().ok()?;
+    // The limit is only for what the decoder itself needs
+    if decoder.total_bytes() > MOST_IN_MEMORY {
+        return None;
+    }
     // Phones write beside the picture how they were held
     let turned = decoder.orientation().ok();
     let mut i = image::DynamicImage::from_decoder(decoder).ok()?;
@@ -192,6 +198,15 @@ mod tests {
         let p = decode(&jpeg).unwrap();
         assert_eq!((p.width, p.height), (20, 40));
         assert_eq!(thumb(&jpeg, 8).unwrap().rgba.len(), 8 * 8 * 4);
+    }
+
+    #[test]
+    fn a_small_file_that_would_fill_the_memory() {
+        // 7000 × 7000 with 16 bits for each colour: 392 MB, of nothing
+        let mut png = std::io::Cursor::new(vec![]);
+        let black = image::ImageBuffer::<image::Rgba<u16>, _>::new(7000, 7000);
+        black.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        assert!(png.get_ref().len() < 3_000_000 && whole(png.get_ref()).is_none());
     }
 
     #[test]

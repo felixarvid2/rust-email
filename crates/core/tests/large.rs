@@ -44,7 +44,7 @@ fn letter(n: u32) -> (Arrived, Vec<u8>) {
         raw.extend(format!("{part}{part}--x--\r\n").bytes());
     }
     let flags = Flags { seen: !n.is_multiple_of(9), starred: n.is_multiple_of(50), answered: false };
-    (Arrived { uid: n + 1, flags, size: raw.len() as u64, header: header.into_bytes(), received: 1_750_000_000 }, raw)
+    (Arrived { uid: n + 1, flags, draft: false, size: raw.len() as u64, header: header.into_bytes(), received: 1_750_000_000 }, raw)
 }
 
 fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {

@@ -130,6 +130,8 @@ pub struct Flags {
 pub struct Arrived {
     pub uid: u32,
     pub flags: Flags,
+    /// It is being written.
+    pub draft: bool,
     pub header: Vec<u8>,
     pub size: u64,
     /// When the server got it, for those without a date that makes sense.
@@ -438,6 +440,7 @@ const THIRD: &str = "
 ALTER TABLE drafts ADD COLUMN due INTEGER;
 ALTER TABLE drafts ADD COLUMN trying TEXT NOT NULL DEFAULT '';
 ALTER TABLE drafts ADD COLUMN there INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE drafts ADD COLUMN looked TEXT NOT NULL DEFAULT '';
 ALTER TABLE senders ADD COLUMN dear INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE senders ADD COLUMN only_last INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL UNIQUE);
@@ -467,6 +470,10 @@ const ORPHANS: &str = "DELETE FROM bodies WHERE hash NOT IN (SELECT hash FROM me
 /// A draft that is being written goes to the server after so many seconds
 /// without a change.
 const QUIET: i64 = 180;
+/// And one that did not come through is tried again after so many.
+const AGAIN: i64 = 900;
+/// One that cannot go there, until it is changed.
+const NEVER: i64 = i64::MAX;
 
 /// So far back the newsletters are counted.
 const HALF_A_YEAR: i64 = 183 * 86_400;
@@ -475,7 +482,7 @@ const HALF_A_YEAR: i64 = 183 * 86_400;
 pub const NO_SMTP: &str = "no-smtp";
 
 /// The kind of a message `m`, as the user has taught it, with `s` its sender.
-const KIND: &str = "COALESCE(s.category, CASE WHEN s.written > 0 THEN 0 ELSE m.category END)";
+const KIND: &str = "CASE WHEN s.dear = 1 THEN 0 ELSE COALESCE(s.category, CASE WHEN s.written > 0 THEN 0 ELSE m.category END) END";
 /// A copy that is still in the archive, until the server has taken it away.
 const NOT_THROWN: &str = "NOT EXISTS(SELECT 1 FROM messages t JOIN folders g ON g.id = t.folder WHERE t.hash = m.hash AND t.account = m.account AND g.role IN (3, 4))";
 
@@ -896,7 +903,7 @@ impl Store {
                     sorted.push((id, to));
                 } else if is("SELECT 1 FROM muted WHERE account = ?1 AND thread = ?2", &[&account, &thread])? {
                     away.push((id, Role::Archive));
-                } else if first
+                } else if (first || only_archived)
                     && head.category == Category::News
                     && head.auth != message::Auth::Fail
                     && is("SELECT 1 FROM senders WHERE email = ?1 AND only_last = 1", &[&head.from.email])?
@@ -1093,9 +1100,17 @@ impl Store {
             .map_err(e)?
             .unwrap_or_default();
         let name = if a.name.trim().is_empty() { name } else { a.name.clone() };
-        let f = Filter { query: Query::parse(&format!("med:{email}")), limit: most, ..Filter::new(View::Everywhere) };
-        let recent = self.list(&f)?;
-        let files = self.files(None, Sort::All, &email, most)?.into_iter().filter(|f| f.file.is_some()).collect();
+        let f = Filter { query: Query::parse(&format!("med:{email}")), limit: most * 4, ..Filter::new(View::Everywhere) };
+        // One that only has the address as its name is somebody else
+        let mut recent = vec![];
+        for r in self.list(&f)? {
+            let all = r.messages.iter().map(|id| self.message(*id)).collect::<R<Vec<_>>>()?;
+            let with = |h: &Head| h.from.is(&email) || h.to.iter().chain(&h.cc).any(|a| a.is(&email));
+            if recent.len() < most && all.iter().flatten().any(|m| with(&m.head)) {
+                recent.push(r);
+            }
+        }
+        let files = self.files_of(None, Sort::All, "", Some(&email), most)?.into_iter().filter(|f| f.file.is_some()).collect();
         Ok(Person {
             address: Address { name, email: a.email.clone() },
             got: usize::try_from(got).unwrap_or(0),
@@ -1111,15 +1126,20 @@ impl Store {
     /// The files in all the mail, the newest first. `words` are looked for in
     /// their names, and in who sent them.
     pub fn files(&self, account: Option<i64>, sort: Sort, words: &str, most: usize) -> R<Vec<Filed>> {
+        self.files_of(account, sort, words, None, most)
+    }
+
+    /// `with`: only those from that address, and those sent to it.
+    fn files_of(&self, account: Option<i64>, sort: Sort, words: &str, with: Option<&str>, most: usize) -> R<Vec<Filed>> {
         let c = self.r();
         let mut q = c
             .prepare(
-                "SELECT m.id, m.thread, m.date, m.head, f.role, m.hash, a.place, a.name, a.mime, a.size FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN attachments a ON a.hash = m.hash WHERE m.files = 1 AND f.role NOT IN (3, 4, 5) AND (?1 IS NULL OR m.account = ?1) ORDER BY m.date DESC, m.hash, a.place",
+                "SELECT m.id, m.thread, m.date, m.head, f.role, m.hash, a.place, a.name, a.mime, a.size FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN attachments a ON a.hash = m.hash WHERE m.files = 1 AND f.role NOT IN (3, 4, 5) AND (?1 IS NULL OR m.account = ?1) AND (?2 IS NULL OR m.from_email = ?2 OR f.role = 1) ORDER BY m.date DESC, m.hash, a.place",
             )
             .map_err(e)?;
         let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
         let (mut v, mut seen) = (vec![], HashSet::new());
-        let mut rows = q.query([account]).map_err(e)?;
+        let mut rows = q.query(params![account, with]).map_err(e)?;
         while let Some(r) = rows.next().map_err(e)? {
             let place: Option<i64> = r.get(6).map_err(e)?;
             if !seen.insert((r.get::<_, String>(5).map_err(e)?, place)) {
@@ -1143,6 +1163,9 @@ impl Store {
             let head: Head = serde_json::from_str(&r.get::<_, String>(3).map_err(e)?).unwrap_or_default();
             let sent = r.get::<_, i64>(4).map_err(e)? == 1;
             let who = if sent { head.to.first().cloned().unwrap_or_default() } else { head.from.clone() };
+            if with.is_some_and(|w| !who.is(w)) {
+                continue;
+            }
             if !words.is_empty() {
                 let name = file.as_ref().map_or("", |a| a.name.as_str());
                 let all = format!("{name} {} {} {}", who.name, who.email, head.subject).to_lowercase();
@@ -1403,7 +1426,8 @@ impl Store {
             let mut of = vec![];
             for r in self.list(&f)? {
                 let mut v = r.messages.iter().filter_map(|id| self.message(*id).transpose()).collect::<R<Vec<_>>>()?;
-                v.retain(|m| m.role != Role::Drafts);
+                // What is not from whom it says is no answer to anything
+                v.retain(|m| m.role != Role::Drafts && m.head.auth != message::Auth::Fail);
                 v.sort_by_key(|m| (std::cmp::Reverse(m.head.date), m.role as i64));
                 // A long conversation leaves room for others
                 v.dedup_by_key(|m| (m.head.date, m.head.message_id.clone()));
@@ -1499,7 +1523,9 @@ impl Store {
         if back && matches!(role, Role::Archive | Role::Inbox) {
             own = false;
         }
-        for m in all.into_iter().filter(|m| own || m.role != Role::Sent) {
+        // Nor what is being written in it
+        let drafts = all.iter().all(|m| m.role == Role::Drafts);
+        for m in all.into_iter().filter(|m| (own || m.role != Role::Sent) && (drafts || m.role != Role::Drafts)) {
             match self.folder_of(m.account, role)? {
                 Some(to) => undo.extend(self.move_one(&m, to, patience)?),
                 None => missing = true,
@@ -1671,8 +1697,10 @@ impl Store {
         let t = c.transaction().map_err(e)?;
         let id = number(&t)?;
         let mut draft = draft.clone();
-        if let Some((_, was, _)) = saved.map(|s| saved_draft(&t, s)).transpose()?.flatten() {
+        if let Some((of, was, (trying, _))) = saved.map(|s| saved_draft(&t, s)).transpose()?.flatten() {
             (draft.copy, draft.mine) = (was.copy, was.mine);
+            // It may have come there though nobody heard of it
+            forget(&t, of, &trying)?;
         }
         t.execute(
             "INSERT INTO outbox(id, account, draft, raw, message_id, recipients, send_at) VALUES(?7, ?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1818,6 +1846,8 @@ impl Store {
         let id = id.map_or_else(|| number(&t), Ok)?;
         let mut draft = draft.clone();
         let (mut trying, mut there, mut left) = (String::new(), false, None);
+        let looked: Option<String> =
+            t.query_row("SELECT looked FROM drafts WHERE id = ?1 AND account = ?2", [id, account], |r| r.get(0)).optional().map_err(e)?;
         if let Some((of, was, t)) = was {
             (draft.copy, draft.mine) = (was.copy, was.mine);
             if of == account {
@@ -1828,8 +1858,8 @@ impl Store {
             }
         }
         t.execute(
-            "INSERT OR REPLACE INTO drafts(id, account, draft, changed, due, trying, there) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, account, json(&draft), when::now(), when::now() + QUIET, trying, there],
+            "INSERT OR REPLACE INTO drafts(id, account, draft, changed, due, trying, there, looked) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, account, json(&draft), when::now(), when::now() + QUIET, trying, there, looked.unwrap_or_default()],
         )
         .map_err(e)?;
         if let Some((of, ids)) = left {
@@ -1841,7 +1871,7 @@ impl Store {
 
     /// The user has left it for now, so it can go to the server.
     pub fn put_down(&self, draft: i64) -> R<bool> {
-        let n = self.c().execute("UPDATE drafts SET due = MIN(due, ?2) WHERE id = ?1 AND due IS NOT NULL", [draft, when::now()]);
+        let n = self.c().execute("UPDATE drafts SET due = MIN(due, ?2) WHERE id = ?1 AND due < ?3", [draft, when::now(), NEVER]);
         Ok(n.map_err(e)? > 0)
     }
 
@@ -1856,12 +1886,17 @@ impl Store {
     }
 
     pub fn next_draft(&self, account: i64) -> R<Option<i64>> {
-        self.r().query_row("SELECT MIN(due) FROM drafts WHERE account = ?1", [account], |r| r.get(0)).map_err(e)
+        self.r().query_row("SELECT MIN(due) FROM drafts WHERE account = ?1 AND due < ?2", [account, NEVER], |r| r.get(0)).map_err(e)
     }
 
     /// It does not go there now, but then, or not until it has been changed.
-    pub fn draft_waits(&self, draft: i64, until: Option<i64>) -> R<()> {
-        self.c().execute("UPDATE drafts SET due = ?2 WHERE id = ?1", params![draft, until]).map_err(e)?;
+    /// Unless it has been already, while that was found out. What is there is
+    /// not what is here, so it still counts as changed.
+    pub fn draft_waits(&self, draft: i64, tried: &Draft, until: Option<i64>) -> R<()> {
+        let c = self.c();
+        if saved_draft(&c, draft)?.is_some_and(|(_, d, _)| d == *tried) {
+            c.execute("UPDATE drafts SET due = ?2 WHERE id = ?1", params![draft, until.unwrap_or(NEVER)]).map_err(e)?;
+        }
         Ok(())
     }
 
@@ -1871,7 +1906,9 @@ impl Store {
         let c = self.c();
         let Some((account, _, (trying, _))) = saved_draft(&c, draft)? else { return Ok(false) };
         forget(&c, account, &trying)?;
-        c.execute("UPDATE drafts SET trying = ?2 WHERE id = ?1", params![draft, message_id]).map_err(e)?;
+        // If the line breaks on the way, all else comes before the next try
+        let again = when::now() + AGAIN;
+        c.execute("UPDATE drafts SET trying = ?2, due = MAX(due, ?3) WHERE id = ?1", params![draft, message_id, again]).map_err(e)?;
         Ok(true)
     }
 
@@ -1885,7 +1922,7 @@ impl Store {
                     let now = Draft { mine: message_id.into(), copy: String::new(), ..d.clone() };
                     // Changed on its way: then it goes again
                     t.execute(
-                        "UPDATE drafts SET draft = ?2, trying = '', there = 0, due = CASE WHEN ?3 THEN NULL ELSE due END WHERE id = ?1",
+                        "UPDATE drafts SET draft = ?2, trying = '', there = 0, looked = '', due = CASE WHEN ?3 THEN NULL ELSE due END WHERE id = ?1",
                         params![draft, json(&now), d == *sent],
                     )
                     .map_err(e)?;
@@ -1905,22 +1942,36 @@ impl Store {
 
     /// The drafts of the server have been looked through. One that was there
     /// and is not has been changed, sent or thrown away in another program,
-    /// and what that has done counts, if nothing was done here.
+    /// and what that has done counts, if nothing was done here. If something
+    /// was, both are kept.
     pub fn drafts_seen(&self, folder: i64) -> R<usize> {
-        const HERE: &str =
-            "EXISTS(SELECT 1 FROM messages m WHERE m.folder = ?1 AND json_extract(m.head, '$.message_id') = json_extract(draft, '$.mine'))";
+        const IT: &str = "FROM messages m WHERE m.folder = ?1 AND json_extract(m.head, '$.message_id') = json_extract(draft, '$.mine')";
+        const LOOKS: &str = "m.hash || ' ' || m.size";
+        // The same id, but not the same words
+        let here = format!("EXISTS(SELECT 1 {IT} AND looked IN ('', {LOOKS}))");
         let c = self.c();
         let of = "account = (SELECT account FROM folders WHERE id = ?1) AND COALESCE(json_extract(draft, '$.mine'), '') != ''";
         let gone: Vec<String> = {
             let mut q = c
-                .prepare(&format!("DELETE FROM drafts WHERE {of} AND there = 1 AND due IS NULL AND NOT {HERE} RETURNING COALESCE(json_extract(draft, '$.source'), '')"))
+                .prepare(&format!("DELETE FROM drafts WHERE {of} AND there = 1 AND due IS NULL AND NOT {here} RETURNING COALESCE(json_extract(draft, '$.source'), '')"))
                 .map_err(e)?;
             q.query_map([folder], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?
         };
         for s in &gone {
             let_go(&c, s)?;
         }
-        c.execute(&format!("UPDATE drafts SET there = 1 WHERE {of} AND there = 0 AND {HERE}"), [folder]).map_err(e)?;
+        c.execute(
+            &format!("UPDATE drafts SET there = 0, looked = '', draft = json_set(draft, '$.mine', '') WHERE {of} AND there = 1 AND looked != '' AND EXISTS(SELECT 1 {IT}) AND NOT {here}"),
+            [folder],
+        )
+        .map_err(e)?;
+        c.execute(
+            &format!(
+                "UPDATE drafts SET there = 1, looked = (SELECT {LOOKS} {IT} LIMIT 1) WHERE {of} AND there = 0 AND EXISTS(SELECT 1 {IT})"
+            ),
+            [folder],
+        )
+        .map_err(e)?;
         Ok(gone.len())
     }
 
@@ -2021,7 +2072,7 @@ impl Store {
     pub fn hold_dear(&self, a: &Address, on: bool) -> R<()> {
         self.c()
             .execute(
-                "INSERT INTO senders(email, name, dear, category) VALUES(?1, ?2, ?3, CASE WHEN ?3 THEN 0 END) ON CONFLICT(email) DO UPDATE SET dear = excluded.dear, category = COALESCE(excluded.category, category)",
+                "INSERT INTO senders(email, name, dear) VALUES(?1, ?2, ?3) ON CONFLICT(email) DO UPDATE SET dear = excluded.dear",
                 params![a.email.to_lowercase(), a.name, on],
             )
             .map_err(e)?;
@@ -2125,12 +2176,12 @@ impl Store {
 
     /// The newsletters from there in the inbox, except for the last, go to the
     /// trash. One that somebody else has sent is not counted, and those with a
-    /// star are kept.
+    /// star or that are snoozed are kept.
     pub fn throw_older(&self, account: i64, email: &str, patience: i64) -> R<Vec<(i64, Op)>> {
         let ids: Vec<i64> = {
             let c = self.r();
             let mut q = c
-                .prepare("SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder WHERE m.account = ?1 AND m.from_email = ?2 AND m.category = ?3 AND f.role = 0 ORDER BY m.date DESC, m.id DESC")
+                .prepare("SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder WHERE m.account = ?1 AND m.from_email = ?2 AND m.category = ?3 AND f.role = 0 AND m.snoozed IS NULL ORDER BY m.date DESC, m.id DESC")
                 .map_err(e)?;
             let v = q.query_map(params![account, email.to_lowercase(), Category::News.number()], |r| r.get(0));
             v.map_err(e)?.collect::<Result<_, _>>().map_err(e)?
@@ -2520,7 +2571,7 @@ mod tests {
 
     fn arrived(uid: u32, from: &str, subject: &str, id: &str, refs: &str, more: &str) -> Arrived {
         let header = format!("From: {from}\r\nTo: jag@exempel.se\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\nReferences: {refs}\r\nDate: Tue, 22 Dec 2026 10:00:{uid:02} +0100\r\n{more}\r\n").into_bytes();
-        Arrived { uid, flags: Flags::default(), size: 100, header, received: 5 }
+        Arrived { uid, flags: Flags::default(), draft: false, size: 100, header, received: 5 }
     }
 
     /// An account with an inbox, a folder for what is sent, an archive and a trash.
@@ -2670,7 +2721,7 @@ mod tests {
         let found = |q: &str| s.list(&Filter { query: Query::parse(q), ..Filter::new(View::Everywhere) }).unwrap().len();
         assert_eq!((found("är:favorit"), found("är:favorit bo"), found("-är:favorit från:eva")), (2, 0, 0));
         s.hold_dear(&eva, false).unwrap();
-        assert_eq!(s.place_of(v_of_eva).unwrap(), (Category::Main, false));
+        assert_eq!(s.place_of(v_of_eva).unwrap(), (Category::News, false));
         assert_eq!(s.person(&eva, 1).unwrap().address.name, "Eva Berg");
         // As it is after an older version
         s.c().execute_batch("INSERT INTO unnamed SELECT DISTINCT hash FROM attachments; DELETE FROM attachments;").unwrap();
@@ -3092,6 +3143,67 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_that_cannot_go_or_is_changed_there_too() {
+        let (s, a, _) = store();
+        s.set_folders(a, &[("INBOX", Role::Inbox), ("D", Role::Drafts)].map(|(n, r)| (n.into(), n.into(), r))).unwrap();
+        let there = s.folder_of(a, Role::Drafts).unwrap().unwrap();
+        let on_it = |uid, id: &str, size| {
+            let mut x = arrived(uid, "jag@exempel.se", "", id, "", "");
+            x.size = size;
+            s.arrived(there, &[x]).unwrap();
+            s.drafts_seen(there).unwrap()
+        };
+        let d = |s: &str| Draft { body: s.into(), ..Draft::default() };
+        let id = s.save_draft(None, a, &d("ett")).unwrap();
+        s.draft_goes(id, "m1").unwrap();
+        // The line may break now: the next try is not the first thing that is done
+        assert!(s.next_draft(a).unwrap().unwrap() > when::now() + AGAIN - 5);
+        s.draft_went(id, a, &d("ett"), "m1").unwrap();
+        assert_eq!((on_it(7, "m1", 100), s.next_draft(a).unwrap()), (0, None));
+        // More is written, which cannot go there, and the one there is thrown away
+        s.save_draft(Some(id), a, &d("två")).unwrap();
+        let tried = s.draft_due(a, when::now() + QUIET + 1).unwrap().unwrap().1;
+        s.draft_waits(id, &tried, None).unwrap();
+        assert!(s.next_draft(a).unwrap().is_none() && !s.put_down(id).unwrap());
+        s.gone(there, &[7]).unwrap();
+        assert_eq!((s.drafts_seen(there).unwrap(), s.drafts().unwrap()[0].draft.body.as_str()), (0, "två"));
+        // What is written while it is tried is not forgotten
+        s.save_draft(Some(id), a, &d("tre")).unwrap();
+        s.draft_waits(id, &tried, None).unwrap();
+        assert!(s.next_draft(a).unwrap().is_some());
+        // Both are kept when both have been changed, with the same id
+        assert_eq!(on_it(7, "m1", 100), 0);
+        assert_eq!(s.drafts().unwrap().len(), 1);
+        s.gone(there, &[7]).unwrap();
+        assert_eq!(on_it(7, "m1", 120), 0);
+        assert_eq!(s.drafts().unwrap().len(), 2);
+        // Changed only there, the one there counts
+        let id = s.save_draft(None, a, &d("fyra")).unwrap();
+        s.draft_goes(id, "m4").unwrap();
+        s.draft_went(id, a, &d("fyra"), "m4").unwrap();
+        on_it(10, "m4", 100);
+        s.gone(there, &[10]).unwrap();
+        assert_eq!(on_it(10, "m4", 130), 1);
+        assert!(s.drafts().unwrap().iter().all(|x| x.elsewhere || x.draft.body == "tre"));
+    }
+
+    #[test]
+    fn a_draft_stays_when_its_conversation_goes() {
+        let (s, a, [inb, ..]) = store();
+        s.set_folders(a, &[("INBOX", Role::Inbox), ("A", Role::Archive), ("D", Role::Drafts)].map(|(n, r)| (n.into(), n.into(), r)))
+            .unwrap();
+        let there = s.folder_of(a, Role::Drafts).unwrap().unwrap();
+        let mut ids = s.arrived(inb, &[arrived(1, "eva@b.se", "Hej", "1", "", "")]).unwrap();
+        s.arrived(there, &[arrived(2, "jag@exempel.se", "Re: Hej", "2", "<1>", "")]).unwrap();
+        ids.extend(s.list(&Filter::new(View::Role(Role::Drafts))).unwrap()[0].messages.clone());
+        s.move_to(&ids, Role::Archive, 0).unwrap();
+        assert_eq!(s.message(ids[0]).unwrap().unwrap().role, Role::Archive);
+        assert_eq!(s.message(*ids.last().unwrap()).unwrap().unwrap().role, Role::Drafts);
+        s.move_to(&ids[1..], Role::Archive, 0).unwrap();
+        assert_eq!(s.message(*ids.last().unwrap()).unwrap().unwrap().role, Role::Archive);
+    }
+
+    #[test]
     fn a_draft_on_the_server() {
         let (s, a, _) = store();
         s.set_folders(a, &[("INBOX", Role::Inbox), ("Trash", Role::Trash), ("D", Role::Drafts)].map(|(n, r)| (n.into(), n.into(), r)))
@@ -3114,7 +3226,7 @@ mod tests {
         // It was never heard whether the second came through
         s.draft_goes(id, "m2").unwrap();
         s.draft_goes(id, "m3").unwrap();
-        let (_, now_d) = s.draft_due(a, now + 9).unwrap().unwrap();
+        let (_, now_d) = s.draft_due(a, now + AGAIN + 9).unwrap().unwrap();
         s.draft_went(id, a, &now_d, "m3").unwrap();
         let ops = || {
             let v = s.waiting(a, when::now() + 1).unwrap();
@@ -3134,13 +3246,13 @@ mod tests {
         let moves = s.trash_draft(a, &was).unwrap();
         assert!(moves.len() == 1 && s.drafts().unwrap().is_empty() && s.message(ids[0]).unwrap().unwrap().role == Role::Trash);
         s.undo(&moves).unwrap();
-        let id = s.save_draft(None, a, &was).unwrap();
+        s.save_draft(None, a, &was).unwrap();
         s.drafts_seen(there).unwrap();
         assert_eq!(s.drafts().unwrap().len(), 1);
         // Gone there, but changed here: it stays. And not, when nothing was.
         s.gone(there, &[8]).unwrap();
         assert_eq!(s.drafts_seen(there).unwrap(), 0);
-        s.draft_waits(id, None).unwrap();
+        s.c().execute("UPDATE drafts SET due = NULL", []).unwrap();
         assert_eq!((s.drafts_seen(there).unwrap(), s.drafts().unwrap().len()), (1, 0));
         // Sent while it was on its way there
         let b = Built { raw: b"x".to_vec(), message_id: "i".into(), recipients: vec!["bo@b.se".into()] };
@@ -3148,7 +3260,7 @@ mod tests {
         s.draft_goes(id, "m4").unwrap();
         s.send_saved(Some(id), a, &d, &b, now).unwrap();
         s.draft_went(id, a, &d, "m4").unwrap();
-        assert_eq!(ops(), [("m4".to_string(), None)]);
+        assert_eq!(ops(), [("m4".to_string(), None), ("m4".to_string(), None)]);
         // Written from another account now
         let other = s.add_account(Provider::Google, "du@exempel.se", "Du").unwrap();
         let id = s.save_draft(None, a, &Draft { mine: "m5".into(), ..d.clone() }).unwrap();

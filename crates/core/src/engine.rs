@@ -382,7 +382,7 @@ impl Reader {
                 }
                 self.command(&mut c, cmd).await?;
             }
-            if self.work(&mut c).await? || self.draft(&mut c).await? {
+            if self.work(&mut c).await? {
                 continue;
             }
             if inbox {
@@ -390,6 +390,10 @@ impl Reader {
                 self.say(Event::State(self.account, State::Busy));
                 self.sync_role(&mut c, Role::Inbox).await?;
                 self.known = true;
+                continue;
+            }
+            // After the inbox: on a bad line it may take long, or come to nothing
+            if self.draft(&mut c).await? {
                 continue;
             }
             if round.is_none_or(|t| t.elapsed() > AROUND) {
@@ -536,8 +540,8 @@ impl Reader {
         let (exists, validity) = c.select(&name).await?;
         c.looks();
         self.store.validity(folder, validity)?;
-        self.look_through(c, folder, role, exists).await?;
-        if role == Role::Drafts && self.store.drafts_seen(folder)? > 0 {
+        let whole = self.look_through(c, folder, role, exists).await?;
+        if role == Role::Drafts && whole && self.store.drafts_seen(folder)? > 0 {
             self.say(Event::Changed);
         }
         // What was moved here should have been among those
@@ -549,7 +553,14 @@ impl Reader {
         Ok(())
     }
 
-    async fn look_through(&mut self, c: &mut Conn, folder: i64, role: Role, exists: u32) -> Result<(), Fail> {
+    /// Gmail has what is being written among all the mail too.
+    fn has_drafts_too(&self, role: Role) -> bool {
+        role == Role::Archive && self.login.provider == Provider::Google
+    }
+
+    /// True if all that is there is known now.
+    async fn look_through(&mut self, c: &mut Conn, folder: i64, role: Role, exists: u32) -> Result<bool, Fail> {
+        let not_drafts = self.has_drafts_too(role);
         let known: HashMap<u32, _> = self.store.uids(folder)?.into_iter().collect();
         if exists == 0 {
             if !known.is_empty() {
@@ -560,7 +571,7 @@ impl Reader {
                 // All of it is known, and the first that comes is new
                 self.store.set_floor(folder, 1)?;
             }
-            return Ok(());
+            return Ok(true);
         }
         let floor = self.store.floor(folder)?;
         if floor == 0 {
@@ -570,8 +581,9 @@ impl Reader {
             let mut lowest = u32::MAX;
             while to >= first {
                 let from = to.saturating_sub(74).max(first);
-                let got = c.heads(&format!("{from}:{to}"), false).await?;
+                let mut got = c.heads(&format!("{from}:{to}"), false).await?;
                 lowest = got.iter().map(|a| a.uid).min().unwrap_or(lowest).min(lowest);
+                got.retain(|a| !(not_drafts && a.draft));
                 self.store.arrived(folder, &got)?;
                 self.say(Event::Changed);
                 if from == 1 {
@@ -581,32 +593,33 @@ impl Reader {
             }
             if lowest == u32::MAX {
                 // They went away meanwhile, or the server is confused
-                return Ok(());
+                return Ok(false);
             }
             self.store.set_floor(folder, if first == 1 { 1 } else { lowest })?;
-            return Ok(());
+            return Ok(first == 1);
         }
         let mut now = c.marks(&format!("{floor}:*")).await?;
         if now.is_empty() {
             // There are some, but the server shows none: it is not to be
             // taken to mean that all are gone
-            return Ok(());
+            return Ok(false);
         }
         // "n:*" always gives the last one, though it be below
-        now.retain(|(uid, _)| *uid >= floor);
+        now.retain(|(uid, ..)| *uid >= floor);
         let below: Vec<u32> = known.keys().copied().filter(|u| *u < floor).collect();
         for some in below.chunks(500) {
             now.extend(c.marks(&imap::set(some)).await?);
         }
-        let there: HashSet<u32> = now.iter().map(|(u, _)| *u).collect();
+        now.retain(|(.., draft)| !(not_drafts && *draft));
+        let there: HashSet<u32> = now.iter().map(|(u, ..)| *u).collect();
         let gone: Vec<u32> = known.keys().copied().filter(|u| !there.contains(u)).collect();
         let mut changed = !gone.is_empty();
         self.store.gone(folder, &gone)?;
-        let marks: Vec<_> = now.iter().filter(|(u, f)| known.get(u).is_some_and(|k| k != f)).copied().collect();
+        let marks: Vec<_> = now.iter().filter(|(u, f, _)| known.get(u).is_some_and(|k| k != f)).map(|(u, f, _)| (*u, *f)).collect();
         changed |= self.store.flags_now(folder, &marks)? > 0;
         // Read after the marks: one may have been moved meanwhile
         let leaving = self.store.leaving(folder)?;
-        let mut new: Vec<u32> = now.iter().map(|(u, _)| *u).filter(|u| !known.contains_key(u) && !leaving.contains(u)).collect();
+        let mut new: Vec<u32> = now.iter().map(|(u, ..)| *u).filter(|u| !known.contains_key(u) && !leaving.contains(u)).collect();
         new.sort_unstable_by(|a, b| b.cmp(a));
         for some in new.chunks(75) {
             let ids = self.store.arrived(folder, &c.heads(&imap::set(some), true).await?)?;
@@ -619,7 +632,7 @@ impl Reader {
         if changed {
             self.say(Event::Changed);
         }
-        Ok(())
+        Ok(floor == 1)
     }
 
     /// Those that are few are fetched at once, so that what they say, and a
@@ -649,7 +662,8 @@ impl Reader {
     }
 
     async fn older(&mut self, c: &mut Conn, folder: i64) -> Result<(), Fail> {
-        let Some((name, _)) = self.store.folder(folder)? else { return Ok(()) };
+        let Some((name, role)) = self.store.folder(folder)? else { return Ok(()) };
+        let not_drafts = self.has_drafts_too(role);
         let floor = self.store.floor(folder)?;
         if floor <= 1 {
             return Ok(());
@@ -661,7 +675,9 @@ impl Reader {
         let all = c.search(&[format!("UID 1:{}", floor - 1)]).await?;
         let some = &all[..all.len().min(PAGE as usize)];
         for part in some.chunks(75) {
-            self.store.arrived(folder, &c.heads(&imap::set(part), true).await?)?;
+            let mut got = c.heads(&imap::set(part), true).await?;
+            got.retain(|a| !(not_drafts && a.draft));
+            self.store.arrived(folder, &got)?;
             self.say(Event::Changed);
         }
         self.store.set_floor(folder, if some.len() == all.len() { 1 } else { *some.last().unwrap_or(&1) })?;
@@ -685,7 +701,7 @@ impl Reader {
         }
         let mut found = 0;
         for f in folders {
-            let Some((name, _)) = self.store.folder(f)? else { continue };
+            let Some((name, role)) = self.store.folder(f)? else { continue };
             let (exists, validity) = c.select(&name).await?;
             // One that has never been looked at has no floor to stand on yet
             if exists == 0 || self.store.validity(f, validity)? {
@@ -714,8 +730,10 @@ impl Reader {
             };
             let hits: Vec<u32> = hits.into_iter().take(80).filter(|u| !known.contains(u)).collect();
             if !hits.is_empty() {
-                self.store.arrived(f, &c.heads(&imap::set(&hits), true).await?)?;
-                found += hits.len();
+                let mut got = c.heads(&imap::set(&hits), true).await?;
+                got.retain(|a| !(a.draft && self.has_drafts_too(role)));
+                self.store.arrived(f, &got)?;
+                found += got.len();
                 // The words, so that they are found here too
                 let (mut some, mut size) = (vec![], 0);
                 for (id, folder, uid, s) in self.store.wordless(self.account, LARGE, 400)? {
@@ -847,10 +865,10 @@ impl Reader {
         match r {
             Ok(true) => {}
             // Not before it has been changed
-            Ok(false) => self.store.draft_waits(id, None)?,
+            Ok(false) => self.store.draft_waits(id, &d, None)?,
             Err(Fail::No(s) | Fail::Here(s)) => {
                 eprintln!("kuvert: {s}");
-                self.store.draft_waits(id, Some(when::now() + 3600))?;
+                self.store.draft_waits(id, &d, Some(when::now() + 3600))?;
             }
             Err(f) => return Err(f),
         }
