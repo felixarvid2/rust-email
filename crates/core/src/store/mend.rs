@@ -153,7 +153,7 @@ fn take(from: &Connection, to: &Store) -> rusqlite::Result<bool> {
 /// False when it could not be read to its end.
 fn copy(from: &Connection, to: &Connection, table: &str, how: &str) -> rusqlite::Result<bool> {
     let Ok(mut q) = from.prepare(&format!("SELECT * FROM {table} {how}")) else { return Ok(false) };
-    let names: Vec<String> = q.column_names().into_iter().map(String::from).collect();
+    let names: Vec<String> = q.column_names().map(String::from).collect();
     let marks = vec!["?"; names.len()].join(", ");
     let mut put = to.prepare(&format!("INSERT OR IGNORE INTO {table}({}) VALUES({marks})", names.join(", ")))?;
     let Ok(mut rows) = q.query([]) else { return Ok(false) };
