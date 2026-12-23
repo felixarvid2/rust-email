@@ -528,6 +528,12 @@ impl App {
             }));
             let to = who(setup.provider.as_deref());
             let mut words = match (letters.0.len(), sv()) {
+                _ if matches!(task, Ask::Review(..)) && sv() => {
+                    format!("Utkastet{} läses av {to}.", if letters.0.is_empty() { "" } else { " och mejlet som det svarar på" })
+                }
+                _ if matches!(task, Ask::Review(..)) => {
+                    format!("The draft{} read by {to}.", if letters.0.is_empty() { " is" } else { " and what it answers are" })
+                }
                 _ if task == Ask::Waiting && sv() => format!("Obesvarade mejl från den senaste månaden läses av {to}."),
                 _ if task == Ask::Waiting => format!("Unanswered messages from the last month are read by {to}."),
                 _ if matches!(task, Ask::Mailbox(..)) && sv() => {
@@ -631,7 +637,7 @@ impl App {
         if place == For::Search || matches!(task, Ask::Rewrite(..)) {
             return none;
         }
-        if place == For::Draft {
+        if place == For::Draft || matches!(task, Ask::Review(..)) {
             // An answer needs what is answered
             let Some(w) = self.writing.as_ref().filter(|w| !w.draft.quote.is_empty()) else { return none };
             let l = Letter {

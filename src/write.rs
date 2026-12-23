@@ -98,6 +98,8 @@ pub enum WriteMessage {
     /// The agent is to write as the user does.
     LikeMe(bool),
     Tone(Tone),
+    /// Whether there is anything to put right before it is sent.
+    Review,
     Spell(SpellMessage),
     /// What is on the clipboard: words, a picture or files.
     Paste,
@@ -861,6 +863,17 @@ impl App {
                 }
                 self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Rewrite(t, words)))
             }
+            WriteMessage::Review => {
+                let d = w.now();
+                if d.body.trim().is_empty() {
+                    return self.say(tr("Skriv något först.", "Write something first."));
+                }
+                let names: Vec<_> = d.files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+                let names = if names.is_empty() { "none".into() } else { names.join(", ") };
+                let kind = if d.kind == Kind::Forward { "The letter is forwarded below the draft.\n" } else { "" };
+                let about = format!("{kind}To: {}\nCc: {}\nSubject: {}\nAttached files: {names}", d.to, d.cc, d.subject);
+                self.panel_update(PanelMessage::Ask(kuvert_core::ask::Task::Review(about, d.body)))
+            }
             WriteMessage::Ready(..)
             | WriteMessage::GoOn(..)
             | WriteMessage::NotHere(..)
@@ -1164,6 +1177,7 @@ impl App {
         for t in Tone::ALL {
             tones = tones.push(choice(look, t.words(), false, say(WriteMessage::Tone(t))));
         }
+        tones = tones.push(choice(look, tr("Granska utkastet", "Check the draft"), false, say(WriteMessage::Review)));
         let like = self.config.agent_style;
         let words = tr(
             "Låt som jag: läs också upp till fem mejl som jag har skickat",

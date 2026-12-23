@@ -54,11 +54,16 @@ EVENTS = [
     {"title": "Test av sajten med Lina", "place": "Studio Norr", "start": "2027-01-12T13:00", "end": ""},
     {"title": "Lansering av nya sajten", "place": "", "start": "2027-01-14", "end": ""},
 ]
+REVIEW = """- Lina frågar om du **kan vara med på testet**, och det svarar du inte på.
+- Du skriver ”startsidan bifogas”, men **ingen fil är bifogad**.
+"""
 DRAFT = "Hej Lina!\n\nTack, vad skönt att det är bestämt. Tisdag den 12 januari kl. 13 passar bra, så räkna med mig.\n\nStartsidan är klar till den 9:e som vi sa.\n\nHälsningar\nSam"
 
 
 def answer(text):
     task = text.split("TASK: ")[1].split("\n")[0]
+    if "about to send the draft" in task:
+        return REVIEW
     if "JSON list with one item" in task:
         deeds = []
         for i, l in enumerate(re.findall(r"--- Letter \d+ ---\nFrom: (.*)\nTo: .*\nDate: .*\nSubject: (.*)", text), 1):
