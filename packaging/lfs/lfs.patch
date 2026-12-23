@@ -38,7 +38,7 @@ index 0e22617..a340e87 100644
  11. **Utskrift:**
 diff --git a/recipes/kuvert/recipe.toml b/recipes/kuvert/recipe.toml
 new file mode 100644
-index 0000000..be3b16b
+index 0000000..73ab7b1
 --- /dev/null
 +++ b/recipes/kuvert/recipe.toml
 @@ -0,0 +1,45 @@
@@ -56,7 +56,7 @@ index 0000000..be3b16b
 +
 +[[source]]
 +git = "https://github.com/felixarvid2/rust-email"
-+commit = "9ddde9d1e2102456c08e97b63ae0f9828a4f510d"
++commit = "d81609d7dca5fe900336e0cf80c491102eafe288"
 +
 +[depends]
 +# Wayland, Vulkan and OpenGL are opened at run time (phase 4).
