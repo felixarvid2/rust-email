@@ -88,6 +88,7 @@ pub enum DialogMessage {
     Signature(cosmic::widget::text_editor::Action),
     LogOut(i64),
     ForgetPictures(String),
+    ForgetWord(String),
     Unblock(String),
     Always(bool),
     /// A folder that is not there yet: it shows when the server has made it.
@@ -108,6 +109,7 @@ pub enum Setting {
     Split(bool),
     Dense(bool),
     Letters(bool),
+    Spelling(bool),
     Notify(bool),
     Background(bool),
     Autostart(bool),
@@ -220,6 +222,7 @@ impl App {
                     Setting::Undo(n) => c.undo_seconds = n,
                     Setting::Split(on) => c.split = on,
                     Setting::Dense(on) => c.dense = on,
+                    Setting::Spelling(on) => c.spelling = on,
                     Setting::Letters(on) => c.letter_keys = on,
                     Setting::Notify(on) => c.notify = on,
                     Setting::Background(on) => {
@@ -235,7 +238,7 @@ impl App {
                     Setting::OnlyHere(on) => c.agent_only_here = on,
                     Setting::AskAgain => c.agent_reader = None,
                 }
-                Task::batch([self.save_config(), self.refresh()])
+                Task::batch([self.save_config(), self.refresh(), self.load_speller()])
             }
             DialogMessage::Edit(id) => {
                 let Some(a) = self.account_of(id).cloned() else { return Task::none() };
@@ -290,6 +293,7 @@ impl App {
                 self.config.pictures_from.retain(|p| *p != s);
                 self.save_config()
             }
+            DialogMessage::ForgetWord(w) => self.unlearn(&w),
             DialogMessage::Always(on) => {
                 if let Some(Dialog::Folders(_, Some(a))) = self.dialog() {
                     a.on = on;
@@ -849,6 +853,15 @@ impl App {
             Setting::Split,
         ));
         all = all.push(on(
+            tr("Stavningskontroll", "Spelling"),
+            tr(
+                "Felstavade ord får en annan färg. Tryck på ett för förslag. Datorns ordlistor används, och inget lämnar datorn.",
+                "Words that are spelled wrong get another colour. Press one for suggestions. The computer's dictionaries are used, and nothing leaves it.",
+            ),
+            c.spelling,
+            Setting::Spelling,
+        ));
+        all = all.push(on(
             tr("Tätare lista", "A denser list"),
             tr("Avsändare och ämne, men inte början av mejlet.", "The sender and the subject, without the first words."),
             c.dense,
@@ -958,6 +971,13 @@ impl App {
             for a in &self.blocked {
                 let who = line(a.full()).width(Length::Fill);
                 all = all.push(row::with_capacity(2).push(who).push(x(DialogMessage::Unblock(a.email.clone()))).align_y(Vertical::Center));
+            }
+        }
+        if !c.words.is_empty() {
+            all = all.push(part(look, tr("Dina egna ord", "Your own words")));
+            for w in &c.words {
+                let word = line(w.as_str()).width(Length::Fill);
+                all = all.push(row::with_capacity(2).push(word).push(x(DialogMessage::ForgetWord(w.clone()))).align_y(Vertical::Center));
             }
         }
         if !c.pictures_from.is_empty() {
@@ -1100,11 +1120,15 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
         }
         both = both.push(c);
     }
-    let send = row::with_capacity(2)
+    let send = row::with_capacity(8)
         .push(line(tr("Skicka", "Send")).size(13.5).width(Length::Shrink))
         .push(key("Ctrl+Enter"))
         .push(line(tr("Skicka och arkivera", "Send and archive")).size(13.5).width(Length::Shrink))
         .push(key("Ctrl+Shift+Enter"))
+        .push(line(tr("Ångra det skrivna", "Undo what was written")).size(13.5).width(Length::Shrink))
+        .push(key("Ctrl+Z"))
+        .push(line(tr("Fet, kursiv", "Bold, italic")).size(13.5).width(Length::Shrink))
+        .push(key("Ctrl+B, I"))
         .spacing(10)
         .align_y(Vertical::Center);
     let search = tr(

@@ -78,6 +78,10 @@ pub struct Config {
     pub background_told: bool,
     /// How large the text in the messages is, in percent.
     pub text_size: u32,
+    /// Words that are spelled wrong are marked.
+    pub spelling: bool,
+    /// Those that are right although no dictionary has them.
+    pub words: Vec<String>,
     /// Senders whose pictures are fetched from the network without asking.
     pub pictures_from: Vec<String>,
     /// Accounts that Microsoft does not let send with SMTP.
@@ -104,6 +108,8 @@ impl Default for Config {
             background_told: false,
             text_size: 100,
             dense: false,
+            spelling: true,
+            words: vec![],
             pictures_from: vec![],
             no_smtp: vec![],
             agent_reader: None,

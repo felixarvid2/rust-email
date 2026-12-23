@@ -216,6 +216,8 @@ pub enum Undo {
     Tidied(crate::panel::Tidied),
     /// Which draft, and its subject and text before the agent changed it.
     Draft(u64, String, String),
+    /// A word that was said to be right.
+    Learn(String),
     /// The name of a kept search, and what is looked for.
     Search(String, String),
 }
@@ -289,6 +291,8 @@ pub struct App {
     pub rules: Vec<(i64, String, i64)>,
     pub templates: Vec<store::Template>,
     pub autostart: bool,
+    /// None until something is written, or when there is no dictionary.
+    pub speller: Option<Arc<kuvert_core::spell::Speller>>,
     /// When the clocks were last looked at, to notice that the computer has slept.
     clocks: (i64, std::time::Instant),
     /// From the command line, for when there is an account.
@@ -373,6 +377,7 @@ impl Application for App {
             find: None,
             searches: vec![],
             seek: None,
+            speller: None,
             chosen: HashSet::new(),
             held: keyboard::Modifiers::empty(),
             dragged: vec![],
@@ -1385,6 +1390,7 @@ impl App {
                     Ok(())
                 })
             }
+            Undo::Learn(word) => self.unlearn(&word),
             Undo::Search(name, query) => self.keep_search(&name, &query),
             Undo::Mute(ids, moves) => {
                 let Some(post) = self.post.clone() else { return Task::none() };
@@ -1642,8 +1648,14 @@ impl App {
                 _ => Task::none(),
             };
         }
+        if self.writing.is_some()
+            && let Some(m) = crate::write::key(key, m)
+        {
+            return self.write_update(m);
+        }
         if let Some(c) = Cmd::from_key(key, m) {
-            return self.run(c);
+            // What is behind the draft is not what is meant
+            return if self.writing.is_some() && c.is_for_mail() { Task::none() } else { self.run(c) };
         }
         // A draft that is being written is not a list
         if self.writing.is_some() {

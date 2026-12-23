@@ -338,6 +338,24 @@ impl Cmd {
         })
     }
 
+    /// Something that is done to a conversation.
+    pub fn is_for_mail(self) -> bool {
+        matches!(
+            self,
+            Self::Archive
+                | Self::Star
+                | Self::Unread
+                | Self::Snooze
+                | Self::MoveTo
+                | Self::ChooseAll
+                | Self::Reply
+                | Self::ReplyAll
+                | Self::Forward
+                | Self::Undo
+                | Self::NextTab
+        )
+    }
+
     /// A single letter, as it is written; `g`: after a g.
     pub fn from_letter(text: &str, g: bool) -> Option<Self> {
         if text.is_empty() {

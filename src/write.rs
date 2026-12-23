@@ -3,6 +3,7 @@
 //! of mind.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cosmic::Element;
 use cosmic::iced::advanced::text::Wrapping;
@@ -10,7 +11,9 @@ use cosmic::iced::advanced::widget::Operation;
 use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::clipboard::dnd::DndAction;
+use cosmic::iced::keyboard::{Key, Modifiers};
 use cosmic::iced::{Length, Rectangle};
+use cosmic::widget::text_editor::{Action, Cursor, Edit, Position};
 use cosmic::widget::{Id, button, checkbox, column, container, popover, row, text, text_editor, text_input};
 use kuvert_core::address::Address;
 use kuvert_core::ask::Tone;
@@ -22,8 +25,10 @@ use crate::app::{App, Menu, Message, Overlay, Task, Undo, blocking, future};
 use crate::art;
 use crate::cmd::Cmd;
 use crate::dialogs::Dialog;
+use crate::history::{Change, History, State};
 use crate::panel::PanelMessage;
 use crate::reader::{menu, paper, plate};
+use crate::spelling::{SpellMessage, Spelling, marked, strip};
 use crate::style::{Look, act, choice, color, dot, fill, gap, icon_button, line, quiet, small, tinted};
 
 /// Seconds of quiet after which a draft is kept.
@@ -48,10 +53,13 @@ pub enum WriteMessage {
     Subject(String),
     /// Tab, in one of the fields, or in the subject.
     Next(Option<Field>),
-    Body(text_editor::Action),
+    Body(Action),
     MoreFields,
     /// The account, and which of its other addresses, if any.
     From(i64, String),
+    /// What was written, or what was taken back.
+    Undo,
+    Redo,
     Bold,
     Italic,
     List,
@@ -89,6 +97,7 @@ pub enum WriteMessage {
     /// The agent is to write as the user does.
     LikeMe(bool),
     Tone(Tone),
+    Spell(SpellMessage),
 }
 
 pub struct Writing {
@@ -115,6 +124,8 @@ pub struct Writing {
     pub wish: String,
     /// The agent is writing.
     pub busy: bool,
+    pub spelling: Spelling,
+    history: History,
 }
 
 /// The files of a message that is sent on are copies that are gone when the
@@ -135,10 +146,44 @@ fn again(store: &kuvert_core::store::Store, d: &mut Draft) {
     }
 }
 
+fn state(body: &text_editor::Content<cosmic::Renderer>) -> State {
+    let p = body.cursor().position;
+    (body.text(), (p.line, p.column))
+}
+
 impl Writing {
     pub fn set_text(&mut self, s: &str) {
-        self.body = text_editor::Content::with_text(s);
+        if self.body.text().trim_end() == s.trim_end() {
+            return;
+        }
+        self.history.before(Change::Other, || state(&self.body));
+        self.put(s);
         self.turn += 1;
+    }
+
+    /// Another text in the same editor: a new one would not be marked.
+    fn put(&mut self, s: &str) {
+        self.body.perform(Action::SelectAll);
+        self.edit(if s.is_empty() { Edit::Delete } else { Edit::Paste(Arc::new(s.to_string())) });
+    }
+
+    fn edit(&mut self, e: Edit) {
+        self.body.perform(Action::Edit(e));
+    }
+
+    /// Instead of what is chosen.
+    pub fn paste(&mut self, s: String) {
+        self.history.before(Change::Other, || state(&self.body));
+        self.edit(Edit::Paste(Arc::new(s)));
+    }
+
+    /// Goes back to what was written before, or forward again.
+    fn step(&mut self, back: bool) -> bool {
+        let now = state(&self.body);
+        let Some((text, (line, column))) = (if back { self.history.undo(now) } else { self.history.redo(now) }) else { return false };
+        self.put(&text);
+        self.body.move_to(Cursor { position: Position { line, column }, selection: None });
+        true
     }
 
     /// Its number among the drafts, and the account.
@@ -166,6 +211,21 @@ impl Writing {
             Field::Bcc => &mut self.draft.bcc,
         }
     }
+}
+
+/// The keys that every program one writes in has.
+pub fn key(k: &Key, m: Modifiers) -> Option<WriteMessage> {
+    let Key::Character(c) = k else { return None };
+    if !m.control() || m.alt() || m.logo() {
+        return None;
+    }
+    Some(match (c.to_lowercase().as_str(), m.shift()) {
+        ("z", false) => WriteMessage::Undo,
+        ("z", true) | ("y", _) => WriteMessage::Redo,
+        ("b", false) => WriteMessage::Bold,
+        ("i", false) => WriteMessage::Italic,
+        _ => return None,
+    })
 }
 
 fn say(m: WriteMessage) -> Message {
@@ -305,8 +365,11 @@ impl App {
             agent: false,
             wish: String::new(),
             busy: false,
+            spelling: Spelling::default(),
+            history: History::default(),
         });
-        Task::batch([away, focus])
+        self.learn_names();
+        Task::batch([away, focus, self.load_speller()])
     }
 
     /// Answers the last that somebody else has written in a conversation.
@@ -419,7 +482,7 @@ impl App {
     }
 
     /// Something was changed: kept when it has been quiet for a while.
-    fn changed(&mut self) -> Task {
+    pub fn changed(&mut self) -> Task {
         let Some(w) = &mut self.writing else { return Task::none() };
         w.turn += 1;
         let turn = w.turn;
@@ -471,6 +534,9 @@ impl App {
         if let WriteMessage::GoOn(d, a, lost) = m {
             let t = self.edit(a, *d, None);
             return if lost.is_empty() { t } else { Task::batch([t, self.say(lost)]) };
+        }
+        if let WriteMessage::Spell(m) = m {
+            return self.spell_update(m);
         }
         if let WriteMessage::NotHere(id, account) = m {
             self.going_on = Some(id);
@@ -536,8 +602,10 @@ impl App {
                     return self.write_update(WriteMessage::Take(0));
                 }
                 w.suggested.clear();
+                let more = w.more;
+                self.learn_names();
                 match f {
-                    Some(Field::To) if w.more => text_input::focus(Id::new("Cc")),
+                    Some(Field::To) if more => text_input::focus(Id::new("Cc")),
                     Some(Field::Cc) => text_input::focus(Id::new("Bcc")),
                     Some(_) => text_input::focus(subject_id()),
                     None => to_body(),
@@ -545,9 +613,15 @@ impl App {
             }
             WriteMessage::Body(a) => {
                 let edit = a.is_edit();
+                match Change::of(&a) {
+                    Some(k) => w.history.before(k, || state(&w.body)),
+                    None if matches!(a, Action::Scroll { .. }) => {}
+                    None => w.history.moved(),
+                }
                 w.body.perform(a);
                 w.suggested.clear();
-                if edit { self.changed() } else { Task::none() }
+                let word = self.look_at_word(edit);
+                if edit { Task::batch([self.changed(), word]) } else { word }
             }
             WriteMessage::MoreFields => {
                 w.more = !w.more;
@@ -565,6 +639,13 @@ impl App {
                     w.set_text(&format!("{s}{new}"));
                 }
                 self.changed()
+            }
+            WriteMessage::Undo | WriteMessage::Redo => {
+                if !w.step(matches!(m, WriteMessage::Undo)) {
+                    return Task::none();
+                }
+                let word = self.look_at_word(true);
+                Task::batch([self.changed(), word])
             }
             WriteMessage::Bold => self.around("**"),
             WriteMessage::Italic => self.around("*"),
@@ -706,7 +787,11 @@ impl App {
                 }
                 self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Rewrite(t, words)))
             }
-            WriteMessage::Ready(..) | WriteMessage::GoOn(..) | WriteMessage::NotHere(..) | WriteMessage::Queued(..) => Task::none(),
+            WriteMessage::Ready(..)
+            | WriteMessage::GoOn(..)
+            | WriteMessage::NotHere(..)
+            | WriteMessage::Queued(..)
+            | WriteMessage::Spell(_) => Task::none(),
         }
     }
 
@@ -761,14 +846,22 @@ impl App {
 
     fn paste(&mut self, s: String) -> Task {
         if let Some(w) = &mut self.writing {
-            w.body.perform(text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(s))));
+            w.paste(s);
         }
         self.changed()
     }
 
     fn around(&mut self, mark: &str) -> Task {
         let words = self.writing.as_ref().and_then(|w| w.body.selection()).unwrap_or_default();
-        self.paste(format!("{mark}{words}{mark}"))
+        let t = self.paste(format!("{mark}{words}{mark}"));
+        if words.is_empty()
+            && let Some(w) = &mut self.writing
+        {
+            // The words go between them
+            let Position { line, column } = w.body.cursor().position;
+            w.body.move_to(Cursor { position: Position { line, column: column.saturating_sub(mark.len()) }, selection: None });
+        }
+        Task::batch([t, to_body()])
     }
 
     fn send(&mut self, at: Option<i64>) -> Task {
@@ -870,7 +963,14 @@ impl App {
             .height(Length::Fill)
             .padding(12)
             .style(paper(look))
+            // Ctrl and a comma opens the settings, and is not to write one
+            .key_binding(|k| {
+                let command = k.modifiers.control() && !k.modifiers.alt();
+                text_editor::Binding::from_key_press(k).filter(|b| !(command && matches!(b, text_editor::Binding::Insert(_))))
+            })
             .on_action(|a| say(WriteMessage::Body(a)));
+        let rules = w.rules(self.speller.as_ref().filter(|_| self.config.spelling));
+        let editor = marked(&w.body, rules, 15.0 * self.config.scale(), 12, editor.into());
         let editor = container(container(editor).height(Length::Fill).width(Length::Fill).class(look.framed(
             look.raised()[0],
             look.m,
@@ -886,10 +986,11 @@ impl App {
             c = c.push(quote(look, w));
         }
         // The place of the editor among these stays the same
-        let all = column::with_capacity(5)
+        let all = column::with_capacity(6)
             .push(container(top).padding([8, 10]))
             .push(container(above).padding([0, 18]))
             .push(editor)
+            .push(strip(look, w))
             .push(container(c).padding([0, 18]))
             .push(self.write_foot(look, w))
             .height(Length::Fill);
@@ -1049,8 +1150,8 @@ impl App {
         let b = |icon, tip: &'static str, m| icon_button(look, icon, tip.into(), false, Some(say(m)));
         let mut r = row::with_capacity(12).push(send).push(later).push(remind).push(gap(8.0, 1.0)).spacing(4).align_y(Vertical::Center);
         r = r.push(b("kuvert:clip", tr("Bifoga filer", "Attach files"), WriteMessage::AddFiles));
-        r = r.push(letter_button(look, "B", tr("Fet", "Bold"), true, WriteMessage::Bold));
-        r = r.push(letter_button(look, "I", tr("Kursiv", "Italic"), false, WriteMessage::Italic));
+        r = r.push(letter_button(look, "B", tr("Fet  (Ctrl+B)", "Bold  (Ctrl+B)"), true, WriteMessage::Bold));
+        r = r.push(letter_button(look, "I", tr("Kursiv  (Ctrl+I)", "Italic  (Ctrl+I)"), false, WriteMessage::Italic));
         r = r.push(b("open-menu-symbolic", tr("Lista", "List"), WriteMessage::List));
         r = r.push(templates);
         r = r.push(fill());
