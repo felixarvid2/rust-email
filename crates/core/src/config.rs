@@ -69,6 +69,8 @@ pub struct Config {
     pub split: bool,
     /// Two rows for each conversation in the list, and not three.
     pub dense: bool,
+    /// The next conversation is opened when one is archived or thrown away.
+    pub open_next: bool,
     /// Single letters do things, as in Gmail.
     pub letter_keys: bool,
     pub notify: bool,
@@ -103,6 +105,7 @@ impl Default for Config {
             undo_seconds: 10,
             split: true,
             letter_keys: true,
+            open_next: true,
             notify: true,
             background: true,
             background_told: false,

@@ -115,6 +115,7 @@ pub enum Setting {
     Split(bool),
     Dense(bool),
     Letters(bool),
+    OpenNext(bool),
     Spelling(bool),
     Notify(bool),
     Background(bool),
@@ -244,6 +245,7 @@ impl App {
                     Setting::Dense(on) => c.dense = on,
                     Setting::Spelling(on) => c.spelling = on,
                     Setting::Letters(on) => c.letter_keys = on,
+                    Setting::OpenNext(on) => c.open_next = on,
                     Setting::Notify(on) => c.notify = on,
                     Setting::Background(on) => {
                         (c.background, c.background_told) = (on, true);
@@ -967,6 +969,15 @@ impl App {
             tr("e arkiverar, r svarar, j och k bläddrar, som i Gmail.", "e archives, r replies, j and k step, as in Gmail."),
             c.letter_keys,
             Setting::Letters,
+        ));
+        all = all.push(on(
+            tr("Öppna nästa direkt", "Open the next at once"),
+            tr(
+                "När ett samtal är arkiverat eller borttaget. Annars visas listan.",
+                "When a conversation is archived or thrown away. Otherwise the list is shown.",
+            ),
+            c.open_next,
+            Setting::OpenNext,
         ));
         all = all.push(on(
             tr("Aviseringar", "Notifications"),

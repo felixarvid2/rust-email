@@ -724,7 +724,7 @@ impl App {
         }
         if was_open {
             self.open = None;
-            if let Some(n) = next.filter(|_| !self.narrow()) {
+            if let Some(n) = next.filter(|_| !self.narrow() && self.config.open_next) {
                 return self.open_thread(n);
             }
         }
