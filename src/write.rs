@@ -16,7 +16,7 @@ use cosmic::iced::keyboard::{Key, Modifiers};
 use cosmic::iced::{Length, Rectangle};
 use cosmic::widget::text_editor::{Action, Cursor, Edit, Position};
 use cosmic::widget::{Id, button, checkbox, column, container, popover, row, text, text_editor, text_input};
-use kuvert_core::address::Address;
+use kuvert_core::address::{Address, parse_list};
 use kuvert_core::ask::Tone;
 use kuvert_core::compose::{self, Draft, Kind};
 use kuvert_core::html::{Block, Source};
@@ -45,10 +45,17 @@ pub enum Field {
 /// What was put in the archive when an answer was sent.
 type Moves = Vec<(i64, kuvert_core::store::Op)>;
 
+/// Whom the user may mean by what is written so far.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hint {
+    One(Address),
+    Group(String, Vec<Address>),
+}
+
 #[derive(Debug, Clone)]
 pub enum WriteMessage {
     Who(Field, String),
-    Suggested(u64, Vec<Address>),
+    Suggested(u64, Vec<Hint>),
     /// One of the suggested.
     Take(usize),
     Subject(String),
@@ -56,6 +63,8 @@ pub enum WriteMessage {
     Next(Option<Field>),
     Body(Action),
     MoreFields,
+    /// All that it goes to are to have a name together.
+    KeepGroup,
     /// The account, and which of its other addresses, if any.
     From(i64, String),
     /// What was written, or what was taken back.
@@ -118,7 +127,7 @@ pub struct Writing {
     kept: u64,
     more: bool,
     quote: bool,
-    suggested: Vec<Address>,
+    suggested: Vec<Hint>,
     field: Field,
     sending: bool,
     /// What it answers goes to the archive when it is sent.
@@ -660,8 +669,19 @@ impl App {
                     return t;
                 }
                 let turn = w.turn;
-                let find =
-                    blocking(move || post.store.people(&start, 5).unwrap_or_default(), move |v| say(WriteMessage::Suggested(turn, v)));
+                let find = move || {
+                    let with = |name: &str| name.to_lowercase().split(' ').any(|w| w.starts_with(&start.to_lowercase()));
+                    let groups = post
+                        .store
+                        .groups()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|g| with(&g.name) || g.name.eq_ignore_ascii_case(&start));
+                    let mut v: Vec<Hint> = groups.take(3).map(|g| Hint::Group(g.name, parse_list(&g.body))).collect();
+                    v.extend(post.store.people(&start, 5).unwrap_or_default().into_iter().map(Hint::One));
+                    v
+                };
+                let find = blocking(find, move |v| say(WriteMessage::Suggested(turn, v)));
                 Task::batch([t, find])
             }
             WriteMessage::Suggested(turn, v) => {
@@ -669,15 +689,34 @@ impl App {
                     // What is written in full needs no help
                     let field = w.field;
                     let written = last_part(w.who(field)).1.to_string();
-                    w.suggested = v.into_iter().filter(|a| a.full() != written && !a.is(&written)).collect();
+                    w.suggested = v.into_iter().filter(|h| !matches!(h, Hint::One(a) if a.full() == written || a.is(&written))).collect();
                 }
                 Task::none()
             }
             WriteMessage::Take(i) => {
-                if let Some(a) = w.suggested.get(i).cloned() {
+                if let Some(h) = w.suggested.get(i).cloned() {
                     let field = w.field;
-                    let s = w.who(field);
-                    *s = format!("{}{}{}, ", last_part(s).0, if last_part(s).0.is_empty() { "" } else { " " }, a.full());
+                    let there = last_part(w.who(field)).0.to_string();
+                    let new = match h {
+                        Hint::One(a) => vec![a],
+                        // Nobody gets it twice
+                        Hint::Group(_, all) => {
+                            let others = [Field::To, Field::Cc, Field::Bcc].into_iter().filter(|f| *f != field);
+                            let mut had: Vec<Address> = others.flat_map(|f| parse_list(w.who(f))).collect();
+                            had.extend(parse_list(&there));
+                            all.into_iter().filter(|a| !had.iter().any(|h| h.is(&a.email))).collect()
+                        }
+                    };
+                    let mut s = there.trim_end().to_string();
+                    for a in new {
+                        s.push_str(if s.is_empty() { "" } else { " " });
+                        s.push_str(&a.full());
+                        s.push(',');
+                    }
+                    if !s.is_empty() {
+                        s.push(' ');
+                    }
+                    *w.who(field) = s;
                     w.suggested.clear();
                 }
                 let id = match w.field {
@@ -730,6 +769,7 @@ impl App {
                 let word = self.look_at_word(edit);
                 if edit { Task::batch([self.changed(), word]) } else { word }
             }
+            WriteMessage::KeepGroup => self.ask(Dialog::Group(String::new(), self.together())),
             WriteMessage::MoreFields => {
                 w.more = !w.more;
                 Task::none()
@@ -981,6 +1021,18 @@ impl App {
         Task::batch([t, self.toast(words, Some(Undo::Send(id, moves)), seconds)])
     }
 
+    /// All that it goes to, once each.
+    fn together(&self) -> Vec<Address> {
+        let Some(w) = &self.writing else { return vec![] };
+        let mut v: Vec<Address> = vec![];
+        for a in [&w.draft.to, &w.draft.cc, &w.draft.bcc].into_iter().flat_map(|s| parse_list(s)) {
+            if kuvert_core::address::valid(&a.email) && !v.iter().any(|b| b.is(&a.email)) {
+                v.push(a);
+            }
+        }
+        v
+    }
+
     pub fn save_template(&mut self, name: &str) -> Task {
         let (Some(w), Some(post)) = (&self.writing, &self.post) else { return Task::none() };
         let words = w.body.text();
@@ -1094,9 +1146,18 @@ impl App {
         if self.own().len() > 1 {
             c = c.push(labelled(look, tr("Från", "From"), self.sender_field(look, w)));
         }
-        let mut to = row::with_capacity(2).push(who_field(look, w, Field::To)).spacing(6).align_y(Vertical::Center);
+        let mut to = row::with_capacity(3).push(who_field(look, w, Field::To)).spacing(6).align_y(Vertical::Center);
         if !w.more {
             to = to.push(choice(look, tr("Kopia", "Cc"), false, say(WriteMessage::MoreFields)));
+        }
+        if self.together().len() > 1 {
+            to = to.push(icon_button(
+                look,
+                "kuvert:people",
+                tr("Spara mottagarna som en grupp", "Keep the recipients as a group").into(),
+                false,
+                Some(say(WriteMessage::KeepGroup)),
+            ));
         }
         // The suggestions go with their field, so that no other field changes
         // its place and loses the focus
@@ -1385,18 +1446,29 @@ fn who_field(_: Look, w: &Writing, f: Field) -> Element<'_, Message> {
     t.into()
 }
 
+/// "Bo, Eva and Nora"
+pub fn who(all: &[Address]) -> String {
+    all.iter().map(|a| a.short().to_string()).collect::<Vec<_>>().join(", ")
+}
+
 fn suggested(look: Look, w: &Writing) -> Element<'_, Message> {
     if w.suggested.is_empty() {
         return gap(1.0, 0.0);
     }
     let mut c = column::with_capacity(w.suggested.len()).spacing(1);
-    for (i, a) in w.suggested.iter().enumerate() {
+    for (i, h) in w.suggested.iter().enumerate() {
+        let (name, more, face) = match h {
+            Hint::One(a) => (a.short().to_string(), a.email.clone(), art::face(look, &a.name, &a.email, 26.0)),
+            Hint::Group(name, all) => {
+                (name.clone(), who(all), container(tinted("kuvert:people", 18, look.accent_text)).center(26.0).into())
+            }
+        };
         let names = row::with_capacity(2)
-            .push(line(a.short()).font(cosmic::font::semibold()).width(Length::Shrink))
-            .push(small(a.email.as_str()).class(color(look.dim)).width(Length::Fill))
+            .push(line(name).font(cosmic::font::semibold()).width(Length::Shrink))
+            .push(small(more).class(color(look.dim)).width(Length::Fill))
             .spacing(9)
             .align_y(Vertical::Center);
-        let r = row::with_capacity(2).push(art::face(look, &a.name, &a.email, 26.0)).push(names).spacing(10).align_y(Vertical::Center);
+        let r = row::with_capacity(2).push(face).push(names).spacing(10).align_y(Vertical::Center);
         c = c.push(
             button::custom(r).padding([5, 10]).width(Length::Fill).class(look.flat(i == 0, look.s)).on_press(say(WriteMessage::Take(i))),
         );

@@ -6,6 +6,7 @@ use cosmic::iced::advanced::text::Wrapping;
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::{Color, clipboard};
 use cosmic::widget::{Id, button, checkbox, column, container, row, text, text_input, toggler};
+use kuvert_core::address::{Address, parse_list};
 use kuvert_core::agent::Setup;
 use kuvert_core::compose::Draft;
 use kuvert_core::engine::Command;
@@ -41,6 +42,8 @@ pub enum Dialog {
     Lists(Option<Vec<List>>),
     /// What a template is to be called.
     Template(String),
+    /// The name to give it, and who they are.
+    Group(String, Vec<Address>),
     /// What the search that is written in the field is to be called.
     Search(String),
     /// Somebody that there is mail from.
@@ -99,6 +102,7 @@ pub enum DialogMessage {
     NewFolder(i64, String),
     DropRule(i64, String),
     DropTemplate(i64),
+    DropGroup(i64),
     Lists(Result<Vec<Subscription>, String>),
     /// By the number of its newest message.
     Leave(i64),
@@ -149,7 +153,7 @@ impl Dialog {
 
     pub fn start(&self) -> Task {
         match self {
-            Self::Folders(..) | Self::Template(_) | Self::Search(_) => text_input::focus(field()),
+            Self::Folders(..) | Self::Template(_) | Self::Search(_) | Self::Group(..) => text_input::focus(field()),
             _ => crate::app::unfocus(),
         }
     }
@@ -237,7 +241,7 @@ impl App {
             }
             DialogMessage::Submit => self.submit(),
             DialogMessage::Input(s) => {
-                if let Some(Dialog::Folders(q, _) | Dialog::Template(q) | Dialog::Search(q)) = self.dialog() {
+                if let Some(Dialog::Folders(q, _) | Dialog::Template(q) | Dialog::Search(q) | Dialog::Group(q, _)) = self.dialog() {
                     *q = s;
                 }
                 Task::none()
@@ -385,6 +389,11 @@ impl App {
             | DialogMessage::HasLeft(..)
             | DialogMessage::ThrowAll(_)
             | DialogMessage::OnlyLast(_)) => self.lists_update(m),
+            DialogMessage::DropGroup(id) => {
+                let r = self.post.as_ref().map_or(Ok(()), |p| p.store.drop_group(id));
+                self.look_up();
+                r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
             DialogMessage::DropTemplate(id) => {
                 let r = self.post.as_ref().map_or(Ok(()), |p| p.store.drop_template(id));
                 self.look_up();
@@ -647,6 +656,17 @@ impl App {
             let Some(text) = self.find.as_ref().map(|f| f.text.clone()).filter(|_| !name.is_empty()) else { return Task::none() };
             self.overlay = None;
             return self.keep_search(&name, &text);
+        }
+        if let Some(Dialog::Group(name, all)) = self.dialog() {
+            let (name, all) = (name.trim().to_string(), all.clone());
+            let Some(post) = self.post.as_ref().filter(|_| !name.is_empty()) else { return Task::none() };
+            let r = post.store.save_group(&name, &all);
+            self.overlay = None;
+            return self.say(match r {
+                Ok(()) if sv() => format!("Gruppen är sparad. Skriv ”{name}” som mottagare nästa gång."),
+                Ok(()) => format!("The group is saved. Write “{name}” as the recipient next time."),
+                Err(e) => e,
+            });
         }
         if let Some(Dialog::Template(name)) = self.dialog() {
             let name = name.trim().to_string();
@@ -930,8 +950,22 @@ impl App {
                     .align_y(Vertical::Center);
                 (column::with_capacity(2).push(e).push(r).spacing(14).into(), 860.0)
             }
-            Dialog::Template(name) | Dialog::Search(name) => {
-                let search = matches!(d, Dialog::Search(_));
+            Dialog::Template(name) | Dialog::Search(name) | Dialog::Group(name, _) => {
+                let (head, about) = match d {
+                    Dialog::Search(_) => (
+                        tr("Spara sökningen", "Keep the search"),
+                        tr("Den läggs i sidlisten, ovanför kontona.", "It is put in the sidebar, above the accounts.").to_string(),
+                    ),
+                    Dialog::Group(_, all) => (tr("Spara som grupp", "Save as a group"), crate::write::who(all)),
+                    _ => (
+                        tr("Spara som mall", "Save as a template"),
+                        tr(
+                            "Orden i mejlet sparas, utan signatur. En mall med samma namn byts ut.",
+                            "The words of the message are kept, without the signature. A template with the same name is replaced.",
+                        )
+                        .to_string(),
+                    ),
+                };
                 let f = text_input::text_input(tr("Namn", "Name"), name.as_str())
                     .id(field())
                     .on_input(|s| say(DialogMessage::Input(s)))
@@ -943,26 +977,7 @@ impl App {
                     .push(act(look, None, tr("Avbryt", "Cancel"), false, Some(say(DialogMessage::Close))))
                     .push(act(look, None, tr("Spara", "Save"), true, ok))
                     .spacing(8);
-                let c = column::with_capacity(4)
-                    .push(title(if search {
-                        tr("Spara sökningen", "Keep the search")
-                    } else {
-                        tr("Spara som mall", "Save as a template")
-                    }))
-                    .push(quiet(
-                        look,
-                        if search {
-                            tr("Den läggs i sidlisten, ovanför kontona.", "It is put in the sidebar, above the accounts.")
-                        } else {
-                            tr(
-                                "Orden i mejlet sparas, utan signatur. En mall med samma namn byts ut.",
-                                "The words of the message are kept, without the signature. A template with the same name is replaced.",
-                            )
-                        },
-                    ))
-                    .push(f)
-                    .push(r)
-                    .spacing(12);
+                let c = column::with_capacity(4).push(title(head)).push(quiet(look, about)).push(f).push(r).spacing(12);
                 (c.into(), 420.0)
             }
             Dialog::LogOut(a) => {
@@ -1144,6 +1159,16 @@ impl App {
         }
 
         let x = |m| icon_button(look, "window-close-symbolic", tr("Ta bort", "Remove").into(), false, Some(say(m)));
+        if !self.groups.is_empty() {
+            all = all.push(part(look, tr("Grupper", "Groups")));
+            for g in &self.groups {
+                let names = column::with_capacity(2)
+                    .push(line(g.name.as_str()))
+                    .push(small(crate::write::who(&parse_list(&g.body))).class(color(look.dim)))
+                    .width(Length::Fill);
+                all = all.push(row::with_capacity(2).push(names).push(x(DialogMessage::DropGroup(g.id))).align_y(Vertical::Center));
+            }
+        }
         if !self.templates.is_empty() {
             all = all.push(part(look, tr("Mallar", "Templates")));
             for t in &self.templates {

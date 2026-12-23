@@ -444,6 +444,7 @@ ALTER TABLE drafts ADD COLUMN looked TEXT NOT NULL DEFAULT '';
 ALTER TABLE senders ADD COLUMN dear INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE senders ADD COLUMN only_last INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL UNIQUE);
+CREATE TABLE groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, members TEXT NOT NULL);
 CREATE TABLE attachments(hash TEXT NOT NULL, place INTEGER NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(hash, place)) WITHOUT ROWID;
 CREATE TABLE unnamed AS SELECT DISTINCT hash FROM messages WHERE files = 1 AND worded = 1;
 CREATE INDEX filed ON messages(date) WHERE files = 1;
@@ -2303,6 +2304,30 @@ impl Store {
         Ok(())
     }
 
+    /// Several that are often written to together. The body is who they are.
+    pub fn groups(&self) -> R<Vec<Template>> {
+        let c = self.r();
+        let mut q = c.prepare("SELECT id, name, members FROM groups ORDER BY name").map_err(e)?;
+        let v = q.query_map([], |r| Ok(Template { id: r.get(0)?, name: r.get(1)?, body: r.get(2)? }));
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    /// One with the same name is replaced.
+    pub fn save_group(&self, name: &str, members: &[Address]) -> R<()> {
+        self.c()
+            .execute(
+                "INSERT INTO groups(name, members) VALUES(?1, ?2) ON CONFLICT(name) DO UPDATE SET members = excluded.members",
+                params![name.trim(), crate::address::write_list(members)],
+            )
+            .map_err(e)?;
+        Ok(())
+    }
+
+    pub fn drop_group(&self, id: i64) -> R<()> {
+        self.c().execute("DELETE FROM groups WHERE id = ?1", [id]).map_err(e)?;
+        Ok(())
+    }
+
     /// Whether a draft, or something that is to be sent, has a file with this
     /// in its path. If in doubt, one has.
     pub fn has_file(&self, part: &str) -> bool {
@@ -3201,6 +3226,19 @@ mod tests {
         assert_eq!(s.message(*ids.last().unwrap()).unwrap().unwrap().role, Role::Drafts);
         s.move_to(&ids[1..], Role::Archive, 0).unwrap();
         assert_eq!(s.message(*ids.last().unwrap()).unwrap().unwrap().role, Role::Archive);
+    }
+
+    #[test]
+    fn those_who_are_written_to_together() {
+        let (s, ..) = store();
+        let a = |n: &str, e: &str| Address { name: n.into(), email: e.into() };
+        s.save_group(" Familjen ", &[a("Ek, Bo", "bo@b.se"), a("", "eva@b.se")]).unwrap();
+        s.save_group("familjen", &[a("Ek, Bo", "bo@b.se"), a("", "nora@b.se")]).unwrap();
+        let g = s.groups().unwrap();
+        assert_eq!((g.len(), g[0].name.as_str()), (1, "Familjen"));
+        assert_eq!(crate::address::parse_list(&g[0].body), [a("Ek, Bo", "bo@b.se"), a("", "nora@b.se")]);
+        s.drop_group(g[0].id).unwrap();
+        assert!(s.groups().unwrap().is_empty());
     }
 
     #[test]

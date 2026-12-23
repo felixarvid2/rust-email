@@ -337,6 +337,7 @@ pub struct App {
     pub blocked: Vec<kuvert_core::address::Address>,
     pub rules: Vec<(i64, String, i64)>,
     pub templates: Vec<store::Template>,
+    pub groups: Vec<store::Template>,
     pub autostart: bool,
     /// Addresses to write to are opened here.
     pub standard: bool,
@@ -462,6 +463,7 @@ impl Application for App {
             blocked: vec![],
             rules: vec![],
             templates: vec![],
+            groups: vec![],
             autostart: kuvert_core::config::autostart(),
             standard: kuvert_core::standard::is_ours(),
             clocks: (when::now(), std::time::Instant::now()),
@@ -2074,6 +2076,7 @@ impl App {
             self.blocked = p.store.blocked().unwrap_or_default();
             self.rules = p.store.rules().unwrap_or_default();
             self.templates = p.store.templates().unwrap_or_default();
+            self.groups = p.store.groups().unwrap_or_default();
         }
     }
 
