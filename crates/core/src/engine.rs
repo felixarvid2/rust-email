@@ -814,18 +814,19 @@ impl Reader {
         Ok(any)
     }
 
-    async fn one(&mut self, c: &mut Conn, w: &Waiting) -> Result<Option<i64>, Fail> {
+    /// The folders to look through after it.
+    async fn one(&mut self, c: &mut Conn, w: &Waiting) -> Result<Vec<i64>, Fail> {
         let (folder, uid, message_id, then) = match &w.op {
             Op::Flag { message, .. } => match self.store.message(*message)? {
                 Some(m) => (m.folder, m.uid, m.head.message_id, 0),
                 // It is gone, and so is what was to be done
-                None => return Ok(None),
+                None => return Ok(vec![]),
             },
             Op::Move { from, uid, message_id, validity, .. } | Op::Delete { from, uid, message_id, validity } => {
                 (*from, *uid, message_id.clone(), *validity)
             }
         };
-        let Some((name, _)) = self.store.folder(folder)? else { return Ok(None) };
+        let Some((name, _)) = self.store.folder(folder)? else { return Ok(vec![]) };
         let validity = match c.selected().filter(|s| s.name == name) {
             Some(s) => s.validity,
             None => c.select(&name).await?.1,
@@ -840,14 +841,22 @@ impl Reader {
                 .await?
                 .ok_or_else(|| Fail::No(tr("mejlet finns inte där längre", "the message is no longer there").into()))?,
         };
+        // One that went on before its number was known may have been listed
+        // where it was for a moment
+        let mut look = match &w.op {
+            Op::Move { uid: None, from, .. } | Op::Delete { uid: None, from, .. } => vec![*from],
+            _ => vec![],
+        };
         match &w.op {
-            Op::Flag { star, on, .. } => c.mark(uid, *star, *on).await.map(|()| None),
+            Op::Flag { star, on, .. } => c.mark(uid, *star, *on).await?,
             Op::Move { to, .. } => {
-                let Some((there, _)) = self.store.folder(*to)? else { return Ok(None) };
-                c.move_to(uid, &there).await.map(|()| Some(*to))
+                let Some((there, _)) = self.store.folder(*to)? else { return Ok(vec![]) };
+                c.move_to(uid, &there).await?;
+                look.push(*to);
             }
-            Op::Delete { .. } => c.delete(uid).await.map(|()| None),
+            Op::Delete { .. } => c.delete(uid).await?,
         }
+        Ok(look)
     }
 }
 

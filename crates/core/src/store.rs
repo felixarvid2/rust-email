@@ -337,6 +337,10 @@ CREATE TABLE senders(email TEXT PRIMARY KEY COLLATE NOCASE, name TEXT NOT NULL D
 PRAGMA user_version = 1;
 ";
 
+/// A mark on a message that is to be moved waits until it has come there, as
+/// it is looked for where the list has it.
+const FREE: &str = "(json_extract(op, '$.Flag.message') IS NULL OR json_extract(op, '$.Flag.message') NOT IN (SELECT json_extract(op, '$.Move.message') FROM ops WHERE json_extract(op, '$.Move.message') IS NOT NULL))";
+
 /// `numbers`: SQLite gives the number of the last one that is gone to the next
 /// that comes, and then what still points at the one points at the other.
 /// What is asked for again and again is answered from the indexes alone: the
@@ -1279,8 +1283,11 @@ impl Store {
 
     pub fn waiting(&self, account: i64, now: i64) -> R<Vec<Waiting>> {
         let c = self.r();
-        let mut q =
-            c.prepare("SELECT id, op FROM ops WHERE account = ?1 AND not_before <= ?2 AND begun = 0 ORDER BY id LIMIT 200").map_err(e)?;
+        let mut q = c
+            .prepare(&format!(
+                "SELECT id, op FROM ops WHERE account = ?1 AND not_before <= ?2 AND begun = 0 AND {FREE} ORDER BY id LIMIT 200"
+            ))
+            .map_err(e)?;
         let v = q.query_map([account, now], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(e)?;
         let v: Vec<(i64, String)> = v.collect::<Result<_, _>>().map_err(e)?;
         Ok(v.into_iter().filter_map(|(id, op)| Some(Waiting { id, op: serde_json::from_str(&op).ok()? })).collect())
@@ -1288,7 +1295,7 @@ impl Store {
 
     /// When the next one that waits can be done.
     pub fn next_op(&self, account: i64) -> R<Option<i64>> {
-        self.r().query_row("SELECT MIN(not_before) FROM ops WHERE account = ?1", [account], |r| r.get(0)).map_err(e)
+        self.r().query_row(&format!("SELECT MIN(not_before) FROM ops WHERE account = ?1 AND {FREE}"), [account], |r| r.get(0)).map_err(e)
     }
 
     /// When the next one is to be sent.
@@ -2075,7 +2082,11 @@ mod tests {
         let undo = s.move_to(&ids, Role::Archive, 10).unwrap();
         assert!(inbox(&s).is_empty() && s.waiting(a, when::now()).unwrap().is_empty());
         assert!(s.next_op(a).unwrap().unwrap() > when::now());
+        // A star in the meantime waits for it, as it is not there yet
+        s.mark(&ids, true, true).unwrap();
+        assert!(s.waiting(a, when::now()).unwrap().is_empty() && s.next_op(a).unwrap().unwrap() > when::now());
         s.undo(&undo).unwrap();
+        s.done(s.waiting(a, when::now()).unwrap()[0].id).unwrap();
         assert_eq!((inbox(&s).len(), s.uids(inb).unwrap()[0].0), (1, 1));
         // Archived for real: its number there comes with the next look
         s.move_to(&ids, Role::Archive, 0).unwrap();
