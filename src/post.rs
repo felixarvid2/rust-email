@@ -131,7 +131,7 @@ async fn open() -> Result<(Store, bool, Secrets), String> {
         files::sweep();
         let dir = config::data_dir();
         config::private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        Store::open(&dir.join("mail.db"), &key)
+        Store::open(&dir.join("mail.db"), &key).inspect(|s| files::sweep_pasted(|d| s.0.has_file(d)))
     });
     let (store, put_aside) =
         opened.await.map_err(|_| tr("Mejlen på disken gick inte att öppna.", "The mail on disk could not be opened.").to_string())??;

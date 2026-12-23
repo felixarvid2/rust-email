@@ -154,7 +154,6 @@ fn downloads() -> PathBuf {
         .unwrap_or_else(|| home().join("Downloads"))
 }
 
-/// Among the downloads, beside what is there already.
 /// Files that are dropped on the window, as a list of links.
 pub fn dropped(list: &[u8]) -> Vec<PathBuf> {
     let list = String::from_utf8_lossy(list);
@@ -162,6 +161,7 @@ pub fn dropped(list: &[u8]) -> Vec<PathBuf> {
     all.filter_map(|l| url::Url::parse(l).ok().filter(|u| u.scheme() == "file")?.to_file_path().ok()).filter(|p| p.is_file()).collect()
 }
 
+/// Among the downloads, beside what is there already.
 pub fn save(name: &str, data: &[u8]) -> Result<PathBuf, String> {
     save_in(&downloads(), name, data)
 }
@@ -195,6 +195,27 @@ pub fn temporary(name: &str, data: &[u8]) -> Result<PathBuf, String> {
     let dir = base.join("kuvert").join(crate::secrets::hex(&crate::secrets::random::<6>()?));
     crate::config::private_dir(&dir).map_err(|e| e.to_string())?;
     save_in(&dir, name, data)
+}
+
+fn pasted_dir() -> PathBuf {
+    crate::config::data_dir().join("pasted")
+}
+
+/// A picture that was pasted in a draft: it has to be there as long as the
+/// draft is.
+pub fn pasted(name: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let dir = pasted_dir().join(crate::secrets::hex(&crate::secrets::random::<8>()?));
+    crate::config::private_dir(&dir).map_err(|e| e.to_string())?;
+    save_in(&dir, name, data)
+}
+
+/// Those that no draft has any longer; `kept` is asked about each folder.
+pub fn sweep_pasted(kept: impl Fn(&str) -> bool) {
+    for d in std::fs::read_dir(pasted_dir()).into_iter().flatten().flatten() {
+        if !d.file_name().to_str().is_some_and(&kept) {
+            let _ = std::fs::remove_dir_all(d.path());
+        }
+    }
 }
 
 /// What is left of the copies.

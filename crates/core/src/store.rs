@@ -1945,6 +1945,14 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a draft, or something that is to be sent, has a file with this
+    /// in its path. If in doubt, one has.
+    pub fn has_file(&self, part: &str) -> bool {
+        let sql =
+            "SELECT EXISTS(SELECT 1 FROM drafts WHERE instr(draft, ?1) > 0) OR EXISTS(SELECT 1 FROM outbox WHERE instr(draft, ?1) > 0)";
+        self.r().query_row(sql, [part], |r| r.get(0)).unwrap_or(true)
+    }
+
     /// Searches that the user has kept: what they are called, and what is
     /// written in the field.
     pub fn searches(&self) -> R<Vec<Template>> {

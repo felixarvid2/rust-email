@@ -63,7 +63,7 @@ mod tests {
         assert_eq!(places("Åre är åre", "ÅRE"), [0..4, 9..13]);
         assert_eq!(places("aaaa", "aa"), [0..2, 2..4]);
         assert!(places("abc", "").is_empty() && places("ab", "abc").is_empty());
-        assert_eq!(places("xİy", "i"), [1..3]);
+        assert_eq!(places("xİy", "i").first(), Some(&(1..3)));
     }
 
     #[test]

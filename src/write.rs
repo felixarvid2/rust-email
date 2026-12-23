@@ -11,6 +11,7 @@ use cosmic::iced::advanced::widget::Operation;
 use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::clipboard::dnd::DndAction;
+use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 use cosmic::iced::keyboard::{Key, Modifiers};
 use cosmic::iced::{Length, Rectangle};
 use cosmic::widget::text_editor::{Action, Cursor, Edit, Position};
@@ -98,6 +99,9 @@ pub enum WriteMessage {
     LikeMe(bool),
     Tone(Tone),
     Spell(SpellMessage),
+    /// What is on the clipboard: words, a picture or files.
+    Paste,
+    Pasted(Option<Arc<Pasted>>),
 }
 
 pub struct Writing {
@@ -143,6 +147,29 @@ fn again(store: &kuvert_core::store::Store, d: &mut Draft) {
             old.clone_from(&p);
             *path = p;
         }
+    }
+}
+
+/// From another program, and what kind it is.
+#[derive(Debug)]
+pub struct Pasted(Vec<u8>, String);
+
+impl TryFrom<(Vec<u8>, String)> for Pasted {
+    type Error = ();
+
+    fn try_from((data, kind): (Vec<u8>, String)) -> Result<Self, ()> {
+        Ok(Self(data, kind))
+    }
+}
+
+impl AllowedMimeTypes for Pasted {
+    /// The first of these that there is. Words before pictures: those who
+    /// copy words in an office program get a picture of them too.
+    fn allowed() -> std::borrow::Cow<'static, [String]> {
+        ["text/uri-list", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png", "image/jpeg", "image/webp", "image/gif"]
+            .map(String::from)
+            .to_vec()
+            .into()
     }
 }
 
@@ -694,6 +721,33 @@ impl App {
                     },
                 )
             }
+            WriteMessage::Paste => {
+                cosmic::iced::clipboard::read_data::<Pasted>().map(|p| cosmic::Action::App(say(WriteMessage::Pasted(p.map(Arc::new)))))
+            }
+            WriteMessage::Pasted(p) => {
+                let Some(p) = p else { return Task::none() };
+                let Pasted(data, kind) = &*p;
+                if let Some(end) = kind.strip_prefix("image/") {
+                    let n =
+                        w.draft.files.iter().filter(|p| p.parent().and_then(|p| p.parent()).is_some_and(|p| p.ends_with("pasted"))).count();
+                    let name = format!("{}{}.{end}", tr("bild", "picture"), if n == 0 { String::new() } else { format!("-{}", n + 1) });
+                    return blocking(
+                        move || files::pasted(&name, &p.0),
+                        |r| match r {
+                            Ok(p) => say(WriteMessage::Added(vec![p])),
+                            Err(e) => Message::Done(Err(e)),
+                        },
+                    );
+                }
+                if kind == "text/uri-list" {
+                    let v = files::dropped(data);
+                    if !v.is_empty() {
+                        return self.write_update(WriteMessage::Added(v));
+                    }
+                }
+                let words = String::from_utf8_lossy(data).replace("\r\n", "\n").replace(['\r', '\0'], "");
+                if words.is_empty() { Task::none() } else { self.paste(words) }
+            }
             WriteMessage::DropFile(i) => {
                 if i < w.draft.files.len() {
                     w.draft.files.remove(i);
@@ -966,7 +1020,12 @@ impl App {
             // Ctrl and a comma opens the settings, and is not to write one
             .key_binding(|k| {
                 let command = k.modifiers.control() && !k.modifiers.alt();
-                text_editor::Binding::from_key_press(k).filter(|b| !(command && matches!(b, text_editor::Binding::Insert(_))))
+                let paste = say(WriteMessage::Paste);
+                match text_editor::Binding::from_key_press(k) {
+                    Some(text_editor::Binding::Insert(_)) if command => None,
+                    Some(text_editor::Binding::Paste) => Some(text_editor::Binding::Custom(paste)),
+                    b => b,
+                }
             })
             .on_action(|a| say(WriteMessage::Body(a)));
         let rules = w.rules(self.speller.as_ref().filter(|_| self.config.spelling));
