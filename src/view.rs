@@ -24,7 +24,7 @@ pub fn row_height(dense: bool) -> f32 {
     if dense { 60.0 } else { 82.0 }
 }
 
-const HEAD: f32 = 32.0;
+pub const HEAD: f32 = 32.0;
 const SIDEBAR: f32 = 228.0;
 const PANEL: f32 = 372.0;
 

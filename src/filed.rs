@@ -18,6 +18,8 @@ use crate::style::{Look, choice, color, icon_button, line, small};
 
 /// The side of the small pictures, in dots.
 const SIDE: u32 = 96;
+const ROW: f32 = 52.0;
+const BETWEEN: f32 = 2.0;
 /// So many are kept, and so many made at a time.
 const KEPT: usize = 400;
 const SOME: usize = 6;
@@ -25,11 +27,17 @@ const SOME: usize = 6;
 /// A file, by its message and its place there.
 type Of = (i64, usize);
 
+fn of(f: &Filed) -> Of {
+    (f.message, f.file.as_ref().map_or(0, |a| a.index))
+}
+
 #[derive(Default)]
 pub struct Page {
     pub all: Vec<Filed>,
     pub sort: Sort,
     pub words: String,
+    /// The one that the keys are at.
+    cursor: Option<Of>,
     /// None for those that could not be made.
     small: HashMap<Of, Option<Handle>>,
     making: bool,
@@ -38,7 +46,26 @@ pub struct Page {
 impl Page {
     /// Nothing is left out.
     pub fn all_again(&mut self) {
-        (self.sort, self.words) = (Sort::All, String::new());
+        (self.sort, self.words, self.cursor) = (Sort::All, String::new(), None);
+    }
+
+    fn at(&self) -> Option<usize> {
+        self.cursor.and_then(|c| self.all.iter().position(|f| of(f) == c))
+    }
+
+    /// How far down in the list a file is.
+    fn down(&self, i: usize) -> f32 {
+        let mut group = "";
+        let mut y = 0.0;
+        for f in &self.all[..=i] {
+            let g = when::group(f.date);
+            if g != group {
+                group = g;
+                y += crate::view::HEAD + BETWEEN;
+            }
+            y += ROW + BETWEEN;
+        }
+        y - ROW - BETWEEN
     }
 }
 
@@ -83,6 +110,39 @@ impl App {
                 self.files.small.extend(v.into_iter().map(|(of, p)| (of, p.map(made))));
                 self.small_pictures()
             }
+        }
+    }
+
+    pub fn step_file(&mut self, by: isize) -> Task {
+        let page = &mut self.files;
+        let Some(last) = page.all.len().checked_sub(1) else { return Task::none() };
+        let to = page.at().map_or(0, |i| i.saturating_add_signed(by).min(last));
+        page.cursor = Some(of(&page.all[to]));
+        // The heading above the first one is worth seeing too
+        let y = if to == 0 { 0.0 } else { page.down(to) };
+        let height = page.down(to) - y + ROW;
+        self.show_line(y, height)
+    }
+
+    /// Does what a press on the one that the keys are at would.
+    pub fn open_file(&mut self) -> Task {
+        match self.files.at() {
+            Some(i) => self.handle(self.pressed(&self.files.all[i])),
+            None => self.step_file(0),
+        }
+    }
+
+    fn made(&self, f: &Filed) -> Option<&Handle> {
+        self.files.small.get(&of(f)).and_then(Option::as_ref)
+    }
+
+    fn pressed(&self, f: &Filed) -> Message {
+        let (letter, i) = of(f);
+        match &f.file {
+            Some(_) if self.made(f).is_some() => Message::Reader(ReaderMessage::Look(letter, i)),
+            Some(_) => Message::Reader(ReaderMessage::OpenFile(letter, i)),
+            // Its files have names when it has been fetched
+            None => say(FilesMessage::Show(f.thread, f.message)),
         }
     }
 
@@ -131,13 +191,14 @@ impl App {
     }
 
     pub fn files_list(&self, look: Look) -> Element<'_, Message> {
-        let mut c = column::with_capacity(self.files.all.len() + 8).padding([0, 8, 12, 8]).spacing(2);
+        let mut c = column::with_capacity(self.files.all.len() + 8).padding([0, 8, 12, 8]).spacing(BETWEEN);
         let mut group = "";
         for f in &self.files.all {
             let g = when::group(f.date);
             if g != group {
                 group = g;
-                c = c.push(container(small(g).class(color(look.faint)).font(cosmic::font::semibold())).padding([10, 8, 4, 8]));
+                let words = small(g).class(color(look.faint)).font(cosmic::font::semibold());
+                c = c.push(container(words).padding([10, 8, 0, 8]).height(crate::view::HEAD));
             }
             c = c.push(self.file_row(look, f));
         }
@@ -148,23 +209,19 @@ impl App {
         let show = say(FilesMessage::Show(f.thread, f.message));
         let whom = if f.who.email.is_empty() { tr("(ingen mottagare)", "(no recipient)") } else { f.who.short() };
         let who = if f.sent { format!("{} {whom}", tr("Till", "To")) } else { whom.to_string() };
-        let (sign, name, below, press): (Element<'_, _>, _, _, _) = match &f.file {
+        let plain = |icon| crate::art::icon(icon, 22).apply(container).center(38.0).into();
+        let (sign, name, below): (Element<'_, _>, _, _) = match &f.file {
             Some(a) => {
-                let of = (f.message, a.index);
-                let made = self.files.small.get(&of).and_then(Option::as_ref);
-                let sign = match made {
+                let sign = match self.made(f) {
                     Some(h) => image(h.clone()).width(38.0).height(38.0).border_radius([look.s; 4]).into(),
-                    None => crate::art::icon(file_icon(a), 22).apply(container).center(38.0).into(),
+                    None => plain(file_icon(a)),
                 };
-                let m = if made.is_some() { ReaderMessage::Look(of.0, of.1) } else { ReaderMessage::OpenFile(of.0, of.1) };
-                (sign, a.name.as_str(), format!("{} · {who}", size(a.size)), Message::Reader(m))
+                (sign, a.name.as_str(), format!("{} · {who}", size(a.size)))
             }
-            // Its files have names when it has been fetched
             None => (
-                crate::art::icon("kuvert:clip", 22).apply(container).center(38.0).into(),
+                plain("kuvert:clip"),
                 f.subject.as_str(),
                 format!("{who} · {}", tr("öppna mejlet för att hämta", "open the message to fetch")),
-                show.clone(),
             ),
         };
         let first = row::with_capacity(2)
@@ -173,8 +230,13 @@ impl App {
             .spacing(8)
             .align_y(Vertical::Center);
         let words = column::with_capacity(2).push(first).push(small(below).class(color(look.dim))).spacing(1).width(Length::Fill);
-        let r = row::with_capacity(2).push(sign).push(words).spacing(10).align_y(Vertical::Center);
-        let b = button::custom(r).padding([7, 8]).width(Length::Fill).class(look.flat(false, look.m)).on_press(press);
+        let r = row::with_capacity(2).push(sign).push(words).spacing(10).align_y(Vertical::Center).height(Length::Fill);
+        let class = if self.files.cursor == Some(of(f)) {
+            look.colored(look.hover, look.hover, look.press, look.text, look.m)
+        } else {
+            look.flat(false, look.m)
+        };
+        let b = button::custom(r).padding([0, 8]).height(ROW).width(Length::Fill).class(class).on_press(self.pressed(f));
         let to = icon_button(look, "kuvert:mail-open", tr("Visa mejlet", "Show the message").into(), false, Some(show));
         row::with_capacity(2).push(b).push(to).align_y(Vertical::Center).into()
     }

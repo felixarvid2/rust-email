@@ -840,6 +840,10 @@ impl App {
     fn show_cursor(&self) -> Task {
         let height = view::row_height(self.config.dense);
         let Some(y) = self.cursor.and_then(|c| view::place_of(&self.rows, c, height)) else { return Task::none() };
+        self.show_line(y, height)
+    }
+
+    pub fn show_line(&self, y: f32, height: f32) -> Task {
         let (top, seen, _) = self.scrolled;
         let to = if y < top {
             y
@@ -1793,8 +1797,8 @@ impl App {
                 Named::PageUp => turn(-page),
                 Named::Home => turn(-1e6),
                 Named::End => turn(1e6),
-                Named::ArrowDown => self.step(1),
-                Named::ArrowUp => self.step(-1),
+                Named::ArrowDown => self.run(Cmd::Next),
+                Named::ArrowUp => self.run(Cmd::Previous),
                 Named::Enter => self.run(Cmd::Open),
                 Named::Delete | Named::Backspace => self.run(Cmd::Delete),
                 _ => Task::none(),
@@ -1847,6 +1851,8 @@ impl App {
         match c {
             Cmd::Write => self.edit_new(),
             Cmd::Undo => self.undo(),
+            Cmd::Next | Cmd::Previous if self.place == Place::Files => self.step_file(if c == Cmd::Next { 1 } else { -1 }),
+            Cmd::Open if self.place == Place::Files => self.open_file(),
             Cmd::Next => self.step(1),
             Cmd::Previous => self.step(-1),
             Cmd::NextLetter | Cmd::LastLetter if self.writing.is_none() => {
