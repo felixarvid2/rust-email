@@ -33,6 +33,7 @@ use crate::style::{Look, act, alpha, color, fill, gap, icon_button, line, mix, q
 const LINE: f32 = 780.0;
 /// Of the conversation, the last ones are enough to begin with.
 const MOST: usize = 60;
+const MOST_UNREAD: usize = 200;
 /// Bytes of the words in a file that are shown.
 const MOST_WORDS: usize = 40_000;
 /// So many of the files of a message are shown as pictures.
@@ -353,15 +354,19 @@ impl App {
     pub fn read(&self, thread: i64) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
         let here = self.open.as_ref().filter(|c| c.thread == thread);
-        let (most, at) = here.map_or((MOST, None), |c| (c.most, c.at));
+        // Never fewer than there are already
+        let (most, at) = here.map_or((MOST, None), |c| (c.most.max(c.letters.len()), c.at));
         let have: Vec<i64> = here.iter().flat_map(|c| &c.letters).filter(|l| l.read.is_some()).map(|l| l.m.id).collect();
         // Those that the server has said no to are asked for when the
         // conversation is opened again
         let failed: Vec<i64> = here.iter().flat_map(|c| &c.letters).filter(|l| l.trouble.is_some()).map(|l| l.m.id).collect();
         let work = move || {
             let mut all = post.store.thread(thread)?;
-            // One that was searched for is always among them
+            // One that was searched for is always among them, and what is
+            // not read, unless it is very much
             let place = at.and_then(|id| all.iter().position(|m| m.id == id)).unwrap_or(all.len());
+            let unread = all.iter().position(|m| !m.flags.seen).unwrap_or(all.len());
+            let place = place.min(unread.max(all.len().saturating_sub(MOST_UNREAD)));
             let earlier = all.len().saturating_sub(most).min(place);
             all.drain(..earlier);
             let mut v = Vec::with_capacity(all.len());

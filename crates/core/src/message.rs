@@ -351,11 +351,14 @@ pub struct Body {
     /// Encrypted by the sender with PGP or S/MIME, which Kuvert cannot open.
     pub encrypted: bool,
     pub invitation: Option<Invitation>,
+    /// Kuvert stumbled over it. What the page says is not from the sender.
+    pub broken: bool,
 }
 
 pub fn body(raw: &[u8]) -> Body {
     safely(|| read_body(raw)).unwrap_or_else(|| Body {
         page: html::from_text(tr("Kuvert klarar inte att läsa det här mejlet.", "Kuvert is not able to read this message.")),
+        broken: true,
         ..Body::default()
     })
 }
@@ -438,12 +441,15 @@ pub const WHOLE: usize = u32::MAX as usize;
 
 /// One of the files, by its place in `Body::attachments`.
 pub fn attachment(raw: &[u8], index: usize) -> Option<Vec<u8>> {
-    if index == WHOLE {
-        return Some(without_hidden(raw)).filter(|r| !r.is_empty());
-    }
-    let m = MessageParser::default().parse(raw)?;
-    let part = m.attachments().nth(index)?;
-    Some(part.contents().to_vec())
+    safely(|| {
+        if index == WHOLE {
+            return Some(without_hidden(raw)).filter(|r| !r.is_empty());
+        }
+        let m = MessageParser::default().parse(raw)?;
+        let part = m.attachments().nth(index)?;
+        Some(part.contents().to_vec())
+    })
+    .flatten()
 }
 
 fn without_hidden(raw: &[u8]) -> Vec<u8> {
@@ -466,6 +472,10 @@ fn without_hidden(raw: &[u8]) -> Vec<u8> {
 
 /// The message as HTML, as the sender wrote it.
 pub fn html_source(raw: &[u8]) -> Option<String> {
+    safely(|| read_source(raw)).flatten()
+}
+
+fn read_source(raw: &[u8]) -> Option<String> {
     let m = MessageParser::default().parse(raw)?;
     let v: Vec<&str> = m
         .html_bodies()

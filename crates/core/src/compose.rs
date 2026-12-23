@@ -195,6 +195,13 @@ impl Draft {
             )
             .into());
         }
+        if body.broken {
+            return Err(tr(
+                "Kuvert klarar inte att läsa utkastet. Fortsätt på det där det skrevs.",
+                "Kuvert is not able to read the draft. Go on with it where it was written.",
+            )
+            .into());
+        }
         if body.page.cut {
             return Err(tr(
                 "Utkastet är för långt för Kuvert. Fortsätt på det där det skrevs.",
@@ -941,6 +948,13 @@ mod tests {
         )
         .unwrap();
         assert!(d.quote.is_empty() && d.body.contains("Mina ord"), "{d:?}");
+        for own in [
+            "Den 3 maj skrev jag så här till dig och du har inte svarat",
+            "Den 3 maj kommer jag.<br>Tor 1 jan 2026 10:00 Eva Long<br>skrev:",
+        ] {
+            let d = Draft::from_server(raw(&format!("<p>Hej</p><p>{own}</p><blockquote>Kommer du?</blockquote>")).as_bytes(), "x").unwrap();
+            assert!(d.quote.is_empty() && d.body.contains("Den 3 maj"), "{d:?}");
+        }
         // Written after it, or between: all of it is written on
         let d = Draft::from_server(raw(&format!("{answer}<p>Efteråt</p>")).as_bytes(), "x").unwrap();
         assert!(d.quote.is_empty() && d.body.contains("Efteråt") && d.body.contains("Kaffe"), "{d:?}");

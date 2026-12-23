@@ -450,6 +450,13 @@ impl App {
     pub fn answer_letter(&mut self, kind: Kind, id: i64) -> Task {
         let Some(l) = self.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id)) else { return Task::none() };
         let Some(r) = l.read.clone() else { return self.say(tr("Mejlet har inte kommit än.", "The message has not come yet.")) };
+        if r.body.broken && kind == Kind::Forward {
+            // Its files would be missing
+            return self.say(tr(
+                "Kuvert klarar inte att läsa mejlet. Vidarebefordra det som bilaga i stället.",
+                "Kuvert is not able to read the message. Forward it as a file instead.",
+            ));
+        }
         let (head, account, own) = (l.m.head.clone(), l.m.account, self.own());
         // What is marked in it is what the answer is about
         let marked = l.marked().filter(|_| kind != Kind::Forward);

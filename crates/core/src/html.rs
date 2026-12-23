@@ -270,8 +270,11 @@ static WROTE: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) fn who_wrote(text: &str) -> Option<usize> {
     let end = text.trim_end().len();
     let starts = text[..end].rmatch_indices('\n').map(|(i, _)| i + 1).chain([0]).take(4);
-    // Somebody or some day is named in it
-    let names = |s: &str| s.trim_start().starts_with("--") || s.contains(|c: char| c.is_ascii_digit() || c == '@');
+    // Somebody or some day is named in it, and it is not a sentence
+    let names = |s: &str| {
+        let told = s.ends_with(':') && s.contains(|c: char| c.is_ascii_digit() || c == '@');
+        s.trim_start().starts_with("--") || told && !s.lines().any(|l| l.trim_end().ends_with(['.', '!', '?']))
+    };
     starts.into_iter().find(|i| WROTE.is_match(&text[*i..end]) && names(&text[*i..end]))
 }
 
@@ -548,7 +551,7 @@ impl Faint {
         });
         Self {
             small: css(&style, "font-size").or(short).and_then(is_small),
-            clear: css(&style, "color").filter(|c| !matches!(*c, "inherit" | "unset")).map(is_clear),
+            clear: css(&style, "color").filter(|c| !matches!(*c, "inherit" | "unset" | "currentcolor")).map(is_clear),
         }
     }
 
@@ -562,8 +565,13 @@ fn is_clear(color: &str) -> bool {
     if let Some(hex) = color.strip_prefix('#') {
         return hex.is_ascii() && (hex.len() == 4 && hex.ends_with('0') || hex.len() == 8 && hex.ends_with("00"));
     }
-    let Some((_, parts)) = color.split_once('(') else { return color == "transparent" };
-    let share = parts.trim_end_matches(')').split([',', '/', ' ']).filter(|p| !p.is_empty()).nth(3);
+    let Some((name, parts)) = color.split_once('(') else { return color == "transparent" };
+    let parts = parts.trim_end_matches(')');
+    let share = match parts.split_once('/') {
+        Some((_, s)) => Some(s.trim()),
+        None if name.starts_with("rgb") || name.starts_with("hsl") => parts.split([',', ' ']).filter(|p| !p.is_empty()).nth(3),
+        None => None,
+    };
     share.is_some_and(|s| match s.strip_suffix('%') {
         Some(n) => n.parse::<f32>().is_ok_and(|n| n <= 5.0),
         None => s.parse::<f32>().is_ok_and(|n| n <= 0.05),
@@ -973,6 +981,7 @@ impl Layout {
         let mut spans: Vec<Span> = vec![];
         let mut row = vec![];
         let mut column = 0;
+        let marker = self.marker.clone();
         for c in cells {
             let mut st = st.clone();
             st.span.bold |= matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "th");
@@ -984,6 +993,7 @@ impl Layout {
                 _ => self.inline(c, &self.within(c, &st), depth + 1),
             }
             self.in_cell = false;
+            self.marker.clone_from(&marker);
             let mut cell = std::mem::take(&mut self.spans);
             while cell.last().is_some_and(|s| s.text.trim().is_empty()) {
                 cell.pop();
@@ -1166,7 +1176,10 @@ impl Layout {
                 }
                 "td" | "th" => {
                     if !self.unseen(c) {
-                        self.write(" ", st);
+                        // Also where letters outside of the cells have no size
+                        if self.spans.last().is_some_and(|s| !s.text.ends_with(char::is_whitespace)) {
+                            self.spans.push(Span { text: " ".into(), ..Span::default() });
+                        }
                         self.inline(c, &inner, depth + 1);
                     }
                 }
@@ -1380,6 +1393,10 @@ fn is_beacon(url: &str) -> bool {
 /// page without scripts, forms and frames, and with rules that keep the
 /// browser from running or fetching anything.
 pub fn original(html: &str, title: &str, pictures: bool) -> String {
+    crate::safely::safely(|| cleaned(html, title, pictures)).unwrap_or_default()
+}
+
+fn cleaned(html: &str, title: &str, pictures: bool) -> String {
     // The cleaner takes four times as long for twice as many
     let html = if html.matches('&').count() > 200_000 || from_html(html).cut { "" } else { html };
     let clean = ammonia::Builder::default()
@@ -1714,7 +1731,19 @@ mod tests {
         for c in ["#0000", "#11223300", "rgba(0,0,0,0.0)", "hsla(0,0%,0%,0)", "rgb(0 0 0 / 0%)", "transparent"] {
             assert_eq!(all(&format!("<p>Hej</p><p style='color:{c}'>dold</p>")), "Hej", "{c}");
         }
-        for s in ["color:#000", "color:#1234", "color:rgba(0,0,0,.8)", "color:rgb(0,0,0)", "font-size:2vw", "font-size:0.5cm"] {
+        let inner = "<table style='font-size:0'><tr><td style='font-size:14px'>1</td><td style='font-size:14px'>250 kr</td></tr></table>";
+        assert_eq!(all(&format!("<table><tr><td>{inner}</td><td>x</td></tr></table>")), "1 250 kr  ·  x");
+        assert_eq!(all("<table><tr><td><li>a</td><td>b</td></tr></table><p>Hej</p>"), "a  ·  b\n\nHej");
+        assert_eq!(all("<div style='color:transparent'>a<span style='color:currentcolor'>dold</span></div><p>Hej</p>"), "Hej");
+        for s in [
+            "color:color(srgb 0 0 0)",
+            "color:#000",
+            "color:#1234",
+            "color:rgba(0,0,0,.8)",
+            "color:rgb(0,0,0)",
+            "font-size:2vw",
+            "font-size:0.5cm",
+        ] {
             assert_eq!(all(&format!("<p style='{s}'>Hej</p>")), "Hej", "{s}");
         }
         // More columns than there is room for

@@ -918,7 +918,7 @@ impl App {
             let Some((c, letter)) = self.open.as_mut().zip(letter) else { return Task::none() };
             c.look_at(letter);
             // It may be older than those that are here
-            let here = c.earlier == 0 || c.letters.iter().any(|l| l.m.id == letter);
+            let here = c.earlier == 0 && !c.letters.is_empty() || c.letters.iter().any(|l| l.m.id == letter);
             return if here { Task::none() } else { self.read(thread) };
         }
         let saved = match self.leave() {

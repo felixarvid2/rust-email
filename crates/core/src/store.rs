@@ -1136,7 +1136,11 @@ impl Store {
     /// All of a message has come.
     pub fn set_body(&self, message: i64, raw: &[u8]) -> R<()> {
         // Read before the file is locked: it takes some time
-        let body = message::body(raw);
+        let mut body = message::body(raw);
+        if body.broken {
+            // What is said instead is not in it
+            body.page = Default::default();
+        }
         let mut preview = message::preview(&body.page);
         if preview.is_empty() {
             // Then the files are what it is about
@@ -1519,6 +1523,17 @@ impl Store {
                 .map(|r| r.map(|(h, p, a, w, r)| (serde_json::from_str(&h).unwrap_or_default(), p, a, w, r)))
                 .collect::<Result<_, _>>()
                 .map_err(e)?;
+            // The one that was found, as it is in the conversation: from the
+            // folder that says the most
+            let hit = if f.query.is_empty() || all.len() < 2 {
+                None
+            } else {
+                let sql = format!(
+                    "SELECT m.id, m.date, MIN(f.role) FROM messages m JOIN folders f ON f.id = m.folder WHERE m.thread = ?1 AND m.hash = (SELECT hash FROM messages WHERE id IN ({ids}) ORDER BY sort DESC, id DESC LIMIT 1) GROUP BY m.hash"
+                );
+                let found: Option<(i64, i64)> = c.query_row(&sql, [thread], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(e)?;
+                found.filter(|(_, date)| all.last().is_some_and(|l| l.0.date > *date)).map(|(id, _)| id)
+            };
             // Among what is sent, it is about what the user wrote and to whom
             let own = all.iter().rev().find(|(.., r)| *r == Role::Sent).filter(|_| of_sent);
             let Some((head, preview, account, ..)) = own.or(all.last()) else { continue };
@@ -1530,7 +1545,7 @@ impl Store {
                 thread,
                 account: *account,
                 messages: ids.split(',').filter_map(|i| i.parse().ok()).collect(),
-                hit: (!f.query.is_empty() && all.last().is_some_and(|l| l.0.date > date)).then_some(newest),
+                hit,
                 date,
                 people: if sent { to_whom(head) } else { taking_part(&all) },
                 from,
@@ -3365,7 +3380,7 @@ mod tests {
 
     #[test]
     fn words_are_found() {
-        let (s, _, [inb, ..]) = store();
+        let (s, a, [inb, ..]) = store();
         let ids = s
             .arrived(inb, &[arrived(1, "Anna Ek <anna@b.se>", "Räksmörgås", "1", "", ""), arrived(2, "Bo <bo@b.se>", "Annat", "2", "", "")])
             .unwrap();
@@ -3385,6 +3400,19 @@ mod tests {
         let whole = s.list(&Filter::new(View::Everywhere)).unwrap();
         assert!(whole.len() == 3 && whole.iter().all(|r| r.hit.is_none()), "{whole:?}");
         assert_eq!((hit("från:eva"), hit("resan från:bo")), (Some(more[0]), None));
+        // The newest of those that were found, and the copy that is shown
+        let all = s.folder_of(a, Role::Archive).unwrap().unwrap();
+        let letter = |uid: u32, who: &str, id: &str| {
+            let mut l = arrived(uid, who, "Re: Tåget", &format!("t{id}"), "<t0>", "");
+            l.header = String::from_utf8(l.header).unwrap().replace("10:00:", &format!("1{id}:00:")).into_bytes();
+            l
+        };
+        let thread = [letter(5, "Cia <c@b.se>", "1"), letter(6, "Cia <c@b.se>", "2"), letter(7, "Dan <d@b.se>", "3")];
+        s.arrived(all, &thread).unwrap();
+        s.arrived(inb, &thread).unwrap();
+        let shown =
+            s.thread(s.list(&Filter { query: Query::parse("från:cia"), ..Filter::new(View::Everywhere) }).unwrap()[0].thread).unwrap();
+        assert_eq!((shown.len(), hit("från:cia")), (3, Some(shown[1].id)));
         assert!(find("raksmorgas").is_empty() && find("***").is_empty());
         assert_eq!(find("STATION"), ["Annat"]);
         assert_eq!(find("från:anna"), ["Räksmörgås"]);
@@ -3393,7 +3421,7 @@ mod tests {
         assert_eq!(find("räksmörgås -från:bo i:inkorgen"), ["Räksmörgås"]);
         assert!(find("från:bo räksmörgås").is_empty() && find("har:bilaga").is_empty());
         assert_eq!(find("\"stationen klockan\" efter:2026-01-01"), ["Annat"]);
-        assert_eq!(inbox(&s)[1].preview, "Vi ses på stationen klockan tre.");
+        assert!(inbox(&s).iter().any(|r| r.preview == "Vi ses på stationen klockan tre."));
         s.gone(inb, &[2]).unwrap();
         assert!(find("station").is_empty() && s.body(ids[1]).unwrap().is_none());
     }
