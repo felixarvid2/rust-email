@@ -1390,7 +1390,8 @@ fn page<'a>(look: Look, l: &'a Letter, r: &'a Read, scale: f32, seek: Option<&Se
             q = q.push(block(look, l, r, i, scale, seek));
             i += 1;
         }
-        let bar = container(gap(3.0, 1.0)).height(Length::Fill).class(look.plate(alpha(look.accent, 0.5), 1.5));
+        // Of a fixed width, or it is made before the height is known
+        let bar = container(gap(3.0, 1.0)).width(3.0).height(Length::Fill).class(look.plate(alpha(look.accent, 0.5), 1.5));
         c = c.push(row::with_capacity(2).push(bar).push(q).spacing(13).height(Length::Shrink));
     }
     if p.blocks.is_empty() {
@@ -1409,12 +1410,21 @@ type Words<'a> = cosmic::iced::advanced::text::Span<'a, Link, Font>;
 fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32, seek: Option<&Seek>) -> Element<'a, Message> {
     match &r.body.page.blocks[i] {
         Block::Rule => container(gap(1.0, 1.0)).width(Length::Fill).class(look.plate(look.line, 0.0)).into(),
+        Block::Text { spans, kind: Kind::Button, .. } if seek.is_none() => {
+            let at = spans.iter().position(|s| s.link.is_some()).unwrap_or(0);
+            let words = html::link_words(spans, at);
+            let press = spans[at].link.clone().map(|u| say(ReaderMessage::Link(u, words.clone())));
+            act(look, None, words.trim().to_string(), false, press)
+        }
         Block::Image { source, alt, link, width } => {
             let p = match source {
                 Source::Remote(u) => l.fetched.get(u),
                 _ => r.pictures.get(&i),
             };
             let Some(p) = p else {
+                if alt.trim().is_empty() && link.is_none() {
+                    return gap(0.0, 0.0);
+                }
                 // Its words, if it has any that say something
                 let words = if alt.trim().is_empty() { tr("[bild]", "[picture]").to_string() } else { format!("[{}]", alt.trim()) };
                 let ink = if link.is_some() { look.accent_text } else { look.faint };
@@ -1449,9 +1459,10 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32, seek:
             let size = size * scale;
             let hits: Vec<_> = seek.map(|s| s.in_block(l.m.id, i).collect()).unwrap_or_default();
             let here = hits.iter().any(|h| h.1);
-            let mut made = Vec::with_capacity(spans.len());
+            let mut all = Vec::with_capacity(spans.len());
             let mut before = 0;
             for i in 0..spans.len() {
+                let mut made = Vec::with_capacity(1);
                 let (from, to) = (before, before + spans[i].text.len());
                 before = to;
                 let whole = piece(look, spans, i, heavy, *kind == Kind::Pre);
@@ -1470,13 +1481,22 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32, seek:
                 } else if at < to {
                     made.push(part_of(&whole, &spans[i].text[at - from..]));
                 }
+                all.push(made);
             }
-            let t = rich_text(made)
-                .size(size)
-                .line_height(1.5)
-                .wrapping(Wrapping::WordOrGlyph)
-                .width(Length::Fill)
-                .on_link_click(|(u, w): Link| say(ReaderMessage::Link(u, w)));
+            let write = |some: &[Vec<Words<'a>>], right: bool| {
+                rich_text(some.concat())
+                    .size(size)
+                    .line_height(1.5)
+                    .wrapping(Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
+                    .align_x(if right { Horizontal::Right } else { Horizontal::Left })
+                    .on_link_click(|(u, w): Link| say(ReaderMessage::Link(u, w)))
+            };
+            if let Kind::Row(r) = kind {
+                let e = table_row(look, r, size, |c| write(&all[c.spans.clone()], c.right).into());
+                return if here { container(e).id(crate::seek::hit_id()).into() } else { e };
+            }
+            let t = write(&all, false);
             let e: Element<'a, Message> = match kind {
                 Kind::Item(mark, deep) => {
                     let mark = text::body(mark.as_str()).size(size).line_height(1.5).class(color(look.dim));
@@ -1490,6 +1510,34 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32, seek:
             if here { container(e).id(crate::seek::hit_id()).into() } else { e }
         }
     }
+}
+
+/// One row, with its cells below those of the row before.
+fn table_row<'a>(look: Look, r: &'a html::Row, size: f32, cell: impl Fn(&html::Cell) -> Element<'a, Message>) -> Element<'a, Message> {
+    let columns = r.widths.iter().filter(|w| **w > 0).count();
+    let wide =
+        |of: std::ops::Range<usize>| r.widths.get(of).unwrap_or_default().iter().map(|w| if *w > 0 { w + 2 } else { 0 }).sum::<u16>();
+    let mut line = row::with_capacity(r.cells.len() * 2).align_y(Vertical::Top);
+    let mut at = 0;
+    for c in &r.cells {
+        if let empty @ 1.. = wide(at..c.columns.start.max(at)) {
+            line = line.push(container(gap(0.0, 0.0)).width(Length::FillPortion(empty)));
+        }
+        let last = wide(c.columns.end..r.widths.len()) == 0;
+        let e = container(cell(c)).padding([0.0, if last { 0.0 } else { 12.0 }, 0.0, 0.0]);
+        line = line.push(e.width(Length::FillPortion(wide(c.columns.clone()).max(1))));
+        at = c.columns.end;
+    }
+    if let empty @ 1.. = wide(at..r.widths.len()) {
+        line = line.push(container(gap(0.0, 0.0)).width(Length::FillPortion(empty)));
+    }
+    // No wider than its words need
+    let most = f32::from(wide(0..r.widths.len())) * size * 0.56 + 12.0 * columns as f32;
+    let mut all = column::with_capacity(2).push(line).spacing(9);
+    if columns > 2 {
+        all = all.push(container(gap(1.0, 1.0)).width(Length::Fill).class(look.plate(look.line, 0.0)));
+    }
+    container(all).max_width(most).into()
 }
 
 /// The same with fewer words.

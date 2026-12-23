@@ -5,7 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::LazyLock;
+use std::ops::Range;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use html5ever::driver::ParseOpts;
@@ -22,6 +23,7 @@ const MAX_INPUT: usize = 3_000_000;
 const MAX_BLOCKS: usize = 6_000;
 const MAX_DEPTH: usize = 180;
 const MAX_QUOTE: u8 = 8;
+const MAX_COLUMNS: usize = 20;
 const MAX_TRACKERS: usize = 200;
 /// Of words, however the blocks add up.
 const MAX_WORDS: usize = 3_000_000;
@@ -48,6 +50,26 @@ pub enum Kind {
     Item(String, u8),
     /// As it is written: code and tables of letters.
     Pre,
+    /// Of a table with words and figures.
+    Row(Row),
+    /// A link that the sender has made to look like a button.
+    Button,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub cells: Vec<Cell>,
+    /// How many letters wide the columns are, the same for all of the table.
+    /// None in a column that is empty.
+    pub widths: Arc<[u16]>,
+}
+
+/// The words between the cells are not in any of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    pub spans: Range<usize>,
+    pub columns: Range<usize>,
+    pub right: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +203,9 @@ impl Page {
                 {
                     line.push_str(&format!(" [{} {place}]", crate::tr("länk:", "link:")));
                 }
+            }
+            if matches!(kind, Kind::Row(_)) {
+                line = line.replace('\n', " ");
             }
             let mark = "> ".repeat(usize::from((*quote).min(MAX_QUOTE)));
             if let Kind::Item(m, depth) = kind {
@@ -394,6 +419,8 @@ struct Layout {
     hidden: HashSet<String>,
     /// Quotes of the known mail programs, by the block they begin at.
     known: Option<usize>,
+    /// The tables that this is within, with the blocks that are their rows.
+    tables: Vec<Vec<usize>>,
 }
 
 pub fn from_html(html: &str) -> Page {
@@ -410,8 +437,14 @@ pub fn from_html_until(html: &str, end: Instant) -> Page {
         at = next;
     }
     let dom = parser.finish();
-    let mut l =
-        Layout { page: Page { cut: at < html.len(), ..Page::default() }, spans: vec![], marker: None, hidden: HashSet::new(), known: None };
+    let mut l = Layout {
+        page: Page { cut: at < html.len(), ..Page::default() },
+        spans: vec![],
+        marker: None,
+        hidden: HashSet::new(),
+        known: None,
+        tables: vec![],
+    };
     l.styles(&dom.document, 0);
     l.walk(&dom.document, &Style::default(), 0);
     l.flush(&Style::default());
@@ -665,7 +698,14 @@ impl Layout {
                     new.span.link = Some(u.into());
                 }
                 let is_block = css(&style, "display").is_some_and(|d| d.eq_ignore_ascii_case("block"));
-                if is_block { self.block(h, st, &new, depth) } else { self.children(h, &new, depth) }
+                if is_block || painted(h) {
+                    self.flush(st);
+                    let from = self.page.blocks.len();
+                    self.block(h, st, &new, depth);
+                    self.button(h, from);
+                } else {
+                    self.children(h, &new, depth);
+                }
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 new.heading = name.as_bytes()[1].saturating_sub(b'0').min(3);
@@ -712,15 +752,26 @@ impl Layout {
                 self.flush(&new);
             }
             "tr" => self.table_row(h, st, &new, depth),
-            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "nav" | "center" | "table" | "tbody"
-            | "thead" | "tfoot" | "td" | "caption" | "dl" | "dt" | "dd" | "figure" | "figcaption" | "fieldset" | "form" | "legend"
-            | "details" | "summary" => {
+            "table" => {
+                self.flush(st);
+                let from = self.page.blocks.len();
+                self.tables.push(vec![]);
+                self.children(h, &new, depth);
+                self.flush(&new);
+                self.end_table();
+                self.button(h, from);
+            }
+            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "nav" | "center" | "tbody" | "thead"
+            | "tfoot" | "td" | "caption" | "dl" | "dt" | "dd" | "figure" | "figcaption" | "fieldset" | "form" | "legend" | "details"
+            | "summary" => {
                 // The number of an item stands before its first paragraph
                 let marker = if self.spans.is_empty() { self.marker.take() } else { None };
                 self.flush(st);
                 self.marker = marker;
+                let from = self.page.blocks.len();
                 self.children(h, &new, depth);
                 self.flush(&new);
+                self.button(h, from);
             }
             _ => self.children(h, &new, depth),
         }
@@ -737,40 +788,134 @@ impl Layout {
             .filter(|c| matches!(&c.data, NodeData::Element { name, .. } if matches!(&*name.local, "td" | "th")) && !self.unseen(c))
             .cloned()
             .collect();
-        let short = cells.len() > 1 && cells.iter().all(|c| simple(c, 0).is_some_and(|n| n < 60));
-        if !short {
+        let short = cells.len() > 1 && cells.iter().all(|c| simple(c, 0).is_some_and(|n| n < 60) && !has_button(c, 0));
+        if !short || self.page.blocks.len() >= MAX_BLOCKS {
             return self.children(h, st, depth);
         }
-        let mut row: Vec<Span> = vec![];
+        let mut spans: Vec<Span> = vec![];
+        let mut row = vec![];
+        let mut column = 0;
         for c in &cells {
             let mut st = st.clone();
             st.span.bold |= matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "th");
             self.inline(c, &st, depth + 1);
-            let cell = std::mem::take(&mut self.spans);
-            if cell.iter().any(|s| !s.text.trim().is_empty()) {
-                if !row.is_empty() {
-                    row.push(Span { text: "  ·  ".into(), ..Span::default() });
-                }
-                row.extend(cell);
+            let mut cell = std::mem::take(&mut self.spans);
+            while cell.last().is_some_and(|s| s.text.trim().is_empty()) {
+                cell.pop();
             }
+            if let Some(l) = cell.last_mut() {
+                l.text = l.text.trim_end().into();
+            }
+            if let Some(f) = cell.first_mut() {
+                f.text = f.text.trim_start().into();
+            }
+            let over = attr(c, "colspan").and_then(|n| n.trim().parse().ok()).unwrap_or(1).clamp(1, MAX_COLUMNS);
+            let columns = column..(column + over).min(MAX_COLUMNS);
+            column = columns.end;
+            if cell.iter().all(|s| s.text.trim().is_empty()) || columns.is_empty() {
+                continue;
+            }
+            if !spans.is_empty() {
+                spans.push(Span { text: "  ·  ".into(), ..Span::default() });
+            }
+            let from = spans.len();
+            spans.extend(cell);
+            let style = attr(c, "style").unwrap_or_default().to_lowercase();
+            let right = css(&style, "text-align").map(String::from).or(attr(c, "align")).is_some_and(|a| a.eq_ignore_ascii_case("right"));
+            row.push(Cell { spans: from..spans.len(), columns, right });
         }
-        self.spans = row;
-        self.flush(st);
+        if row.is_empty() {
+            return;
+        }
+        if let Some(t) = self.tables.last_mut() {
+            t.push(self.page.blocks.len());
+        }
+        let kind = Kind::Row(Row { cells: row, widths: Arc::default() });
+        self.page.blocks.push(Block::Text { spans, kind, quote: st.quote });
     }
 
-    /// A cell without the breaks that its paragraphs would make.
+    /// Its columns are as wide as what is in them, in all its rows.
+    fn end_table(&mut self) {
+        let mut widths: Vec<u16> = vec![];
+        let rows = self.tables.pop().unwrap_or_default();
+        for over in [false, true] {
+            for i in &rows {
+                let Block::Text { spans, kind: Kind::Row(r), .. } = &self.page.blocks[*i] else { continue };
+                for c in r.cells.iter().filter(|c| (c.columns.len() > 1) == over) {
+                    widths.resize(widths.len().max(c.columns.end), 0);
+                    let words: String = spans[c.spans.clone()].iter().map(|s| s.text.as_str()).collect();
+                    let need = words.lines().map(|l| l.chars().count()).max().unwrap_or(0).clamp(2, 60) as u16;
+                    let last = c.columns.end - 1;
+                    let has: u16 = widths[c.columns.clone()].iter().sum();
+                    // What is over many columns only widens those that are empty
+                    if !over || has == 0 {
+                        widths[last] = widths[last].max(need);
+                    }
+                }
+            }
+        }
+        let one = widths.iter().filter(|w| **w > 0).count() < 2;
+        let widths: Arc<[u16]> = widths.into();
+        for i in rows {
+            let Block::Text { kind, .. } = &mut self.page.blocks[i] else { continue };
+            match kind {
+                Kind::Row(r) if !one => r.widths = widths.clone(),
+                _ => *kind = Kind::Text,
+            }
+        }
+    }
+
+    /// What was within this was only a link, and it has a colour of its own.
+    fn button(&mut self, h: &Handle, from: usize) {
+        if self.page.blocks.len() != from + 1 || !painted(h) {
+            return;
+        }
+        let Some(Block::Text { spans, kind: kind @ Kind::Text, .. }) = self.page.blocks.last_mut() else { return };
+        let link = spans.iter().find_map(|s| s.link.clone());
+        let words = |s: &&Span| !s.text.trim().is_empty();
+        let n: usize = spans.iter().map(|s| s.text.chars().count()).sum();
+        if link.is_some() && n <= 45 && spans.iter().filter(words).all(|s| s.link == link && !s.text.contains('\n')) {
+            *kind = Kind::Button;
+        }
+    }
+
+    fn new_line(&mut self) {
+        if self.spans.last().is_some_and(|s| !s.text.ends_with('\n')) {
+            self.spans.push(Span { text: "\n".into(), ..Span::default() });
+        }
+    }
+
+    /// A cell, with its paragraphs as lines.
     fn inline(&mut self, h: &Handle, st: &Style, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
         for c in h.children.borrow().iter() {
-            match &c.data {
-                NodeData::Element { name, .. } if matches!(&*name.local, "p" | "div" | "center") => {
+            let NodeData::Element { name, .. } = &c.data else {
+                self.walk(c, st, depth + 1);
+                continue;
+            };
+            match &*name.local {
+                "p" | "div" | "center" | "table" | "tbody" | "thead" | "tfoot" | "tr" => {
                     if !self.unseen(c) {
+                        self.new_line();
+                        self.inline(c, st, depth + 1);
+                        self.new_line();
+                    }
+                }
+                "td" | "th" => {
+                    if !self.unseen(c) {
+                        self.write(" ", st);
                         self.inline(c, st, depth + 1);
                     }
                 }
-                NodeData::Element { name, .. } if &*name.local == "br" => self.write(" ", st),
+                "br" => self.new_line(),
+                // Above the row
+                "img" => {
+                    let words = std::mem::take(&mut self.spans);
+                    self.walk(c, st, depth + 1);
+                    self.spans = words;
+                }
                 _ => self.walk(c, st, depth + 1),
             }
         }
@@ -810,6 +955,51 @@ impl Layout {
     }
 }
 
+/// Whether it has a colour behind it that is more than a shade of paper.
+fn painted(h: &Handle) -> bool {
+    let style = attr(h, "style").unwrap_or_default();
+    let behind = css(&style, "background-color").or(css(&style, "background")).map(String::from).or_else(|| attr(h, "bgcolor"));
+    behind.and_then(|b| ink(&b)).is_some_and(|c| {
+        let (most, least) = (c.iter().max().unwrap_or(&0), c.iter().min().unwrap_or(&0));
+        most - least > 60 || *most < 150
+    })
+}
+
+fn ink(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim().to_lowercase();
+    if let Some(x) = s.strip_prefix('#') {
+        let x = x.split(|c: char| !c.is_ascii_hexdigit()).next()?;
+        let part = |i: usize, n: usize| u8::from_str_radix(x.get(i..i + n)?, 16).ok();
+        return match x.len() {
+            3 => Some([part(0, 1)? * 17, part(1, 1)? * 17, part(2, 1)? * 17]),
+            6 => Some([part(0, 2)?, part(2, 2)?, part(4, 2)?]),
+            _ => None,
+        };
+    }
+    if let Some(x) = s.strip_prefix("rgb(") {
+        let mut n = x.split([',', ')', ' ']).filter(|p| !p.is_empty()).map(str::parse);
+        return Some([n.next()?.ok()?, n.next()?.ok()?, n.next()?.ok()?]);
+    }
+    Some(match s.split_whitespace().next()? {
+        "black" => [0, 0, 0],
+        "blue" | "navy" | "royalblue" | "dodgerblue" => [0, 80, 220],
+        "red" | "crimson" | "darkred" | "tomato" => [200, 20, 20],
+        "green" | "darkgreen" | "seagreen" | "teal" => [0, 128, 60],
+        "orange" | "darkorange" => [255, 140, 0],
+        "purple" | "indigo" => [120, 0, 130],
+        _ => return None,
+    })
+}
+
+fn has_button(h: &Handle, depth: usize) -> bool {
+    fn has_link(h: &Handle, depth: usize) -> bool {
+        let one = |c: &Handle| matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "a") || has_link(c, depth + 1);
+        depth < 12 && h.children.borrow().iter().any(one)
+    }
+    let link = matches!(&h.data, NodeData::Element { name, .. } if &*name.local == "a");
+    painted(h) && (link || has_link(h, depth)) || depth < 12 && h.children.borrow().iter().any(|c| has_button(c, depth + 1))
+}
+
 /// How many letters a cell has, if it has only words.
 fn simple(h: &Handle, depth: usize) -> Option<usize> {
     if depth > 12 {
@@ -820,7 +1010,8 @@ fn simple(h: &Handle, depth: usize) -> Option<usize> {
         n += match &c.data {
             NodeData::Text { contents } => contents.borrow().trim().chars().count(),
             NodeData::Element { name, .. } => match &*name.local {
-                "img" | "table" | "ul" | "ol" | "h1" | "h2" | "h3" | "hr" | "blockquote" | "pre" => return None,
+                "img" if attr(c, "width").as_deref().and_then(number).is_some_and(|w| w <= 120.0) => 0,
+                "img" | "ul" | "ol" | "h1" | "h2" | "h3" | "hr" | "blockquote" | "pre" => return None,
                 _ => simple(c, depth + 1)?,
             },
             _ => 0,
@@ -931,7 +1122,7 @@ pub fn printed(title: &str, sheets: &[Sheet]) -> String {
     use base64::Engine as _;
     use sha2::Digest as _;
     let mut out = format!(
-        "<style>body{{font:11pt/1.5 sans-serif;max-width:46em;margin:2em auto;padding:0 1em;overflow-wrap:anywhere;color:#000;background:#fff}}h1{{font-size:16pt;margin:0 0 .6em}}h2,h3,h4{{font-size:13pt;margin:1em 0 .4em;break-after:avoid}}h3,h4{{font-size:11pt}}table{{border-bottom:1px solid #999;padding-bottom:.8em;margin-bottom:1.2em;width:100%;break-after:avoid;break-inside:avoid}}article+article{{margin-top:2em;border-top:2px solid #000;padding-top:1em}}td:first-child{{color:#666;padding-right:1.2em;vertical-align:top;white-space:nowrap}}td:last-child{{width:100%}}p{{margin:0 0 .8em;white-space:pre-wrap}}p.i{{display:flex;gap:.6em;margin:0 0 .2em}}p.i+p:not(.i){{margin-top:.8em}}pre{{font:9.5pt/1.4 monospace;white-space:pre-wrap}}blockquote{{margin:0 0 .8em;padding-left:1em;border-left:3px solid #bbb;color:#444}}img{{max-width:100%;max-height:22cm;break-inside:avoid}}small{{color:#666}}hr{{border:0;border-top:1px solid #bbb}}@media print{{body{{margin:0;max-width:none;padding:0}}}}</style><h1>{}</h1>",
+        "<style>body{{font:11pt/1.5 sans-serif;max-width:46em;margin:2em auto;padding:0 1em;overflow-wrap:anywhere;color:#000;background:#fff}}h1{{font-size:16pt;margin:0 0 .6em}}h2,h3,h4{{font-size:13pt;margin:1em 0 .4em;break-after:avoid}}h3,h4{{font-size:11pt}}table{{border-bottom:1px solid #999;padding-bottom:.8em;margin-bottom:1.2em;width:100%;break-after:avoid;break-inside:avoid}}article+article{{margin-top:2em;border-top:2px solid #000;padding-top:1em}}td:first-child{{color:#666;padding-right:1.2em;vertical-align:top;white-space:nowrap}}td:last-child{{width:100%}}p{{margin:0 0 .8em;white-space:pre-wrap}}p.i{{display:flex;gap:.6em;margin:0 0 .2em}}p.i+p:not(.i){{margin-top:.8em}}div.r{{display:flex;gap:1.5em;border-bottom:1px solid #ddd;padding:.25em 0;white-space:pre-wrap;break-inside:avoid}}div.r span{{min-width:0}}div.r+p{{margin-top:.8em}}pre{{font:9.5pt/1.4 monospace;white-space:pre-wrap}}blockquote{{margin:0 0 .8em;padding-left:1em;border-left:3px solid #bbb;color:#444}}img{{max-width:100%;max-height:22cm;break-inside:avoid}}small{{color:#666}}hr{{border:0;border-top:1px solid #bbb}}@media print{{body{{margin:0;max-width:none;padding:0}}}}</style><h1>{}</h1>",
         escaped(title)
     );
     for s in sheets {
@@ -975,7 +1166,8 @@ impl Sheet {
                 },
                 Block::Text { spans, kind, .. } => {
                     let (from, to) = match kind {
-                        Kind::Text => ("<p>".into(), "</p>"),
+                        Kind::Text | Kind::Button => ("<p>".into(), "</p>"),
+                        Kind::Row(_) => ("<div class=r>".into(), "</div>"),
                         Kind::Heading(1) => ("<h2>".into(), "</h2>"),
                         Kind::Heading(2) => ("<h3>".into(), "</h3>"),
                         Kind::Heading(_) => ("<h4>".into(), "</h4>"),
@@ -986,7 +1178,15 @@ impl Sheet {
                         }
                     };
                     out.push_str(&from);
+                    let cells = if let Kind::Row(r) = kind { r.cells.as_slice() } else { &[] };
                     for (i, s) in spans.iter().enumerate() {
+                        if let Kind::Row(r) = kind {
+                            let Some(c) = cells.iter().find(|c| c.spans.contains(&i)) else { continue };
+                            if c.spans.start == i {
+                                let wide: u16 = r.widths.get(c.columns.clone()).unwrap_or_default().iter().sum();
+                                let _ = write!(out, "<span style=\"flex:{wide}{}\">", if c.right { ";text-align:right" } else { "" });
+                            }
+                        }
                         let marks = [(s.bold, "b"), (s.italic, "i"), (s.strike, "s"), (s.code, "code")];
                         for (_, m) in marks.iter().filter(|m| m.0) {
                             let _ = write!(out, "<{m}>");
@@ -999,6 +1199,9 @@ impl Sheet {
                             && let Some(place) = leads_to(s)
                         {
                             let _ = write!(out, " <small>[{}]</small>", escaped(&place));
+                        }
+                        if cells.iter().any(|c| c.spans.end == i + 1) {
+                            out.push_str("</span>");
                         }
                     }
                     out.push_str(to);
@@ -1103,6 +1306,47 @@ mod tests {
             "<table><tr><td><table><tr><td><p>Ett</p><p>Två</p></td></tr></table></td><td><img src='https://a.se/x.png'></td></tr></table>",
         );
         assert_eq!(s, "Ett\n\nTvå");
+        let p = from_html(
+            "<table><thead><tr><th>Vara</th><th></th><th align=right>Pris</th></tr></thead><tbody>
+             <tr><td><table><tr><td><img src='https://a.se/x.png' width=64></td><td><b>Ullsockor</b><br><span>Storlek 42</span></td></tr></table></td><td> </td><td style='text-align:right'><p>198,00 kr</p></td></tr>
+             <tr><td colspan=2 align=right>Totalt</td><td>198,00 kr</td></tr></tbody></table><table><tr><td>&nbsp;</td><td>Ensam</td></tr></table>",
+        );
+        assert_eq!(p.words(false, true), "Vara  ·  Pris\n\nUllsockor Storlek 42  ·  198,00 kr\n\nTotalt  ·  198,00 kr\n\nEnsam");
+        assert_eq!(p.remote(), ["https://a.se/x.png"]);
+        let rows: Vec<&Row> =
+            p.blocks.iter().filter_map(|b| if let Block::Text { kind: Kind::Row(r), .. } = b { Some(r) } else { None }).collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| *r.widths == [10, 0, 9]));
+        assert_eq!(rows[1].cells[0], Cell { spans: 0..2, columns: 0..1, right: false });
+        assert_eq!((rows[2].cells[0].columns.clone(), rows[2].cells[0].right, rows[1].cells[1].right), (0..2, true, true));
+        // However many it says that there are
+        let p =
+            from_html(&format!("<table><tr><td colspan=99999999999>a</td><td colspan=9999>b</td>{}</tr></table>", "<td>c</td>".repeat(50)));
+        assert!(p.words(false, true).starts_with('a'));
+    }
+
+    #[test]
+    fn buttons() {
+        let is = |html: &str| -> Vec<bool> {
+            let p = from_html(html);
+            p.blocks.iter().map(|b| matches!(b, Block::Text { kind: Kind::Button, .. })).collect()
+        };
+        let a = "<a href='https://a.se/'>Följ din order</a>";
+        assert_eq!(is(&format!("<p>Hej</p><table><tr><td bgcolor='#0a7'>{a}</td></tr></table><p>Då</p>")), [false, true, false]);
+        assert_eq!(is(&format!("<div style='background:#112233 url(x)'><p>{a}</p></div>")), [true]);
+        assert_eq!(
+            is("Tryck <a href='https://a.se/' style='background-color: rgb(200, 0, 0);padding:9px'>här</a> nu"),
+            [false, true, false]
+        );
+        assert_eq!(
+            is(&format!(
+                "<table><tr><td><a href='https://a.se/' style='background:red'>Ja</a></td><td style='background:#c00'>{a}</td></tr></table>"
+            )),
+            [true, true]
+        );
+        // Paper, words around it, or nowhere to go
+        assert_eq!(is(&format!("<td bgcolor=#f4f4f4>{a}</td><div style='background:#fff'>{a}</div>")), [false, false]);
+        assert_eq!(is(&format!("<div style='background:#000'>Eller {a}</div><div style='background:#000'>Hej</div>")), [false, false]);
     }
 
     #[test]

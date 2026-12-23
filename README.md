@@ -147,7 +147,7 @@ kuvert --quit
 - **Blir filen med mejlen skadad** lagar Kuvert den vid nästa start: mejlen hämtas
   på nytt, och konton, utkast, mallar och grupper räddas ur den gamla.
 - **All trafik är krypterad**, och servrarnas certifikat kontrolleras.
-- **Ingen webbmotor.** HTML-mejl görs om till text, rubriker, listor och bilder
+- **Ingen webbmotor.** HTML-mejl görs om till text, tabeller, knappar och bilder
   som Kuvert ritar själv. Skript och formulär kan inte köras. *Visa som
   avsändaren ritat det* öppnar en tvättad kopia i webbläsaren, som bara hämtar
   bilder om du har tillåtit det.
