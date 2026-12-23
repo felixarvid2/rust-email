@@ -1317,6 +1317,9 @@ impl Sheet {
         for _ in 0..deep {
             out.push_str("</blockquote>");
         }
+        if end < self.page.blocks.len() {
+            let _ = write!(out, "<p><small>[{}]</small></p>", crate::tr("Det som citeras skrivs inte ut", "What is quoted is not printed"));
+        }
     }
 }
 

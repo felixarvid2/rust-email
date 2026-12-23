@@ -119,7 +119,8 @@ pub enum Message {
     /// All in the trash, or among the spam, is to be deleted.
     Empty,
     /// All of it has come from the server, or that takes too long.
-    EmptyNow,
+    /// `EmptyNow` with the number of the toast that says that it waits.
+    EmptyNow(u64),
     Emptying(Result<(Vec<i64>, Vec<i64>, bool), String>),
     /// A line in the list is dragged, to one of the places in the sidebar.
     Drag(i64),
@@ -219,6 +220,16 @@ pub enum Overlay {
 }
 
 /// What just happened, in a few words at the bottom of the window.
+/// The user wants to empty a folder, and what is in it is not known yet.
+#[derive(Debug)]
+struct Emptying {
+    toast: u64,
+    place: Place,
+    all: Vec<(i64, i64)>,
+    /// Those that are waited for.
+    left: Vec<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Toast {
     pub id: u64,
@@ -307,7 +318,7 @@ pub struct App {
     /// Until those that were not in the list are there too.
     choosing_all: bool,
     /// The place that is to be emptied, and the folders that are still coming.
-    emptying: Option<(Place, Vec<i64>)>,
+    emptying: Option<Emptying>,
     dragged: Vec<i64>,
     pub over: Option<Spot>,
     /// The keys that are held down when something is pressed.
@@ -1113,25 +1124,30 @@ impl App {
             }
             Message::Empty => {
                 let Some(post) = self.post.clone() else { return Task::none() };
-                let more: Vec<_> = self.folders_here().into_iter().filter(|(_, f)| post.store.floor(*f).is_ok_and(|n| n > 1)).collect();
-                self.emptying = Some((self.place, more.iter().map(|(_, f)| *f).collect()));
-                if more.is_empty() {
-                    return self.handle(Message::EmptyNow);
+                let all = self.folders_here();
+                let more: Vec<_> = all.iter().copied().filter(|(_, f)| post.store.floor(*f).is_ok_and(|n| n != 1)).collect();
+                let left: Vec<i64> = more.iter().map(|(_, f)| *f).collect();
+                let waits = !left.is_empty();
+                let words = tr("Hämtar resten av mappen …", "Fetching the rest of the folder …");
+                let shown = if waits { self.toast(words.into(), None, 45) } else { Task::none() };
+                let toast = self.toast.as_ref().filter(|_| waits).map_or(0, |t| t.id);
+                self.emptying = Some(Emptying { toast, place: self.place, all, left });
+                if !waits {
+                    return self.handle(Message::EmptyNow(toast));
                 }
                 for (a, f) in more {
                     post.job(Job::Tell(a, Command::Whole(f)));
                 }
-                let long = future(async {
+                let long = future(async move {
                     tokio::time::sleep(Duration::from_secs(45)).await;
-                    Message::EmptyNow
+                    Message::EmptyNow(toast)
                 });
-                let words = tr("Hämtar resten av mappen …", "Fetching the rest of the folder …");
-                Task::batch([self.toast(words.into(), None, 45), long])
+                Task::batch([shown, long])
             }
-            Message::EmptyNow => {
-                let (Some((place, _)), Some(post)) = (self.emptying.take(), self.post.clone()) else { return Task::none() };
-                self.toast = None;
-                if place != self.place || self.find.is_some() || self.overlay.is_some() {
+            Message::EmptyNow(turn) => {
+                let (Some(e), Some(post)) = (self.emptying.take_if(|e| e.toast == turn), self.post.clone()) else { return Task::none() };
+                self.toast.take_if(|t| t.id == turn);
+                if e.place != self.place || e.all != self.folders_here() || self.find.is_some() || self.overlay.is_some() {
                     return Task::none();
                 }
                 // Also those that are not in the list yet, or not shown
@@ -1139,7 +1155,7 @@ impl App {
                 let folders = self.folders_here();
                 let find = move || {
                     let rows = post.store.list(&filter)?;
-                    let more = rows.len() == MANY || folders.iter().any(|(_, f)| post.store.floor(*f).is_ok_and(|n| n > 1));
+                    let more = rows.len() == MANY || folders.iter().any(|(_, f)| post.store.floor(*f).is_ok_and(|n| n != 1));
                     Ok((rows.iter().map(|r| r.thread).collect(), rows.into_iter().flat_map(|r| r.messages).collect(), more))
                 };
                 blocking(find, Message::Emptying)
@@ -1558,9 +1574,10 @@ impl App {
                 Task::batch([t, self.toast(format!("{words} {e}"), None, 12)])
             }
             Event::Whole(folder) => {
-                let Some((_, left)) = &mut self.emptying else { return Task::none() };
-                left.retain(|f| *f != folder);
-                if left.is_empty() { self.handle(Message::EmptyNow) } else { Task::none() }
+                let Some(e) = &mut self.emptying else { return Task::none() };
+                e.left.retain(|f| *f != folder);
+                let turn = e.toast;
+                if e.left.is_empty() { self.handle(Message::EmptyNow(turn)) } else { Task::none() }
             }
             Event::Searched(_, r) => {
                 if let Some(f) = &mut self.find {

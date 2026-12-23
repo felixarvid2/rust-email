@@ -2,6 +2,7 @@
 //! so what is a word, a line or a cell has to be seen from the places.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Encoding, Object, Stream};
@@ -14,12 +15,12 @@ const MOST_WITHIN: usize = 5;
 
 pub fn words(file: &[u8]) -> Option<String> {
     let doc = Document::load_mem(file).ok()?;
-    let mut page = Page { doc: &doc, out: String::new(), end: None, within: vec![] };
+    let mut page = Page { doc: &doc, out: String::new(), end: None, within: vec![], fonts: HashMap::new() };
     for id in doc.get_pages().into_values().take(MOST_PAGES) {
         page.end = None;
         // One page can be odd though the others are not
         let fonts = doc.get_page_fonts(id).unwrap_or_default();
-        let fonts = fonts.into_iter().map(|(n, d)| (n, Font::new(&doc, d))).collect();
+        let fonts = fonts.into_iter().map(|(n, d)| (n, page.font(d))).collect();
         let (own, others) = doc.get_page_resources(id).unwrap_or_default();
         let resources: Vec<&Dictionary> = own.into_iter().chain(others.iter().filter_map(|i| doc.get_dictionary(*i).ok())).collect();
         page.draw(&doc.get_page_content(id), &fonts, &resources, AS_IT_IS);
@@ -132,10 +133,16 @@ struct Page<'a> {
     end: Option<End>,
     /// The drawings that are being drawn: none of them is drawn in itself.
     within: Vec<&'a Stream>,
+    /// By where they are in the file. The same ones are used again and again.
+    fonts: HashMap<*const Dictionary, Rc<Font<'a>>>,
 }
 
 impl<'a> Page<'a> {
-    fn draw(&mut self, content: &[u8], fonts: &HashMap<Vec<u8>, Font<'a>>, resources: &[&'a Dictionary], all: Matrix) {
+    fn font(&mut self, d: &'a Dictionary) -> Rc<Font<'a>> {
+        self.fonts.entry(std::ptr::from_ref(d)).or_insert_with(|| Rc::new(Font::new(self.doc, d))).clone()
+    }
+
+    fn draw(&mut self, content: &[u8], fonts: &HashMap<Vec<u8>, Rc<Font<'a>>>, resources: &[&'a Dictionary], all: Matrix) {
         let Ok(content) = Content::decode(content) else { return };
         let mut s = State { all, font: None, size: 1.0, between: 0.0, between_words: 0.0, stretch: 1.0, leading: 0.0 };
         let mut kept = vec![];
@@ -156,7 +163,7 @@ impl<'a> Page<'a> {
                 "cm" => s.all = both(matrix(), s.all),
                 "BT" => (line, at) = (AS_IT_IS, AS_IT_IS),
                 "Tf" => {
-                    s.font = op.operands.first().and_then(|o| o.as_name().ok()).and_then(|f| fonts.get(f));
+                    s.font = op.operands.first().and_then(|o| o.as_name().ok()).and_then(|f| fonts.get(f)).map(|f| &**f);
                     s.size = n(1);
                 }
                 "Tc" => s.between = n(0),
@@ -215,7 +222,7 @@ impl<'a> Page<'a> {
         let resources: Vec<&Dictionary> = own.into_iter().chain(resources.iter().copied()).collect();
         let mut fonts = HashMap::new();
         for d in resources.iter().rev().filter_map(|d| dictionary(doc, d.get(b"Font").ok()?)) {
-            fonts.extend(d.iter().filter_map(|(n, o)| Some((n.clone(), Font::new(doc, dictionary(doc, o)?)))));
+            fonts.extend(d.iter().filter_map(|(n, o)| Some((n.clone(), self.font(dictionary(doc, o)?)))));
         }
         let turned = stream.dict.get_deref(b"Matrix", doc).and_then(Object::as_array).ok();
         let turned: Vec<f64> = turned.into_iter().flatten().filter_map(number).collect();

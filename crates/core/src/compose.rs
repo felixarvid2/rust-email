@@ -30,7 +30,11 @@ pub enum Kind {
 }
 
 pub fn forwarded(subject: &str) -> String {
-    if FWD.is_match(subject) { subject.to_string() } else { format!("Fwd: {subject}") }
+    if is_forward(subject) { subject.to_string() } else { format!("Fwd: {subject}") }
+}
+
+pub fn is_forward(subject: &str) -> bool {
+    FWD.is_match(subject)
 }
 
 /// As it stands while it is written.

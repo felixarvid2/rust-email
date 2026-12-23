@@ -219,6 +219,7 @@ impl Engine {
             commands: rx,
             known: false,
             held: None,
+            rest: vec![],
             folders: HashMap::new(),
             no_drafts: false,
         };
@@ -288,6 +289,8 @@ struct Reader {
     known: bool,
     /// What the user asked for when the connection turned out to be dead.
     held: Option<Command>,
+    /// Folders that all is asked for of, when nobody waits for anything else.
+    rest: Vec<i64>,
     /// How the user's own folders looked when they were last looked through.
     folders: HashMap<i64, Vec<u32>>,
     /// What is put among the drafts cannot be found there again, so nothing
@@ -407,6 +410,10 @@ impl Reader {
             if self.work(&mut c).await? {
                 continue;
             }
+            if let Some(id) = self.rest.pop() {
+                self.command(&mut c, Command::Whole(id)).await?;
+                continue;
+            }
             if inbox {
                 inbox = false;
                 self.say(Event::State(self.account, State::Busy));
@@ -499,7 +506,22 @@ impl Reader {
             },
             Command::Older(id) => self.older(c, id).await.or_else(lost),
             Command::Whole(id) => {
-                let r = self.whole(c, id, 100).await;
+                // Or nothing is known of it yet
+                let mut r = if self.store.floor(id)? == 0 { self.sync(c, id).await } else { Ok(()) };
+                for _ in 0..100 {
+                    if r.is_err() {
+                        break;
+                    }
+                    // What the user does meanwhile goes first
+                    if !self.commands.is_empty() {
+                        self.rest.push(id);
+                        return Ok(());
+                    }
+                    if self.store.floor(id)? <= 1 {
+                        break;
+                    }
+                    r = self.older(c, id).await;
+                }
                 self.say(Event::Whole(id));
                 r.or_else(lost)
             }

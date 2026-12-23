@@ -282,8 +282,9 @@ impl App {
         let letters: Vec<&Letter> = letters.iter().filter(|l| only.is_none_or(|id| l.m.id == id)).collect();
         let Some(title) = letters.first().map(|l| l.m.head.title().to_string()) else { return Task::none() };
         let all = |v: &[Address]| v.iter().map(Address::full).collect::<Vec<_>>().join(", ");
-        // What was answered stands above it already
-        let alone = letters.len() == 1;
+        // What was answered stands above it already, but not what the first one
+        // answers, or what somebody has sent on
+        let first = letters.first().map(|l| l.m.id);
         let mut what = vec![];
         for l in &letters {
             let h = &l.m.head;
@@ -300,7 +301,7 @@ impl App {
                 }
                 None => head.push(("", tr("Mejlet har inte hämtats.", "The message has not been fetched.").into())),
             }
-            what.push((head, l.read.clone(), l.fetched.clone(), alone || l.quoted));
+            what.push((head, l.read.clone(), l.fetched.clone(), first == Some(l.m.id) || l.quoted || compose::is_forward(&h.subject)));
         }
         let work = move || {
             let sheets: Vec<Sheet> = what
@@ -491,6 +492,12 @@ impl App {
                 }
                 let make = move || file_of(&post.store, raw.as_deref(), id, i).ok().and_then(|d| remote::decode(&d)).map(Picture::from);
                 blocking(make, move |p| say(ReaderMessage::Looked(id, i, a.name, p)))
+            }
+            // Meanwhile the user has gone on to something else
+            ReaderMessage::Looked(id, i, ..) | ReaderMessage::WordsRead(id, i, ..)
+                if self.overlay.is_some() || self.file(id, i).is_none() =>
+            {
+                Task::none()
             }
             ReaderMessage::Looked(id, i, name, Some(p)) => self.ask(Dialog::Picture(id, i, name, p)),
             ReaderMessage::Looked(id, i, _, None) => self.reader_update(ReaderMessage::OpenFile(id, i)),

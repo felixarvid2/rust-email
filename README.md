@@ -47,6 +47,8 @@ Microsoft. Det är gratis och tar några minuter, se
 | Mallar för det du ofta skriver | Gmail, Outlook, Spark | |
 | Grupper: spara mottagarna som *Familjen*, och skriv sedan bara namnet | Gmail, Outlook, Apple Mail | |
 | Skicka ett gammalt mejl igen med ändringar, eller vidarebefordra ett som bilaga | Thunderbird, Outlook | |
+| Vidarebefordrade mejl behåller tabeller, länkar och bilder | Gmail, Outlook | |
+| Tabeller och knappar ser ut som tabeller och knappar, i skrivbordets färger | Alla stora klienter | |
 | Svara på bara det du har markerat i mejlet | Thunderbird, Apple Mail | |
 | Skriv från fler av dina adresser, och svara från den mejlet kom till | Gmail, Outlook, Thunderbird | |
 | Börja på ett utkast här och fortsätt på telefonen, eller tvärtom | Gmail, Apple Mail | |

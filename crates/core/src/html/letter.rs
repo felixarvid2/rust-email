@@ -17,13 +17,19 @@ impl Page {
     pub fn for_letter(&self, picture: impl Fn(&Source) -> Option<String>) -> Option<String> {
         let mut out = String::new();
         let (mut deep, mut table): (u8, Option<Arc<[u16]>>) = (0, None);
-        for b in &self.blocks {
+        for (i, b) in self.blocks.iter().enumerate() {
             if out.len() > MOST {
                 return None;
             }
             let row = if let Block::Text { kind: Kind::Row(r), .. } = b { Some(r) } else { None };
             let to = if let Block::Text { quote, .. } = b { (*quote).min(MAX_QUOTE) } else { deep };
-            let same = to == deep && matches!((&table, row), (Some(t), Some(r)) if Arc::ptr_eq(t, &r.widths));
+            let mut same = to == deep && matches!((&table, row), (Some(t), Some(r)) if Arc::ptr_eq(t, &r.widths));
+            // A picture that belongs to the next row is in the table too
+            let between = matches!(b, Block::Image { .. })
+                && self.blocks[i..].iter().find(|b| !matches!(b, Block::Image { .. })).is_some_and(|n| {
+                    matches!((&table, n), (Some(t), Block::Text { kind: Kind::Row(r), quote, .. }) if Arc::ptr_eq(t, &r.widths) && *quote == deep)
+                });
+            same |= between;
             if !same && table.take().is_some() {
                 out.push_str("</table>");
             }
@@ -47,7 +53,10 @@ impl Page {
                     };
                     let link = link.as_deref().and_then(address);
                     let (a, end) = link.map_or_else(Default::default, |l| (format!("<a href=\"{}\">", escaped(&l)), "</a>"));
-                    let _ = write!(out, "<p style=\"margin:0 0 12px\">{a}{seen}{end}</p>");
+                    let _ = match &table {
+                        Some(t) => write!(out, "<tr><td colspan=\"{}\" style=\"padding-top:6px\">{a}{seen}{end}</td></tr>", t.len()),
+                        None => write!(out, "<p style=\"margin:0 0 12px\">{a}{seen}{end}</p>"),
+                    };
                 }
                 Block::Text { spans, kind, .. } => match kind {
                     Kind::Row(r) => {
@@ -182,6 +191,10 @@ mod tests {
         }
         let kinds = |p: &Page| p.blocks.iter().filter(|b| matches!(b, Block::Text { kind: Kind::Row(_) | Kind::Button, .. })).count();
         assert_eq!((kinds(&page), kinds(&again)), (3, 3), "{again:?}");
+        // Pictures of what the rows are about do not divide the table
+        let html = "<table><tr><td>Vara</td><td>Pris</td></tr><tr><td><img src='https://a.example/1.jpg' width=64>Kaffe</td><td>45 kr</td></tr></table><img src='https://a.example/2.jpg'>";
+        let out = from_html(html).for_letter(|_| Some("https://a.example/1.jpg".into())).unwrap();
+        assert_eq!((out.matches("<table").count(), out.matches("<img").count(), out.matches("<p").count()), (1, 2, 1), "{out}");
         assert!(!page.for_letter(|_| None).unwrap().contains("<img"));
         assert!(from_html(&"<p>å</p>".repeat(3)).for_letter(|_| None).is_some());
     }
