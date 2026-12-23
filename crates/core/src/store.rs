@@ -423,6 +423,8 @@ CREATE TABLE searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT
 CREATE TABLE attachments(hash TEXT NOT NULL, place INTEGER NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(hash, place)) WITHOUT ROWID;
 CREATE TABLE unnamed AS SELECT DISTINCT hash FROM messages WHERE files = 1 AND worded = 1;
 CREATE INDEX filed ON messages(date) WHERE files = 1;
+DROP INDEX listed;
+CREATE INDEX by_time ON messages(sort DESC, thread DESC, folder, seen, starred, files, snoozed, from_email, category, account, date);
 CREATE TRIGGER forget AFTER DELETE ON bodies BEGIN DELETE FROM attachments WHERE hash = old.hash; END;
 PRAGMA user_version = 3;
 ";
@@ -646,7 +648,7 @@ impl Store {
         let c = self.r();
         let mut q = c
             .prepare(
-                "SELECT f.id, f.account, f.name, f.title, f.role, (SELECT count(*) FROM messages m WHERE m.folder = f.id AND m.seen = 0 AND m.snoozed IS NULL) FROM folders f ORDER BY f.account, f.role, f.title COLLATE NOCASE",
+                "SELECT f.id, f.account, f.name, f.title, f.role, (SELECT count(*) FROM messages m INDEXED BY unread WHERE m.folder = f.id AND m.seen = 0 AND m.snoozed IS NULL) FROM folders f ORDER BY f.account, f.role, f.title COLLATE NOCASE",
             )
             .map_err(e)?;
         let v = q.query_map([], |r| {
@@ -1139,7 +1141,12 @@ impl Store {
     }
 
     pub fn list(&self, f: &Filter) -> R<Vec<Row>> {
-        let mut args: Vec<Value> = vec![];
+        self.list_by(f, true)
+    }
+
+    /// `first`: finds out which conversations are the newest before anything
+    /// is put together of them. It is the same list without that, but slow.
+    fn list_by(&self, f: &Filter, first: bool) -> R<Vec<Row>> {
         let mut and = vec![];
         match f.view {
             // Asked for by its name, it is looked in whatever it is
@@ -1189,27 +1196,72 @@ impl Store {
         if let Some(t) = q.before {
             and.push(format!("m.date < {t}"));
         }
+        let c = self.r();
+        // With a plus the ids are looked for among these, and not the other way:
+        // there can be as many as there is mail.
+        // Looked up once, though it is asked about more than once. The table is
+        // in the memory, and is all that this connection ever writes
+        let locked: bool = c.query_row("PRAGMA query_only", [], |r| r.get(0)).map_err(e)?;
+        let look_up = |table: &str, words: String| -> R<()> {
+            let fill = || {
+                c.execute_batch(&format!(
+                    "PRAGMA query_only = OFF; CREATE TEMP TABLE IF NOT EXISTS {table}(id INTEGER PRIMARY KEY); DELETE FROM temp.{table};"
+                ))?;
+                c.execute(&format!("INSERT INTO temp.{table} SELECT rowid FROM words WHERE words MATCH ?1"), [words])
+            };
+            let filled = fill().map_err(e);
+            c.pragma_update(None, "query_only", locked).map_err(e)?;
+            filled.map(|_| ())
+        };
         if let Some(w) = q.fts() {
-            and.push("m.id IN (SELECT rowid FROM words WHERE words MATCH ?)".into());
-            args.push(w.into());
+            look_up("hits", w)?;
+            and.push("+m.id IN temp.hits".into());
         } else if !q.words.is_empty() {
             return Ok(vec![]);
         }
         if let Some(w) = q.fts_not() {
-            and.push("m.id NOT IN (SELECT rowid FROM words WHERE words MATCH ?)".into());
-            args.push(w.into());
+            look_up("misses", w)?;
+            and.push("+m.id NOT IN temp.misses".into());
         }
         // An answer that is only begun does not make a conversation newer
         let newest =
             if f.view == View::Everywhere { "COALESCE(MAX(CASE WHEN f.role != 5 THEN m.sort END), MAX(m.sort))" } else { "MAX(m.sort)" };
+        if first {
+            let newest_first = |from: &str, more: &str| {
+                format!(
+                    "SELECT m.thread FROM {from} LEFT JOIN senders s ON s.email = m.from_email WHERE {} {more} ORDER BY m.sort DESC, m.thread DESC",
+                    and.join(" AND ")
+                )
+            };
+            let by_time = "messages m INDEXED BY by_time CROSS JOIN folders f ON f.id = m.folder";
+            let mut threads: HashSet<i64> = HashSet::new();
+            let mut take = |sql: &str, most: usize| -> R<()> {
+                let mut q = c.prepare(sql).map_err(e)?;
+                let mut rows = q.query([]).map_err(e)?;
+                while threads.len() < most
+                    && let Some(r) = rows.next().map_err(e)?
+                {
+                    threads.insert(r.get(0).map_err(e)?);
+                }
+                Ok(())
+            };
+            if f.view == View::Everywhere {
+                take(&newest_first(by_time, "AND f.role != 5"), f.limit)?;
+                // Where these belong is not known until the rest is
+                take(&newest_first("folders f CROSS JOIN messages m ON m.folder = f.id", "AND f.role = 5"), usize::MAX)?;
+            } else {
+                take(&newest_first(by_time, ""), f.limit)?;
+            }
+            let all: Vec<String> = threads.iter().map(i64::to_string).collect();
+            and.push(format!("m.thread IN ({})", all.join(",")));
+        }
         let sql = format!(
             "SELECT m.thread, {newest}, group_concat(m.id), MIN(m.seen), MAX(m.starred), MAX(m.files), MIN({KIND}), MIN(m.snoozed), m.id, MAX(m.back AND f.role = 1), EXISTS(SELECT 1 FROM muted u WHERE u.account = m.account AND u.thread = m.thread) FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN senders s ON s.email = m.from_email WHERE {} GROUP BY m.thread ORDER BY {newest} DESC, m.thread DESC LIMIT {}",
             and.join(" AND "),
             f.limit
         );
-        let c = self.r();
         let mut q = c.prepare(&sql).map_err(e)?;
-        let rows = q.query_map(params_from_iter(&args), |r| {
+        let rows = q.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -1314,14 +1366,14 @@ impl Store {
         let c = self.r();
         let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).map(|n| usize::try_from(n).unwrap_or(0)).map_err(e);
         let mut k = Counts {
-            snoozed: one("SELECT count(DISTINCT thread) FROM messages WHERE snoozed IS NOT NULL")?,
+            snoozed: one("SELECT count(DISTINCT thread) FROM messages INDEXED BY asleep WHERE snoozed IS NOT NULL")?,
             drafts: one("SELECT count(*) FROM drafts")? + one(&format!("SELECT count(*) {ELSEWHERE}"))?,
             outbox: one("SELECT count(*) FROM outbox")?,
             ..Counts::default()
         };
         let mut q = c
             .prepare(&format!(
-                "SELECT k, count(*) FROM (SELECT MIN({KIND}) k FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN senders s ON s.email = m.from_email WHERE f.role = 0 AND m.seen = 0 AND m.snoozed IS NULL GROUP BY m.thread) GROUP BY k"
+                "SELECT k, count(*) FROM (SELECT MIN({KIND}) k FROM folders f CROSS JOIN messages m INDEXED BY unread ON m.folder = f.id LEFT JOIN senders s ON s.email = m.from_email WHERE f.role = 0 AND m.seen = 0 AND m.snoozed IS NULL GROUP BY m.thread) GROUP BY k"
             ))
             .map_err(e)?;
         for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)? {
@@ -2385,6 +2437,67 @@ mod tests {
         assert!(of(&["", "finns-inte"], 5).is_empty());
     }
 
+    /// The short way to a list gives the same as the long.
+    #[test]
+    fn two_ways_to_a_list() {
+        let (s, a, folders) = store();
+        let more = [("Mina utkast".into(), "Utkast".into(), Role::Drafts), ("Kvitton".into(), "Kvitton".into(), Role::Other)];
+        s.set_folders(
+            a,
+            &[("INBOX", Role::Inbox), ("Sent", Role::Sent), ("All", Role::Archive), ("Trash", Role::Trash)]
+                .map(|(n, r)| (n.to_string(), n.to_string(), r))
+                .into_iter()
+                .chain(more)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let drafts = s.folder_of(a, Role::Drafts).unwrap().unwrap();
+        let mut n = 7_u32;
+        let mut dice = |sides: u32| {
+            n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (n >> 16) % sides
+        };
+        for uid in 1..400 {
+            let folder = match dice(9) {
+                0..=3 => folders[0],
+                4 => folders[1],
+                5 => folders[2],
+                6 => folders[3],
+                _ => drafts,
+            };
+            let mut m = arrived(uid, &format!("P <p{}@b.se>", dice(6)), "Sak", &uid.to_string(), &format!("t{}", dice(120)), "");
+            // Many at the same time
+            m.header =
+                String::from_utf8(m.header).unwrap().replace(&format!("10:00:{uid:02}"), &format!("10:{:02}:00", dice(50))).into_bytes();
+            m.flags = Flags { seen: dice(3) > 0, starred: dice(5) == 0, answered: false };
+            s.arrived(folder, &[m]).unwrap();
+        }
+        let mut found = 0;
+        for view in
+            [View::Role(Role::Inbox), View::Role(Role::Archive), View::Starred, View::Everywhere, View::Folder(drafts), View::Snoozed]
+        {
+            for (q, unread, category) in [
+                ("", false, None),
+                ("", true, None),
+                ("", false, Some(Category::Main)),
+                ("från:p3", false, None),
+                ("i:utkast", false, None),
+                ("sak -p2", false, None),
+            ] {
+                for limit in [1, 7, 40, 500] {
+                    let f = Filter { query: Query::parse(q), unread, category, limit, ..Filter::new(view) };
+                    let (quick, slow) = (s.list_by(&f, true).unwrap(), s.list_by(&f, false).unwrap());
+                    found += quick.len();
+                    let of = |v: &[Row]| {
+                        v.iter().map(|r| (r.thread, r.date, r.messages.clone(), r.unread, r.subject.clone())).collect::<Vec<_>>()
+                    };
+                    assert_eq!(of(&quick), of(&slow), "{view:?} {q} {limit}");
+                }
+            }
+        }
+        assert!(found > 1000);
+    }
+
     #[test]
     fn files_of_all_the_mail() {
         let (s, a, [inbox, sent, all, trash]) = store();
@@ -2937,6 +3050,9 @@ mod tests {
         }
         let (s, aside) = Store::open(&p, &key).unwrap();
         assert!(!aside && !s.name_files().unwrap(), "the letter has no files");
+        // The one that only looks has to write down what it has found
+        let f = Filter { query: Query::parse("brev -elefant"), ..Filter::new(View::Everywhere) };
+        assert!(s.list(&f).unwrap().is_empty());
         assert!(inbox(&s).len() == 1 && s.wordless(1, 99, 9).unwrap().is_empty());
         assert!(matches!(s.waiting(1, 5).unwrap()[0].op, Op::Move { validity: 0, .. }));
         // New ones begin after all that there was
