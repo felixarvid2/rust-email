@@ -105,6 +105,8 @@ pub struct Config {
     /// What it writes is to sound like the user: it reads some of what the
     /// user has sent.
     pub agent_style: bool,
+    /// It reads the files too, and not only the messages.
+    pub agent_files: bool,
     pub oauth: Clients,
 }
 
@@ -128,6 +130,7 @@ impl Default for Config {
             agent_reader: None,
             agent_only_here: false,
             agent_style: false,
+            agent_files: false,
             oauth: Clients::default(),
         }
     }

@@ -11,12 +11,15 @@ repository.workspace = true
 ammonia = "4"
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 base64 = "0.22"
+flate2 = "1"
 futures = "0.3"
 getrandom = "0.4"
 html5ever = "0.40"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = "0.2"
 lettre = { version = "0.11", default-features = false, features = ["aws-lc-rs", "builder", "rustls-platform-verifier", "smtp-transport", "tokio1", "tokio1-rustls"] }
+# Words in PDF files, for the agent. Only used in a process of its own
+lopdf = { version = "0.48", default-features = false }
 markup5ever_rcdom = "0.40"
 # 1.0 needs a newer Rust than the LFS build has
 mail-parser = { version = "0.11", features = ["full_encoding"] }
@@ -29,6 +32,7 @@ reqwest = { version = "0.13", default-features = false, features = ["form", "htt
 rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
+rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

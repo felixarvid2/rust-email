@@ -20,12 +20,28 @@ mod style;
 mod view;
 mod write;
 
+use std::process::ExitCode;
+
 use cosmic::iced::{Limits, Size};
-use kuvert_core::{files, tr};
+use kuvert_core::{files, paper, tr};
 
 use app::{App, Flags};
 
-fn main() -> cosmic::iced::Result {
+fn main() -> ExitCode {
+    // Before anything else is begun: this one only reads a file
+    if std::env::args().nth(1).is_some_and(|a| a == paper::APART) {
+        return paper::be_apart();
+    }
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("kuvert: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> cosmic::iced::Result {
     let mut flags = Flags::default();
     for a in std::env::args().skip(1) {
         match a.as_str() {

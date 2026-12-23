@@ -19,6 +19,7 @@ pub mod imap;
 pub mod links;
 pub mod message;
 pub mod oauth;
+pub mod paper;
 pub mod provider;
 pub mod query;
 pub mod remote;

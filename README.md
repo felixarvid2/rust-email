@@ -93,6 +93,8 @@ Finns agenten från LFS-bygget (`/etc/ai/agent.toml`) på datorn kan den:
 - **svara på frågor om alla dina mejl**, som *när går tåget?* eller *vad kostade
   elen i höstas?* Kuvert letar fram mejlen på datorn, och svaret visar vilka det
   bygger på
+- **läsa bilagorna** också, om du kryssar för det: PDF, Word, Excel, PowerPoint,
+  LibreOffice och vanlig text
 - **granska utkastet** innan du skickar: frågor som du inte har svarat på, en
   bilaga som saknas, fel namn eller datum
 - **hitta** mejl utifrån vad du minns: skriv det i Ctrl+K eller i sökfältet
@@ -148,6 +150,8 @@ kuvert --quit
   som går någon annanstans och namn som ser ut som en annan adress.
 - **Länkar** visas med sin riktiga adress innan de öppnas, om något är konstigt.
   Spårningsdelar i länken tas bort.
+- **Bilagor som agenten läser** öppnas i en egen process, som bara får själva
+  filen och inte mer än 1 GB minne och tio sekunder.
 - **Farliga bilagor** (program och skript) öppnas inte, bara sparas.
 - Mejlen du skickar avslöjar varken datorns namn eller vilket program du har.
 

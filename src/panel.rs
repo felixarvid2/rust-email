@@ -16,14 +16,14 @@ use kuvert_core::calendar::Event;
 use kuvert_core::provider::Provider;
 use kuvert_core::query::Query;
 use kuvert_core::store::{Account, Op, Role, Row, View};
-use kuvert_core::{acp, files, mails, store, sv, tr, when};
+use kuvert_core::{acp, files, mails, paper, store, sv, tr, when};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{App, Message, Task};
 use crate::cmd::Cmd;
 use crate::post::Post;
 use crate::reader::plate;
-use crate::style::{Look, act, alpha, choice, color, fill, icon_button, line, quiet, scroll, small, tinted};
+use crate::style::{Look, act, alpha, choice, color, fill, gap, icon_button, line, quiet, scroll, small, tinted};
 
 /// So many lines of the inbox are looked at in one go.
 const TIDY: usize = 30;
@@ -51,6 +51,8 @@ pub enum PanelMessage {
     Show(i64),
     /// Questions are about all the mail, and not only what is on the screen.
     All(bool),
+    /// The files are read too.
+    Files(bool),
     Done(u64, Result<String, String>),
     Stop,
     Clear,
@@ -160,6 +162,40 @@ fn unanswered(
     Ok((letters, rows))
 }
 
+/// Whether what is in the files matters to it.
+fn reads_files(task: &Ask) -> bool {
+    matches!(task, Ask::Summary | Ask::Replies | Ask::Events | Ask::Ask(..) | Ask::Mailbox(..))
+}
+
+/// So many files are read for one question.
+const MOST_FILES: usize = 6;
+
+/// Reads the files that came with the letters, those of the newest first.
+fn read_files(store: &store::Store, letters: &mut [Letter]) -> Result<(), String> {
+    let mut left = MOST_FILES;
+    for l in letters.iter_mut().rev().filter(|l| l.message != 0) {
+        if left == 0 {
+            break;
+        }
+        let Some(raw) = store.body(l.message)? else { continue };
+        for a in kuvert_core::message::body(&raw).attachments.iter().filter(|a| readable(a)).take(left) {
+            let Some(file) = kuvert_core::message::attachment(&raw, a.index) else { continue };
+            left -= 1;
+            let words = match paper::apart(&file) {
+                Ok(w) if w.is_empty() => "[there are no words in it: it may be a picture]".into(),
+                Ok(w) => w,
+                Err(_) => "[it could not be read]".into(),
+            };
+            l.files.push((a.name.clone(), words));
+        }
+    }
+    Ok(())
+}
+
+fn readable(a: &kuvert_core::message::Attachment) -> bool {
+    !a.inline && a.size <= paper::LARGEST && paper::readable(&a.name, &a.mime)
+}
+
 /// The letters that searches find, and the conversations they are in. When
 /// there are few on this computer, the servers are asked too.
 #[allow(clippy::type_complexity)]
@@ -199,6 +235,7 @@ async fn found(
                 date: when::full(m.head.date),
                 subject: m.head.subject.clone(),
                 text: text.unwrap_or_else(|| tr("(texten är inte hämtad)", "(the text has not been fetched)").into()),
+                message: m.id,
                 ..Letter::default()
             });
         }
@@ -410,6 +447,10 @@ impl App {
                 }
                 Task::none()
             }
+            PanelMessage::Files(on) => {
+                self.config.agent_files = on;
+                self.save_config()
+            }
             PanelMessage::All(on) => {
                 self.panel.all = Some(on);
                 text_input::focus(input_id())
@@ -476,6 +517,12 @@ impl App {
                 "Links in the agent's answers are not opened: they may come from the message.",
             )),
         }
+    }
+
+    /// How many of the files in the open conversation the agent can read.
+    fn open_files(&self) -> usize {
+        let read = self.open.iter().flat_map(|c| &c.letters).filter_map(|l| l.read.as_ref());
+        read.flat_map(|r| &r.body.attachments).filter(|a| readable(a)).count()
     }
 
     /// Whether a question is about all the mail.
@@ -574,11 +621,15 @@ impl App {
                     format!(" Up to {most} that you have written go along, for the tone.")
                 });
             }
+            if self.config.agent_files && reads_files(&task) && (wide || self.open_files() > 0) {
+                words.push_str(tr(" Bilagor läses också.", " Files are read too."));
+            }
             self.panel.said.push(Said::Note(words));
         }
         if let Some(w) = self.writing.as_mut().filter(|_| place == For::Draft) {
             w.busy = true;
         }
+        let with_files = self.config.agent_files && reads_files(&task);
         self.panel.turn += 1;
         let turn = self.panel.turn;
         let (stop, stopped) = oneshot::channel();
@@ -601,6 +652,9 @@ impl App {
                     let made = tokio::task::spawn_blocking(move || {
                         if let (Ask::Waiting | Ask::Silent, Some(p)) = (&task, &post) {
                             (letters, rows) = unanswered(&p.store, account, &own, task == Ask::Silent)?;
+                        }
+                        if let Some(p) = post.as_ref().filter(|_| with_files) {
+                            read_files(&p.store, &mut letters)?;
                         }
                         let style = post.zip(style).map(|(p, s)| s.letters(&p.store)).unwrap_or_default();
                         ask::prompt(&task, &letters, &style, &redactor).map(|p| (p, rows))
@@ -726,6 +780,8 @@ impl App {
                 subject: m.head.subject.clone(),
                 text,
                 notes,
+                message: m.id,
+                ..Letter::default()
             });
         }
         if v.is_empty() {
@@ -952,8 +1008,25 @@ impl App {
             .push(choice(look, tr("Alla mejl", "All mail"), all, say(PanelMessage::All(true))))
             .spacing(4)
             .align_y(Vertical::Center);
-        let foot = column::with_capacity(3)
+        // Also always there
+        let with: Element<_> = match self.open_files() {
+            0 if !all => gap(0.0, 0.0),
+            n => {
+                let words = match n {
+                    1 if !all => tr("Läs bilagan också", "Read the file too"),
+                    _ => tr("Läs bilagor också", "Read the files too"),
+                };
+                row::with_capacity(2)
+                    .push(checkbox(self.config.agent_files).on_toggle(|on| say(PanelMessage::Files(on))))
+                    .push(small(words).class(color(look.dim)))
+                    .spacing(9)
+                    .align_y(Vertical::Center)
+                    .into()
+            }
+        };
+        let foot = column::with_capacity(4)
             .push(more.wrap())
+            .push(with)
             .push(about)
             .push(row::with_capacity(2).push(field).push(go).spacing(6).align_y(Vertical::Center))
             .spacing(6);

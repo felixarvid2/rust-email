@@ -31,6 +31,25 @@ def png(w, h, top, bottom):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
+def pdf(*lines):
+    """A page with these lines of text."""
+    text = b"BT /F 12 Tf 60 780 Td 18 TL " + b" ".join(b"(" + s.encode("cp1252") + b") Tj T*" for s in lines) + b" ET"
+    parts = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>",
+        b"<</Length %d>>stream\n" % len(text) + text + b"\nendstream",
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>",
+    ]
+    out, at = b"%PDF-1.4\n", []
+    for i, p in enumerate(parts, 1):
+        at.append(len(out))
+        out += b"%d 0 obj" % i + p + b"endobj\n"
+    table = b"".join(b"%010d 00000 n \n" % a for a in at)
+    end = b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(parts) + 1, len(out))
+    return out + b"xref\n0 %d\n0000000000 65535 f \n" % (len(parts) + 1) + table + end
+
+
 def letter(who, subject, text=None, html=None, ago=0, to="Sam Ek <sam@example.com>", id=None, refs=(), headers=(), files=(), auth="pass", related=(), cc=None, invite=None):
     global count
     count += 1
@@ -120,9 +139,9 @@ def demo():
     add("google", "INBOX", letter(eva, "Bilder från stugan", html="<p>Hej Sam!</p><p>Här är en av bilderna från helgen. Vilket väder vi fick! Resten lägger jag upp när jag är hemma.</p><p><img src='cid:berg' width='560' alt='Utsikt från stugan'></p><p>Kram<br>Eva</p>", ago=3 * HOUR, related=[("utsikt.png", "image/png", png(1120, 520, (255, 170, 120), (90, 110, 190)), "berg")], files=[("bryggan.png", "image/png", png(900, 600, (120, 170, 220), (30, 70, 90))), ("elden.png", "image/png", png(600, 800, (60, 40, 70), (240, 130, 60)))]), starred=True)
     add("google", "INBOX", letter(("Paketombudet", "avisering@example.com"), "Ditt paket väntar på tullavgift", html="<p>Hej kund!</p><p>Ditt paket kan inte levereras förrän avgiften på 19 kr är betald. Betala inom 24 timmar, annars skickas paketet tillbaka.</p><p><a href='http://203.0.113.7/betala?id=99'>paket.example.com/betala</a></p>", ago=4 * HOUR, auth="fail"))
     add("google", "INBOX", letter(("Nora Vik", "nora.vik@example.org"), "Fika nästa vecka?", "Hej Sam,\n\nDet var så länge sedan! Har du tid för en fika på onsdag eller torsdag? Jag är i stan hela veckan.\n\nNora", ago=7 * HOUR))
-    add("google", "INBOX", letter(("Tågbolaget", "bokning@example.net"), "Din biljett till Umeå", html="<h2>Tack för din bokning!</h2><table><tr><th>Avgång</th><th>Ankomst</th><th>Plats</th></tr><tr><td>08.12 Stockholm C</td><td>14.35 Umeå C</td><td>Vagn 4, 27</td></tr></table><p>Visa biljetten i appen eller skriv ut den.</p>", ago=9 * HOUR, files=[("biljett.pdf", "application/pdf", b"%PDF-1.4" + b" " * 91_000)]))
+    add("google", "INBOX", letter(("Tågbolaget", "bokning@example.net"), "Din biljett till Umeå", html="<h2>Tack för din bokning!</h2><table><tr><th>Avgång</th><th>Ankomst</th><th>Plats</th></tr><tr><td>08.12 Stockholm C</td><td>14.35 Umeå C</td><td>Vagn 4, 27</td></tr></table><p>Visa biljetten i appen eller skriv ut den.</p>", ago=9 * HOUR, files=[("biljett.pdf", "application/pdf", pdf("Biljett 7K4-221", "Tåg 566 mot Umeå, 23 december", "Stockholm C 08.12, spår 11", "Byte i Sundsvall 11.40 till 11.58", "Går att boka om fram till avgång."))]))
     add("google", "INBOX", letter(("Kodlagret", "notifications@example.dev"), "[studio/sajt] Bygget är klart", "Bygget av grenen startsida gick bra.\n\n42 prov, inga fel.", ago=10 * HOUR), seen=True)
-    add("google", "INBOX", letter(("Elbolaget", "faktura@example.net"), "Faktura för november", "Din faktura på 412 kr finns bifogad. Den dras från ditt konto den 30 december.", ago=30 * HOUR, files=[("faktura-november.pdf", "application/pdf", b"%PDF-1.4" + b" " * 60_000)]), seen=True)
+    add("google", "INBOX", letter(("Elbolaget", "faktura@example.net"), "Faktura för november", "Din faktura på 412 kr finns bifogad. Den dras från ditt konto den 30 december.", ago=30 * HOUR, files=[("faktura-november.pdf", "application/pdf", pdf("Faktura november", "El 298 kWh, 367,00 kr", "Fast avgift, 45,00 kr", "Att betala 412,00 kr senast 30 december"))]), seen=True)
     news = ["List-Unsubscribe: <https://example.com/bort?id=7>, <mailto:bort@example.com?subject=bort>", "List-Unsubscribe-Post: List-Unsubscribe=One-Click", "List-Id: <nytt.example.com>"]
     add("google", "INBOX", letter(("Designbrevet", "hej@designbrevet.example"), "Fem typsnitt för läsbara gränssnitt", html="<h1>Veckans brev</h1><img src='https://bilder.example.com/topp.jpg' width='600' height='240' alt='Fem bokstäver i olika typsnitt'><p>Den här veckan tittar vi på typsnitt som är gjorda för skärmar, och varför <i>x-höjden</i> spelar större roll än man tror.</p><h2>Kort och gott</h2><ul><li><a href='https://designbrevet.example/1?utm_source=brev'>Så väljer du radavstånd</a></li><li><a href='https://designbrevet.example/2'>Kontrast som fungerar i solen</a></li></ul><img src='https://spion.example/open.gif?u=12' width='1' height='1'>", ago=12 * HOUR, headers=news))
     add("google", "INBOX", letter(("Friluftsbutiken", "nyheter@frilufts.example"), "Vinterrea: upp till hälften på allt", html="<h1>Vinterrea</h1><p>Skor, jackor och ryggsäckar.</p><img src='https://t.example.net/track/open?i=1'>", ago=33 * HOUR, headers=news), seen=True)
