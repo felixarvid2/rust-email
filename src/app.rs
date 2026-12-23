@@ -15,10 +15,10 @@ use cosmic::widget::{Id, text_input};
 use cosmic::{Application, Element};
 use kuvert_core::config::Config;
 use kuvert_core::engine::{Command, Event, State};
-use kuvert_core::message::Category;
+use kuvert_core::message::{self, Auth, Category};
 use kuvert_core::query::Query;
 use kuvert_core::store::{self, Account, Counts, Filter, Folder, Op, Outgoing, Role, Row, Saved, View};
-use kuvert_core::{compose, mails, sv, tr, when};
+use kuvert_core::{codes, compose, mails, sv, tr, when};
 
 use crate::cmd::Cmd;
 use crate::dialogs::{Always, Dialog, DialogMessage};
@@ -165,7 +165,8 @@ pub enum Message {
     HideToast(u64),
     UndoToast,
     Tick,
-    New(Vec<store::Message>),
+    /// With what they say.
+    New(Vec<(store::Message, String)>),
     Show(Option<String>),
     /// Read, and maybe archived, from what the desktop showed.
     Handled(i64, i64, bool),
@@ -1387,7 +1388,7 @@ impl App {
                 let some = self.config.notify_dear;
                 let read = move || {
                     let told = |id: &&i64| !some || post.store.place_of(**id).is_ok_and(|p| p.1);
-                    ids.iter().filter(told).filter_map(|i| post.store.message(*i).ok().flatten()).collect()
+                    ids.iter().filter(told).filter_map(|i| Some(said(&post.store, post.store.message(*i).ok()??))).collect()
                 };
                 blocking(read, Message::New)
             }
@@ -1464,23 +1465,28 @@ impl App {
     }
 
     /// New mail, for the desktop to show. Newsletters can wait.
-    fn tell_of(&mut self, all: &[store::Message]) -> Task {
+    fn tell_of(&mut self, all: &[(store::Message, String)]) -> Task {
         if self.focused && self.place == INBOX || !self.config.notify {
             return Task::none();
         }
         if all.len() > 3 {
-            let from: Vec<&str> = all.iter().take(4).map(|m| m.head.from.short()).collect();
+            let from: Vec<&str> = all.iter().take(4).map(|(m, _)| m.head.from.short()).collect();
             let title = if sv() { format!("{} nya mejl", all.len()) } else { format!("{} new messages", all.len()) };
-            return notify_of(all[0].thread, None, title, from.join(", "));
+            return notify_of(all[0].0.thread, None, title, from.join(", "));
         }
-        Task::batch(all.iter().map(|m| {
+        Task::batch(all.iter().map(|(m, said)| {
             // One of the user's own, that nobody has answered
             let who = match m.head.to.first() {
                 Some(a) if m.role == Role::Sent && sv() => format!("Inget svar från {}", a.short()),
                 Some(a) if m.role == Role::Sent => format!("No answer from {}", a.short()),
                 _ => m.head.from.short().to_string(),
             };
-            notify_of(m.thread, (m.role == Role::Inbox).then_some((m.account, m.id)), who, m.head.title().to_string())
+            notify_of(
+                m.thread,
+                (m.role == Role::Inbox).then_some((m.account, m.id)),
+                who,
+                format!("{}\n{said}", m.head.title()).trim_end().into(),
+            )
         }))
     }
 
@@ -1499,7 +1505,7 @@ impl App {
         blocking(
             move || {
                 let woken = post.store.wake(when::now()).unwrap_or_default();
-                woken.iter().filter_map(|i| post.store.message(*i).ok().flatten()).collect::<Vec<_>>()
+                woken.iter().filter_map(|i| Some((post.store.message(*i).ok()??, String::new()))).collect::<Vec<_>>()
             },
             // Asked for by the user, so it is told of whoever it is from
             |v| if v.is_empty() { Message::Nothing } else { Message::New(v) },
@@ -2132,6 +2138,23 @@ impl App {
 }
 
 /// With what can be done with one message without the window.
+/// A new message, with a warning, the code in it or how it begins.
+fn said(store: &store::Store, m: store::Message) -> (store::Message, String) {
+    if m.head.auth == Auth::Fail {
+        return (
+            m,
+            tr("Kan vara en bluff: det är inte avsändaren som har skickat det.", "May be a scam: the sender did not send it.").into(),
+        );
+    }
+    let Some(raw) = store.body(m.id).ok().flatten() else { return (m, String::new()) };
+    let page = message::body(&raw).page;
+    let s = match codes::code_of(&m.head, &page.words(false, false)) {
+        Some(code) => format!("{} {code}", tr("Kod:", "Code:")),
+        None => message::preview(&page).chars().take(140).collect(),
+    };
+    (m, s)
+}
+
 fn notify_of(thread: i64, one: Option<(i64, i64)>, title: String, body: String) -> Task {
     let others = match one {
         Some(_) => vec![("archive", Cmd::Archive.title()), ("read", Cmd::Read.title())],

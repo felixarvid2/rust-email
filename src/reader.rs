@@ -19,7 +19,7 @@ use kuvert_core::html::{self, Block, Kind, Source, Span};
 use kuvert_core::message::{self, Attachment, Auth, Body, Category};
 use kuvert_core::store::{self, Role, Store};
 use kuvert_core::trust::{Level, Note};
-use kuvert_core::{calendar, files, links, remote, size, sv, tr, trust, when};
+use kuvert_core::{calendar, codes, files, links, remote, size, sv, tr, trust, when};
 
 use crate::app::{App, Menu, Message, Place, Task, blocking, future, launch, message};
 use crate::art;
@@ -132,6 +132,8 @@ impl Letter {
 /// All that is known of a message once its words are here.
 #[derive(Debug)]
 pub struct Read {
+    /// To be typed in somewhere.
+    code: Option<String>,
     pub body: Body,
     pub notes: Vec<Note>,
     /// Its first words, for when it is folded.
@@ -211,7 +213,8 @@ fn read_one(store: &Store, m: &store::Message, room: &mut usize) -> Option<Read>
 
 /// One that is a file.
 pub fn read_loose(raw: &[u8], head: &message::Head) -> Read {
-    read_raw(raw, head, &trust::Known::default(), &mut { remote::MAX_ALL })
+    // Whom a code is from cannot be known
+    Read { code: None, ..read_raw(raw, head, &trust::Known::default(), &mut { remote::MAX_ALL }) }
 }
 
 fn read_raw(raw: &[u8], head: &message::Head, known: &trust::Known, room: &mut usize) -> Read {
@@ -258,7 +261,9 @@ fn read_raw(raw: &[u8], head: &message::Head, known: &trust::Known, room: &mut u
         }
     }
     let preview = message::preview(&body.page);
-    Read { body, notes, preview, coming: None, pictures, files }
+    let false_one = notes.iter().any(|n| n.level == Level::Danger);
+    let code = if false_one { None } else { codes::code_of(head, &body.page.words(false, false)) };
+    Read { code, body, notes, preview, coming: None, pictures, files }
 }
 
 impl App {
@@ -956,6 +961,10 @@ impl App {
             c = c.push(plate(look, ink, icon, n.words.clone(), None));
             any = true;
         }
+        if let Some(code) = r.code.as_ref().filter(|_| !matches!(l.m.role, Role::Sent | Role::Drafts | Role::Junk)) {
+            c = c.push(code_plate(look, code));
+            any = true;
+        }
         let mut chips: Vec<Element<'a, Message>> = vec![];
         for n in r.notes.iter().filter(|n| n.level < Level::Warn) {
             let (ink, icon) =
@@ -1088,6 +1097,22 @@ pub fn plate<'a>(look: Look, ink: Color, icon: &'static str, words: String, b: O
     }
     let r = row::with_capacity(2).push(tinted(icon, 18, ink)).push(c).spacing(12);
     container(r).padding([10, 14]).width(Length::Fill).class(look.plate(alpha(ink, 0.11), look.m + 2.0)).into()
+}
+
+fn code_plate<'a>(look: Look, code: &str) -> Element<'a, Message> {
+    let words = column::with_capacity(2)
+        .push(text::title4(code.to_string()))
+        .push(quiet(
+            look,
+            tr("Ge aldrig koden till någon som ringer eller skriver.", "Never give the code to somebody who calls or writes."),
+        ))
+        .spacing(1)
+        .width(Length::Fill);
+    let copy =
+        act(look, Some("edit-copy-symbolic"), tr("Kopiera koden", "Copy the code"), true, Some(say(ReaderMessage::Copy(code.into()))));
+    let r = row::with_capacity(3).push(tinted("kuvert:shield", 18, look.accent_text)).push(words).push(copy).spacing(12);
+    let r = r.align_y(Vertical::Center);
+    container(r).padding([10, 14]).width(Length::Fill).class(look.plate(alpha(look.accent, 0.11), look.m + 2.0)).into()
 }
 
 fn chip<'a>(look: Look, ink: Color, icon: &'static str, words: String) -> Element<'a, Message> {

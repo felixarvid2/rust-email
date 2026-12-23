@@ -30,6 +30,8 @@ const SMTP_PATIENCE: Duration = Duration::from_secs(90);
 const PAGE: u32 = 300;
 /// Those that are larger wait until they are opened.
 const LARGE: u64 = 400_000;
+/// One that is told of is fetched first, if it is smaller than this.
+const SMALL: u64 = 300_000;
 const HUGE: u64 = 80_000_000;
 const AROUND: Duration = Duration::from_secs(5 * 60);
 
@@ -611,7 +613,7 @@ impl Reader {
             self.say(Event::Changed);
             changed = false;
             if role == Role::Inbox && self.known && !ids.is_empty() {
-                self.tell_of(&ids)?;
+                self.tell_of(c, &ids).await?;
             }
         }
         if changed {
@@ -620,8 +622,10 @@ impl Reader {
         Ok(())
     }
 
-    fn tell_of(&self, ids: &[i64]) -> Result<(), Fail> {
-        let mut v = vec![];
+    /// Those that are few are fetched at once, so that what they say, and a
+    /// code in them, can be told of too.
+    async fn tell_of(&self, c: &mut Conn, ids: &[i64]) -> Result<(), Fail> {
+        let (mut v, mut some) = (vec![], vec![]);
         for id in ids {
             if let Some(m) = self.store.message(*id)?
                 && !m.flags.seen
@@ -629,12 +633,19 @@ impl Reader {
                 && !m.head.from.is(&self.login.email)
             {
                 v.push(*id);
+                some.extend(m.uid.filter(|_| m.size < SMALL).map(|u| (*id, u)));
             }
         }
-        if !v.is_empty() {
-            self.say(Event::New(v));
+        if v.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let got = if v.len() <= 3 { self.fetch(c, &some).await } else { Ok(HashSet::new()) };
+        let any = got.as_ref().is_ok_and(|g| !g.is_empty());
+        self.say(Event::New(v));
+        if any {
+            self.say(Event::Changed);
+        }
+        got.map(|_| ())
     }
 
     async fn older(&mut self, c: &mut Conn, folder: i64) -> Result<(), Fail> {

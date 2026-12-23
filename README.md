@@ -49,6 +49,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Stavningskontroll på flera språk samtidigt, som inget skickar från datorn | Thunderbird, Apple Mail | |
 | Fetstil, listor och länkar syns medan du skriver, och allt går att ångra | Gmail, Outlook | Ctrl+B, Ctrl+I, Ctrl+Z |
 | Klistra in en skärmbild som bilaga, eller en länk på ett markerat ord | Gmail, Outlook | Ctrl+V |
+| Engångskoder syns i notisen, och kopieras med ett tryck i mejlet | Apple Mail, Gmail | |
 | Arkivera eller markera som läst direkt i notisen | Gmail på Android | |
 | Dra in filer i mejlet, eller spara ett mejl som fil | Thunderbird, Apple Mail | |
 | Högerklick för allt som går att göra, Skift och Ctrl för att markera flera | Thunderbird, Outlook, Apple Mail | |

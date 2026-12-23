@@ -6,6 +6,7 @@ pub mod address;
 pub mod agent;
 pub mod ask;
 pub mod calendar;
+pub mod codes;
 pub mod compose;
 pub mod config;
 pub mod engine;
