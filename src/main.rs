@@ -41,6 +41,17 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether there is one that has its name on the bus.
+fn is_running() -> bool {
+    let ask = async {
+        let c = zbus::Connection::session().await?;
+        let name = <App as cosmic::Application>::APP_ID.try_into()?;
+        zbus::Result::Ok(zbus::fdo::DBusProxy::new(&c).await?.name_has_owner(name).await?)
+    };
+    let r = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    r.is_ok_and(|r| r.block_on(ask).unwrap_or(false))
+}
+
 fn run() -> cosmic::iced::Result {
     let mut flags = Flags::default();
     for a in std::env::args().skip(1) {
@@ -61,6 +72,7 @@ fn run() -> cosmic::iced::Result {
             }
             "--background" => flags.hidden = true,
             // Heard by the one that runs; without one there is nothing to do
+            "--quit" if !is_running() => return Ok(()),
             "--quit" => (flags.hidden, flags.args) = (true, vec![app::QUIT.into()]),
             _ if a.to_lowercase().starts_with("mailto:") => flags.args = vec![a],
             _ if files::link(&a).is_some() => flags.args.extend(files::link(&a)),

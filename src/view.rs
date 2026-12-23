@@ -158,7 +158,7 @@ impl App {
     fn locked_view<'a>(&'a self, look: Look, e: &'a str) -> Element<'a, Message> {
         let c = column::with_capacity(4)
             .push(tinted("system-lock-screen-symbolic", 52, look.warn))
-            .push(text::title4(tr("Mejlen är låsta", "The mail is locked")))
+            .push(text::title4(tr("Mejlen gick inte att öppna", "The mail could not be opened")))
             .push(container(text::body(e).class(color(look.dim)).align_x(Horizontal::Center)).max_width(460.0))
             .push(act(look, Some("view-refresh-symbolic"), tr("Försök igen", "Try again"), true, Some(Message::TryAgain)))
             .spacing(14)

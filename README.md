@@ -144,6 +144,8 @@ kuvert --quit
 - **Inget lösenord.** Inloggningen sker i webbläsaren (OAuth 2 med PKCE), och
   nyckeln ligger i nyckelringen. Utan nyckelring sparas inget.
 - **Mejlen på disken är krypterade** (SQLCipher), med en nyckel i nyckelringen.
+- **Blir filen med mejlen skadad** lagar Kuvert den vid nästa start: mejlen hämtas
+  på nytt, och konton, utkast, mallar och grupper räddas ur den gamla.
 - **All trafik är krypterad**, och servrarnas certifikat kontrolleras.
 - **Ingen webbmotor.** HTML-mejl görs om till text, rubriker, listor och bilder
   som Kuvert ritar själv. Skript och formulär kan inte köras. *Visa som

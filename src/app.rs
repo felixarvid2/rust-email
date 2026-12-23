@@ -17,7 +17,7 @@ use kuvert_core::config::Config;
 use kuvert_core::engine::{Command, Event, State};
 use kuvert_core::message::{self, Auth, Category};
 use kuvert_core::query::Query;
-use kuvert_core::store::{self, Account, Counts, Filter, Folder, Op, Outgoing, Role, Row, Saved, View};
+use kuvert_core::store::{self, Account, Counts, Filter, Folder, Op, Opened, Outgoing, Role, Row, Saved, View};
 use kuvert_core::{codes, compose, mails, sv, tr, trust, when};
 
 use crate::cmd::Cmd;
@@ -94,7 +94,7 @@ pub struct Fresh {
 #[derive(Debug, Clone)]
 pub enum Message {
     Nothing,
-    Ready(Parcel<Post>, bool),
+    Ready(Parcel<Post>, Opened),
     Locked(String),
     TryAgain,
     Engine(Event),
@@ -972,7 +972,7 @@ impl App {
     pub fn handle(&mut self, m: Message) -> Task {
         match m {
             Message::Nothing => Task::none(),
-            Message::Ready(p, put_aside) => {
+            Message::Ready(p, opened) => {
                 let Some(post) = p.open() else { return Task::none() };
                 self.locked = None;
                 match post.store.accounts() {
@@ -987,14 +987,18 @@ impl App {
                 }
                 self.post = Some(post);
                 let t = self.refresh();
-                if put_aside {
-                    let words = tr(
+                let words = match opened {
+                    Opened::Whole => return t,
+                    Opened::Locked => tr(
                         "Mejlen på disken gick inte att läsa med nyckeln i nyckelringen. De har lagts åt sidan och hämtas på nytt.",
                         "The mail on disk could not be read with the key in the keyring. It has been put aside and is fetched again.",
-                    );
-                    return Task::batch([t, self.toast(words.into(), None, 15)]);
-                }
-                t
+                    ),
+                    Opened::Mended => tr(
+                        "Mejlen på disken var skadade och hämtas på nytt. Konton, utkast, mallar och grupper är kvar så långt de gick att läsa. Det du har snoozat ligger i inkorgen igen.",
+                        "The mail on disk was damaged and is fetched again. Accounts, drafts, templates and groups are kept as far as they could be read. What you snoozed is in the inbox again.",
+                    ),
+                };
+                Task::batch([t, self.toast(words.into(), None, 30)])
             }
             Message::Locked(e) => {
                 self.locked = Some(e);

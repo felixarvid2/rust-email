@@ -19,6 +19,8 @@ use crate::query::Query;
 use crate::trust::Known;
 use crate::{files, paper, secrets, tr, when};
 
+mod mend;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
     Inbox,
@@ -377,7 +379,27 @@ pub struct Store {
 type R<T> = Result<T, String>;
 
 fn e(e: rusqlite::Error) -> String {
+    if mend::heard(&e) {
+        return tr(
+            "Mejlen på disken är skadade. Avsluta Kuvert med Ctrl+Q och starta det igen, så lagas de.",
+            "The mail on disk is damaged. Quit Kuvert with Ctrl+Q and start it again to mend it.",
+        )
+        .into();
+    }
+    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        return tr("Disken är full. Frigör plats, så fortsätter Kuvert.", "The disk is full. Kuvert goes on when there is room.").into();
+    }
     format!("{}: {e}", tr("Databasen", "The database"))
+}
+
+/// How the file with the mail was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    Whole,
+    /// Not to be read with this key, and put aside.
+    Locked,
+    /// Damaged, and begun anew with what is only here.
+    Mended,
 }
 
 const TABLES: &str = "
@@ -555,24 +577,29 @@ fn json<T: Serialize>(v: &T) -> String {
 impl Store {
     /// Opens the file, or makes it. When it cannot be opened with the key it
     /// is put aside, and true comes back: the mail is still on the server.
-    pub fn open(path: &Path, key: &str) -> R<(Self, bool)> {
+    pub fn open(path: &Path, key: &str) -> R<(Self, Opened)> {
         if let Some(d) = path.parent() {
             crate::config::private_dir(d).map_err(|e| e.to_string())?;
         }
-        match Self::connect(path, key) {
-            Ok(s) => Ok((s, false)),
-            Err(_) if path.exists() && !Self::fits(path, key) => {
-                let aside = path.with_extension(format!("locked-{}", when::now()));
-                std::fs::rename(path, aside).map_err(|e| e.to_string())?;
-                for end in ["-wal", "-shm"] {
-                    let mut p = path.as_os_str().to_owned();
-                    p.push(end);
-                    let _ = std::fs::remove_file(p);
-                }
-                Ok((Self::connect(path, key)?, true))
+        let opened = if !path.exists() || Self::fits(path, key) {
+            let s = if mend::is_marked(path) { None } else { Some(Self::connect(path, key)) };
+            match s {
+                Some(Ok(s)) => (s, Opened::Whole),
+                Some(Err(e)) if !mend::was_heard() => return Err(e),
+                _ => (mend::mend(path, key)?, Opened::Mended),
             }
-            Err(e) => Err(e),
-        }
+        } else {
+            let aside = path.with_extension(format!("locked-{}", when::now()));
+            std::fs::rename(path, aside).map_err(|e| e.to_string())?;
+            for end in ["-wal", "-shm"] {
+                let mut p = path.as_os_str().to_owned();
+                p.push(end);
+                let _ = std::fs::remove_file(p);
+            }
+            (Self::connect(path, key)?, Opened::Locked)
+        };
+        mend::watch(path);
+        Ok(opened)
     }
 
     fn unlock(path: &Path, key: &str) -> rusqlite::Result<Connection> {
@@ -782,8 +809,6 @@ impl Store {
         Ok(old != 0)
     }
 
-    /// From this number and up, all that is in the folder is known. Below it
-    /// only what has been searched for. 0: nothing has been fetched yet.
     pub fn answered(&self, m: &Message) -> R<bool> {
         answered(&self.r(), m.thread, &m.head)
     }
@@ -808,6 +833,8 @@ impl Store {
         v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
+    /// From this number and up, all that is in the folder is known. Below it
+    /// only what has been searched for. 0: nothing has been fetched yet.
     pub fn floor(&self, folder: i64) -> R<u32> {
         self.r().query_row("SELECT floor FROM folders WHERE id = ?1", [folder], |r| r.get(0)).map_err(e)
     }
@@ -3036,12 +3063,66 @@ mod tests {
         let raw = std::fs::read(&p).unwrap();
         assert!(raw.len() > 4096 && !raw.starts_with(b"SQLite") && !raw.windows(12).any(|w| w == b"hemligadress"));
         let (s, aside) = Store::open(&p, &key).unwrap();
-        assert!(s.accounts().unwrap().len() == 1 && !aside);
+        assert!(s.accounts().unwrap().len() == 1 && aside == Opened::Whole);
         drop(s);
         // With another key nothing is lost, only put aside
         let (s, aside) = Store::open(&p, &"cd".repeat(32)).unwrap();
-        assert!(s.accounts().unwrap().is_empty() && aside);
+        assert!(s.accounts().unwrap().is_empty() && aside == Opened::Locked);
         assert!(std::fs::read_dir(p.parent().unwrap()).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("locked")));
+    }
+
+    #[test]
+    fn mended_when_it_is_damaged() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, key) = (d.path().join("mail.db"), "ab".repeat(32));
+        let (s, _) = Store::open(&p, &key).unwrap();
+        let a = s.add_account(Provider::Google, "jag@exempel.se", "Jag").unwrap();
+        s.change_account(&Account { signature: "Hälsningar".into(), ..s.accounts().unwrap().remove(0) }).unwrap();
+        let names = [("INBOX", Role::Inbox), ("Kvitton", Role::Other)].map(|(n, r)| (n.to_string(), n.to_string(), r));
+        s.set_folders(a, &names).unwrap();
+        let (inb, own) = (s.folder_of(a, Role::Inbox).unwrap().unwrap(), s.folder_of(a, Role::Other).unwrap().unwrap());
+        s.validity(inb, 7).unwrap();
+        let ids = s.arrived(inb, &(1..400).map(|i| arrived(i, "Bo <bo@b.se>", "Hej", &i.to_string(), "", "")).collect::<Vec<_>>()).unwrap();
+        s.set_body(ids[0], b"Subject: Hej\r\n\r\nfil").unwrap();
+        let source = s.name_of(ids[0]).unwrap();
+        s.save_draft(None, a, &Draft { body: "Mitt utkast".into(), source: source.clone(), ..Draft::default() }).unwrap();
+        let waits = Draft { to: "bo@b.se".into(), body: "skickas".into(), ..Draft::default() };
+        s.send(a, &waits, &waits.build(&Address::new("", "jag@exempel.se")).unwrap(), when::now() + 99_999).unwrap();
+        s.save_group("Familjen", &[Address::new("Bo", "bo@b.se")]).unwrap();
+        s.c().execute("INSERT INTO rules VALUES(?1, 'bo@b.se', ?2, 0)", [a, own]).unwrap();
+        s.c().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(s);
+        let good = std::fs::read(&p).unwrap();
+        let kept = |s: &Store| {
+            let count = |t: &str| s.c().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(["messages", "folders", "drafts", "outbox", "groups", "rules", "bodies"].map(count), [0, 2, 1, 1, 1, 1, 1]);
+            assert_eq!(s.accounts().unwrap()[0].signature, "Hälsningar");
+            assert!(s.body_named(&source).unwrap().is_some() && s.floor(inb).unwrap() == 0);
+            // And it goes on as before
+            s.arrived(inb, &[arrived(1, "Eva <eva@b.se>", "Hej", "1", "", "")]).unwrap();
+            assert_eq!(inbox(s).len(), 1);
+            assert!(s.save_draft(None, a, &Draft::default()).unwrap() > 1_000_000);
+        };
+        // It was seen while it was used
+        std::fs::write(p.with_extension("damaged-mark"), "").unwrap();
+        let (s, how) = Store::open(&p, &key).unwrap();
+        assert_eq!(how, Opened::Mended);
+        kept(&s);
+        drop(s);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1, "nothing is left behind");
+        assert_eq!(Store::open(&p, &key).unwrap().1, Opened::Whole);
+        // Wherever it is damaged it can be opened
+        let mut mended = 0;
+        for page in 1..good.len() / 4096 {
+            let mut bad = good.clone();
+            bad[page * 4096 + 100..page * 4096 + 120].fill(0x55);
+            std::fs::write(&p, &bad).unwrap();
+            let (s, how) = Store::open(&p, &key).unwrap();
+            assert_ne!(how, Opened::Locked, "{page}");
+            mended += usize::from(how == Opened::Mended);
+            s.save_group("Nya", &[]).ok();
+        }
+        assert!(mended > 0);
     }
 
     #[test]
@@ -3548,7 +3629,7 @@ mod tests {
         }
         for _ in 0..2 {
             let (s, aside) = Store::open(&p, &key).unwrap();
-            assert!(!aside);
+            assert_eq!(aside, Opened::Whole);
             let a = s.add_account(Provider::Google, "jag@exempel.se", "Jag").unwrap();
             s.save_draft(None, a, &Draft::default()).unwrap();
             s.save_group("x", &[]).unwrap();
@@ -3574,7 +3655,7 @@ mod tests {
             .unwrap();
         }
         let (s, aside) = Store::open(&p, &key).unwrap();
-        assert!(!aside && !s.name_files().unwrap(), "the letter has no files");
+        assert!(aside == Opened::Whole && !s.name_files().unwrap(), "the letter has no files");
         // The one that only looks has to write down what it has found
         let f = Filter { query: Query::parse("brev -elefant"), ..Filter::new(View::Everywhere) };
         assert!(s.list(&f).unwrap().is_empty());

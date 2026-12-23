@@ -11,7 +11,7 @@ use kuvert_core::engine::{Command, Engine, Event};
 use kuvert_core::oauth::LoggedIn;
 use kuvert_core::query::Query;
 use kuvert_core::secrets::Secrets;
-use kuvert_core::store::{Account, Store};
+use kuvert_core::store::{Account, Opened, Store};
 use kuvert_core::{files, paper, tr};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -87,7 +87,7 @@ impl Post {
 /// From the start of the program to its end.
 pub fn run() -> impl Stream<Item = Message> {
     cosmic::iced::stream::channel(200, async move |mut out: Sender<Message>| {
-        let (store, put_aside, secrets) = match open().await {
+        let (store, opened, secrets) = match open().await {
             Ok(v) => v,
             Err(e) => {
                 let _ = out.send(Message::Locked(e)).await;
@@ -114,7 +114,7 @@ pub fn run() -> impl Stream<Item = Message> {
         let (mut engine, mut events) = Engine::new(store.clone(), secrets);
         let (tx, mut jobs) = unbounded_channel();
         let (ended, searched) = watch::channel(0);
-        if out.send(Message::Ready(Parcel::new(Post { store, jobs: tx, searched }), put_aside)).await.is_err() {
+        if out.send(Message::Ready(Parcel::new(Post { store, jobs: tx, searched }), opened)).await.is_err() {
             return;
         }
         loop {
@@ -144,7 +144,7 @@ pub fn run() -> impl Stream<Item = Message> {
     })
 }
 
-async fn open() -> Result<(Store, bool, Secrets), String> {
+async fn open() -> Result<(Store, Opened, Secrets), String> {
     let secrets = Secrets::open().await?;
     let key = secrets.database_key().await?;
     let opened = tokio::task::spawn_blocking(move || {
@@ -153,7 +153,7 @@ async fn open() -> Result<(Store, bool, Secrets), String> {
         config::private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Store::open(&dir.join("mail.db"), &key).inspect(|s| files::sweep_pasted(|d| s.0.has_file(d)))
     });
-    let (store, put_aside) =
+    let (store, how) =
         opened.await.map_err(|_| tr("Mejlen på disken gick inte att öppna.", "The mail on disk could not be opened.").to_string())??;
-    Ok((store, put_aside, secrets))
+    Ok((store, how, secrets))
 }
