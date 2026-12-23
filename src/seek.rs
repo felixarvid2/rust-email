@@ -118,6 +118,11 @@ impl Operation<Option<f32>> for Where {
     }
 }
 
+/// Goes to the place on the page that is to be looked at, if it is there.
+pub fn to_hit() -> Task {
+    cosmic::iced::runtime::task::widget(Where::default()).map(|y| cosmic::Action::App(say(SeekMessage::At(y))))
+}
+
 impl App {
     pub fn seek_start(&mut self) -> Task {
         if self.seek.is_none() {
@@ -135,6 +140,11 @@ impl App {
     }
 
     pub fn seek_update(&mut self, m: SeekMessage) -> Task {
+        if let SeekMessage::At(y) = m {
+            let Some(y) = y else { return Task::none() };
+            let above = if self.seek.is_some() { 140.0 } else { 10.0 };
+            return cosmic::iced::widget::operation::scroll_to(page_id(), AbsoluteOffset { x: 0.0, y: (y - above).max(0.0) });
+        }
         let (Some(s), Some(c)) = (&mut self.seek, &mut self.open) else { return Task::none() };
         match m {
             SeekMessage::Input(t) => {
@@ -151,10 +161,7 @@ impl App {
                 }
                 s.at = (s.at + n).saturating_add_signed(by) % n;
             }
-            SeekMessage::At(y) => {
-                let Some(y) = y else { return Task::none() };
-                return cosmic::iced::widget::operation::scroll_to(page_id(), AbsoluteOffset { x: 0.0, y: (y - 140.0).max(0.0) });
-            }
+            SeekMessage::At(_) => return Task::none(),
             SeekMessage::Close => {
                 self.seek = None;
                 return crate::app::unfocus();
@@ -164,7 +171,7 @@ impl App {
         for l in c.letters.iter_mut().filter(|l| l.m.id == *id) {
             l.open = true;
         }
-        cosmic::iced::runtime::task::widget(Where::default()).map(|y| cosmic::Action::App(say(SeekMessage::At(y))))
+        to_hit()
     }
 
     /// The field, or nothing in its place.

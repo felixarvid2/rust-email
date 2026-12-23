@@ -229,6 +229,7 @@ impl App {
         if n.outbox > 0 || self.place == Place::Outbox {
             place(Place::Outbox, "go-up-symbolic", tr("Utkorgen", "Outbox"), n.outbox, true);
         }
+        place(Place::Files, "kuvert:clip", Cmd::Files.title(), 0, false);
         place(role(Role::Archive), "kuvert:archive", tr("Arkivet", "Archive"), 0, false);
         place(role(Role::Junk), "kuvert:spam", tr("Skräppost", "Spam"), 0, false);
         place(role(Role::Trash), "user-trash-symbolic", tr("Papperskorgen", "Trash"), 0, false);
@@ -350,6 +351,7 @@ impl App {
             Place::Mail(View::Everywhere) => tr("Allt", "Everything").into(),
             Place::Drafts => tr("Utkast", "Drafts").into(),
             Place::Outbox => tr("Utkorgen", "Outbox").into(),
+            Place::Files => Cmd::Files.title().into(),
         }
     }
 
@@ -367,7 +369,7 @@ impl App {
             if self.parted() && self.tab == Category::News {
                 r = r.push(icon_button(look, Cmd::Lists.icon(), Cmd::Lists.title().into(), false, Some(Message::Do(Cmd::Lists))));
             }
-            if !matches!(self.place, Place::Drafts | Place::Outbox) || self.find.is_some() {
+            if !matches!(self.place, Place::Drafts | Place::Outbox | Place::Files) || self.find.is_some() {
                 r = r.push(icon_button(
                     look,
                     "kuvert:mail",
@@ -398,10 +400,13 @@ impl App {
         }
         if let Some(f) = &self.find {
             head = head.push(self.find_note(look, f));
+        } else if self.place == Place::Files {
+            head = head.push(self.files_head(look));
         }
         let body: Element<'_, Message> = match self.place {
             Place::Drafts if self.find.is_none() => self.saved_list(look),
             Place::Outbox if self.find.is_none() => self.outbox_list(look),
+            Place::Files if self.find.is_none() && !self.files.all.is_empty() => self.files_list(look),
             _ if self.rows.is_empty() => self.empty(look),
             _ => self.mail_list(look),
         };
@@ -492,6 +497,11 @@ impl App {
             }
             c = c.push(self.line_of(look, r));
         }
+        self.rolling(c.into())
+    }
+
+    /// The list, that tells how far down it is.
+    pub fn rolling<'a>(&self, c: Element<'a, Message>) -> Element<'a, Message> {
         scroll(c)
             .id(list_id())
             .on_scroll(|v| Message::Scrolled(v.absolute_offset().y, v.bounds().height, v.content_bounds().height))

@@ -48,6 +48,15 @@ pub fn opens(name: &str) -> bool {
     ENDS.contains(&ending(name).as_str())
 }
 
+/// Something to read or write in.
+pub fn document(name: &str) -> bool {
+    const ENDS: [&str; 20] = [
+        "pdf", "txt", "md", "csv", "tsv", "odt", "ods", "odp", "odg", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "pages",
+        "numbers", "key",
+    ];
+    ENDS.contains(&ending(name).as_str())
+}
+
 /// Programs, and files that can start one.
 pub fn risky(name: &str) -> bool {
     const ENDS: [&str; 88] = [

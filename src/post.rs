@@ -94,6 +94,13 @@ pub fn run() -> impl Stream<Item = Message> {
                 return;
             }
         };
+        // What an older version did not write down
+        let older = store.clone();
+        std::thread::spawn(move || {
+            while matches!(older.name_files(), Ok(true)) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
         let (mut engine, mut events) = Engine::new(store.clone(), secrets);
         let (tx, mut jobs) = unbounded_channel();
         let (ended, searched) = watch::channel(0);

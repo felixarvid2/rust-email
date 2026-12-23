@@ -86,6 +86,24 @@ impl std::fmt::Debug for Picture {
 /// Read by safe code, with a limit: a small file can be a picture that would
 /// fill the memory.
 pub fn decode(data: &[u8]) -> Option<Picture> {
+    let mut i = whole(data)?;
+    if i.width() > MAX_SIDE || i.height() > MAX_SIDE * 3 {
+        i = i.resize(MAX_SIDE, MAX_SIDE * 3, image::imageops::FilterType::Triangle);
+    }
+    let i = i.into_rgba8();
+    (i.width() > 3 || i.height() > 3).then(|| Picture { width: i.width(), height: i.height(), rgba: i.into_raw() })
+}
+
+/// The middle of a picture, as a small square.
+pub fn thumb(data: &[u8], side: u32) -> Option<Picture> {
+    let i = whole(data)?;
+    let least = i.width().min(i.height());
+    let i = i.crop_imm((i.width() - least) / 2, (i.height() - least) / 2, least, least);
+    let i = i.thumbnail_exact(side, side).into_rgba8();
+    Some(Picture { width: side, height: side, rgba: i.into_raw() })
+}
+
+fn whole(data: &[u8]) -> Option<image::DynamicImage> {
     let mut r = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
     let mut l = image::Limits::default();
     l.max_image_width = Some(12_000);
@@ -99,11 +117,7 @@ pub fn decode(data: &[u8]) -> Option<Picture> {
     if let Some(o) = turned {
         i.apply_orientation(o);
     }
-    if i.width() > MAX_SIDE || i.height() > MAX_SIDE * 3 {
-        i = i.resize(MAX_SIDE, MAX_SIDE * 3, image::imageops::FilterType::Triangle);
-    }
-    let i = i.into_rgba8();
-    (i.width() > 3 || i.height() > 3).then(|| Picture { width: i.width(), height: i.height(), rgba: i.into_raw() })
+    Some(i)
 }
 
 /// All the pictures in a letter that can be had, by their addresses.
@@ -177,6 +191,7 @@ mod tests {
         jpeg.splice(2..2, part);
         let p = decode(&jpeg).unwrap();
         assert_eq!((p.width, p.height), (20, 40));
+        assert_eq!(thumb(&jpeg, 8).unwrap().rgba.len(), 8 * 8 * 4);
     }
 
     #[test]

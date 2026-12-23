@@ -22,6 +22,7 @@ use kuvert_core::{compose, mails, sv, tr, when};
 
 use crate::cmd::Cmd;
 use crate::dialogs::{Always, Dialog, DialogMessage};
+use crate::filed::FilesMessage;
 use crate::login::{LoginMessage, LoginPage};
 use crate::palette::{Palette, PaletteMessage};
 use crate::panel::{Panel, PanelMessage};
@@ -66,6 +67,8 @@ pub enum Place {
     Mail(View),
     Drafts,
     Outbox,
+    /// All the files that came with the mail.
+    Files,
 }
 
 pub const INBOX: Place = Place::Mail(View::Role(Role::Inbox));
@@ -81,6 +84,7 @@ pub struct Fresh {
     saved: Vec<Saved>,
     outbox: Vec<Outgoing>,
     searches: Vec<store::Template>,
+    files: Vec<store::Filed>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +130,7 @@ pub enum Message {
     /// For what was written then.
     FindPeople(String, Vec<kuvert_core::address::Address>),
     Seek(SeekMessage),
+    Files(FilesMessage),
     /// Goes on with the draft that was left.
     Resume,
     Unpark,
@@ -277,6 +282,7 @@ pub struct App {
     pub find: Option<Find>,
     pub searches: Vec<store::Template>,
     pub seek: Option<Seek>,
+    pub files: crate::filed::Page,
     pub chosen: HashSet<i64>,
     dragged: Vec<i64>,
     pub over: Option<Spot>,
@@ -401,6 +407,7 @@ impl Application for App {
             find: None,
             searches: vec![],
             seek: None,
+            files: crate::filed::Page::default(),
             speller: None,
             chosen: HashSet::new(),
             held: keyboard::Modifiers::empty(),
@@ -599,6 +606,7 @@ impl App {
         self.refreshing = true;
         let (store, filter, turn) = (post.store.clone(), self.filter(), self.turn);
         let (place, looking) = (self.place, self.find.is_some());
+        let (sort, words) = (self.files.sort, self.files.words.clone());
         let read = move || {
             let mut f = Fresh {
                 turn,
@@ -612,6 +620,7 @@ impl App {
             match place {
                 Place::Drafts if !looking => f.saved = store.drafts()?,
                 Place::Outbox if !looking => {}
+                Place::Files if !looking => f.files = store.files(filter.account, sort, &words, filter.limit)?,
                 _ => f.rows = store.list(&filter)?,
             }
             Ok(Arc::new(f))
@@ -620,7 +629,7 @@ impl App {
     }
 
     /// Something else is to be shown in the list.
-    fn turn_page(&mut self) -> Task {
+    pub fn turn_page(&mut self) -> Task {
         self.turn += 1;
         self.limit = PAGE;
         self.loaded = false;
@@ -651,7 +660,8 @@ impl App {
         (self.accounts, self.folders, self.counts, self.outbox) = (f.accounts, f.folders, f.counts, f.outbox);
         self.searches = f.searches;
         if f.turn == self.turn {
-            (self.rows, self.saved, self.loaded) = (f.rows, f.saved, true);
+            (self.rows, self.saved, self.files.all, self.loaded) = (f.rows, f.saved, f.files, true);
+            tasks.push(self.small_pictures());
             self.chosen.retain(|t| self.rows.iter().any(|r| r.thread == *t));
             self.menu.take_if(|m| matches!(m, Menu::Row(t) if !self.rows.iter().any(|r| r.thread == *t)));
         }
@@ -796,6 +806,15 @@ impl App {
         }
         self.open = None;
         saved
+    }
+
+    /// A conversation, and in it one letter.
+    pub fn open_letter(&mut self, thread: i64, letter: i64) -> Task {
+        let t = self.open_thread(thread);
+        if let Some(c) = &mut self.open {
+            c.look_at(letter);
+        }
+        Task::batch([t, crate::seek::to_hit()])
     }
 
     pub fn open_thread(&mut self, thread: i64) -> Task {
@@ -1000,11 +1019,12 @@ impl App {
             Message::Scrolled(y, seen, all) => {
                 self.scrolled = (y, seen, all);
                 // Near the end, and there may be more
-                if self.rows.len() >= self.limit && all - y - seen < 600.0 {
+                let n = self.rows.len().max(self.files.all.len());
+                if n >= self.limit && all - y - seen < 600.0 {
                     self.limit += PAGE;
                     return self.refresh();
                 }
-                if self.rows.len() < self.limit && all - y - seen < 40.0 && self.find.is_none() {
+                if n < self.limit && all - y - seen < 40.0 && self.find.is_none() {
                     self.fetch_older();
                 }
                 Task::none()
@@ -1079,6 +1099,7 @@ impl App {
                 Task::none()
             }
             Message::Seek(m) => self.seek_update(m),
+            Message::Files(m) => self.files_update(m),
             Message::KeepSearch => {
                 let Some(f) = &self.find else { return Task::none() };
                 let name = f.text.trim().chars().take(40).collect();
@@ -1576,6 +1597,7 @@ impl App {
         self.cursor = None;
         self.only_unread = false;
         self.panel.moved_on();
+        self.files.all_again();
         if let (Some(post), Place::Mail(v)) = (&self.post, p) {
             for f in &self.folders {
                 if matches!(v, View::Folder(id) if id == f.id) || matches!(v, View::Role(r) if r == f.role && r != Role::Inbox) {
@@ -1869,6 +1891,7 @@ impl App {
             Cmd::Snoozed => self.go(Place::Mail(View::Snoozed)),
             Cmd::Sent => self.go(role(Role::Sent)),
             Cmd::Drafts => self.go(Place::Drafts),
+            Cmd::Files => self.go(Place::Files),
             Cmd::Archived => self.go(role(Role::Archive)),
             Cmd::Spammed => self.go(role(Role::Junk)),
             Cmd::Trash => self.go(role(Role::Trash)),

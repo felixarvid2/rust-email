@@ -4,6 +4,7 @@ mod app;
 mod art;
 mod cmd;
 mod dialogs;
+mod filed;
 mod history;
 mod icons;
 mod login;

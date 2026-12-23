@@ -43,11 +43,20 @@ pub fn page_id() -> Id {
 pub struct Conversation {
     pub thread: i64,
     pub letters: Vec<Letter>,
+    /// One that is to be shown, though it is not the last.
+    at: Option<i64>,
 }
 
 impl Conversation {
     pub fn new(thread: i64) -> Self {
-        Self { thread, letters: vec![] }
+        Self { thread, letters: vec![], at: None }
+    }
+
+    pub fn look_at(&mut self, letter: i64) {
+        self.at = Some(letter);
+        if let Some(l) = self.letter(letter) {
+            l.open = true;
+        }
     }
 
     /// The last one that somebody else has written, or the last one.
@@ -131,6 +140,7 @@ pub enum ReaderMessage {
     Link(String, String),
     /// A picture, large.
     Look(i64, usize),
+    Looked(i64, usize, String, Option<Picture>),
     OpenFile(i64, usize),
     SaveFile(i64, usize),
     SaveAll(i64),
@@ -242,6 +252,7 @@ impl App {
         };
         let Some(c) = self.open.as_mut().filter(|c| c.thread == thread) else { return Task::none() };
         let first = c.letters.is_empty();
+        let at = c.at;
         let mut old: HashMap<i64, Letter> = std::mem::take(&mut c.letters).into_iter().map(|l| (l.m.id, l)).collect();
         let last = all.last().map(|l| l.m.id);
         let mut unread = vec![];
@@ -250,7 +261,7 @@ impl App {
                 unread.push(l.m.id);
             }
             let mut n = old.remove(&l.m.id).unwrap_or_else(|| Letter {
-                open: Some(l.m.id) == last || !l.m.flags.seen,
+                open: Some(l.m.id) == last || !l.m.flags.seen || Some(l.m.id) == c.at,
                 m: l.m.clone(),
                 read: None,
                 trouble: None,
@@ -270,6 +281,9 @@ impl App {
         self.seek_again();
         let Some(c) = &mut self.open else { return Task::none() };
         let mut tasks = vec![];
+        if first && at.is_some() {
+            tasks.push(crate::seek::to_hit());
+        }
         if !unread.is_empty()
             && let Some(post) = self.post.clone()
         {
@@ -368,15 +382,17 @@ impl App {
             }
             ReaderMessage::Link(href, words) => self.follow(&href, &words),
             ReaderMessage::Look(id, i) => {
-                let Some((_, Some(r))) = find(self, id) else { return Task::none() };
-                match (r.files.get(&i), r.body.attachments.iter().find(|a| a.index == i)) {
-                    (Some(p), Some(a)) => self.ask(Dialog::Picture(id, i, a.name.clone(), p.clone())),
-                    _ => Task::none(),
+                let Some(a) = self.file(id, i) else { return Task::none() };
+                if let Some(p) = find(self, id).and_then(|(_, r)| r?.files.get(&i).cloned()) {
+                    return self.ask(Dialog::Picture(id, i, a.name, p));
                 }
+                let make = move || file_of(&post.store, id, i).ok().and_then(|d| remote::decode(&d)).map(Picture::from);
+                blocking(make, move |p| say(ReaderMessage::Looked(id, i, a.name, p)))
             }
+            ReaderMessage::Looked(id, i, name, Some(p)) => self.ask(Dialog::Picture(id, i, name, p)),
+            ReaderMessage::Looked(id, i, _, None) => self.reader_update(ReaderMessage::OpenFile(id, i)),
             ReaderMessage::OpenFile(id, i) => {
-                let Some((_, Some(r))) = find(self, id) else { return Task::none() };
-                let Some(a) = r.body.attachments.iter().find(|a| a.index == i).cloned() else { return Task::none() };
+                let Some(a) = self.file(id, i) else { return Task::none() };
                 if !files::opens(&a.name) {
                     return self.ask(Dialog::RiskyFile(id, i, files::safe_name(&a.name)));
                 }
@@ -388,8 +404,11 @@ impl App {
                     |r| say(ReaderMessage::Saved(r)),
                 )
             }
-            ReaderMessage::SaveFile(id, i) => self.save_files(id, move |a| a.index == i),
-            ReaderMessage::SaveAll(id) => self.save_files(id, |a| !a.inline),
+            ReaderMessage::SaveFile(id, i) => self.save_files(id, self.file(id, i).into_iter().collect()),
+            ReaderMessage::SaveAll(id) => {
+                let Some((_, Some(r))) = find(self, id) else { return Task::none() };
+                self.save_files(id, r.body.attachments.iter().filter(|a| !a.inline).cloned().collect())
+            }
             ReaderMessage::Saved(Ok(s)) => {
                 if s.is_empty() {
                     return Task::none();
@@ -560,11 +579,16 @@ impl App {
         self.ask(Dialog::Link(to.into(), doubts, suspect))
     }
 
-    fn save_files(&mut self, id: i64, which: impl Fn(&Attachment) -> bool) -> Task {
-        let Some(post) = self.post.clone() else { return Task::none() };
+    /// One of the files of a letter that is open, or in the list of all.
+    fn file(&self, id: i64, i: usize) -> Option<Attachment> {
         let letter = self.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id));
-        let Some(r) = letter.and_then(|l| l.read.clone()) else { return Task::none() };
-        let all: Vec<Attachment> = r.body.attachments.iter().filter(|a| which(a)).cloned().collect();
+        let here = letter.and_then(|l| l.read.as_ref()?.body.attachments.iter().find(|a| a.index == i));
+        let listed = || self.files.all.iter().filter(|f| f.message == id).filter_map(|f| f.file.as_ref()).find(|a| a.index == i);
+        here.or_else(listed).cloned()
+    }
+
+    fn save_files(&self, id: i64, all: Vec<Attachment>) -> Task {
+        let Some(post) = self.post.clone() else { return Task::none() };
         blocking(
             move || {
                 let mut last = std::path::PathBuf::new();
@@ -602,7 +626,9 @@ impl App {
         }
         let mut all = column::with_capacity(c.letters.len() + 1).push(container(top).padding([8, 6, 4, 6])).spacing(10).width(Length::Fill);
         for (i, l) in c.letters.iter().enumerate() {
-            all = all.push(if l.open { self.letter(look, l, i + 1 == c.letters.len()) } else { closed(look, l) });
+            let e = if l.open { self.letter(look, l, i + 1 == c.letters.len()) } else { closed(look, l) };
+            let here = c.at == Some(l.m.id) && self.seek.is_none();
+            all = all.push(if here { container(e).id(crate::seek::hit_id()).into() } else { e });
         }
         let page =
             container(container(all).max_width(LINE + 80.0)).padding([4, 18, 24, 18]).align_x(Horizontal::Center).width(Length::Fill);
@@ -1123,7 +1149,7 @@ fn answers<'a>(look: Look, l: &'a Letter, own: &[String]) -> Element<'a, Message
     r.push(b(Cmd::Forward, compose::Kind::Forward)).into()
 }
 
-fn file_icon(a: &Attachment) -> &'static str {
+pub fn file_icon(a: &Attachment) -> &'static str {
     match a.mime.split('/').next().unwrap_or_default() {
         _ if files::risky(&a.name) => "dialog-warning-symbolic",
         "image" => "folder-pictures-symbolic",

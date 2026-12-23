@@ -13,11 +13,11 @@ use sha2::{Digest, Sha256};
 
 use crate::address::{Address, write_list};
 use crate::compose::{Built, Draft};
-use crate::message::{self, Category, Head};
+use crate::message::{self, Attachment, Category, Head};
 use crate::provider::Provider;
 use crate::query::Query;
 use crate::trust::Known;
-use crate::{secrets, tr, when};
+use crate::{files, secrets, tr, when};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
@@ -151,6 +151,42 @@ pub struct Message {
 }
 
 /// A conversation in the list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Filed {
+    pub message: i64,
+    pub thread: i64,
+    pub date: i64,
+    /// Whom it is from, or to when the user has sent it.
+    pub who: Address,
+    pub sent: bool,
+    pub subject: String,
+    /// None when the message is too large to have been fetched.
+    pub file: Option<Attachment>,
+}
+
+/// Kinds of files, by what they are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    All,
+    Pictures,
+    Documents,
+    Others,
+}
+
+impl Sort {
+    fn of(a: &Attachment) -> Self {
+        let mime = a.mime.as_str();
+        if mime.starts_with("image/") {
+            Self::Pictures
+        } else if mime.starts_with("text/") || files::document(&a.name) {
+            Self::Documents
+        } else {
+            Self::Others
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub thread: i64,
@@ -377,14 +413,28 @@ PRAGMA user_version = 2;
 
 /// `due`: when a draft goes to the server, if it is not there as it is.
 /// `trying`: the id that it was last on its way there with. `there`: it has
-/// been seen among the drafts of the server.
+/// been seen among the drafts of the server. `unnamed`: messages that came
+/// before the names of their files were written down.
 const THIRD: &str = "
 ALTER TABLE drafts ADD COLUMN due INTEGER;
 ALTER TABLE drafts ADD COLUMN trying TEXT NOT NULL DEFAULT '';
 ALTER TABLE drafts ADD COLUMN there INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL UNIQUE);
+CREATE TABLE attachments(hash TEXT NOT NULL, place INTEGER NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(hash, place)) WITHOUT ROWID;
+CREATE TABLE unnamed AS SELECT DISTINCT hash FROM messages WHERE files = 1 AND worded = 1;
+CREATE INDEX filed ON messages(date) WHERE files = 1;
+CREATE TRIGGER forget AFTER DELETE ON bodies BEGIN DELETE FROM attachments WHERE hash = old.hash; END;
 PRAGMA user_version = 3;
 ";
+
+/// Seals and invitations, that are not files to the one who reads.
+const NO_FILES: [&str; 5] = [
+    "application/pkcs7-signature",
+    "application/x-pkcs7-signature",
+    "application/pgp-signature",
+    "application/pgp-encrypted",
+    "text/calendar",
+];
 
 /// Words that belong to no message any more.
 /// Drafts have files from messages, that are to be found also when the server
@@ -956,6 +1006,7 @@ impl Store {
         };
         t.execute("INSERT OR REPLACE INTO bodies(hash, raw) VALUES(?1, ?2)", params![hash, raw]).map_err(e)?;
         t.execute("UPDATE messages SET preview = ?2, files = ?3, worded = 1 WHERE hash = ?1", params![hash, preview, files]).map_err(e)?;
+        keep_names(&t, &hash, &body.attachments)?;
         let same: Vec<(i64, String)> = {
             let mut q = t.prepare("SELECT id, head FROM messages WHERE hash = ?1").map_err(e)?;
             let v = q.query_map([&hash], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
@@ -965,6 +1016,87 @@ impl Store {
             index(&t, id, &serde_json::from_str(&head).unwrap_or_default(), &words)?;
         }
         t.commit().map_err(e)
+    }
+
+    /// Writes down the files of some messages that came before that was done.
+    /// False when there are none left.
+    pub fn name_files(&self) -> R<bool> {
+        let some: Vec<String> = {
+            let c = self.r();
+            let mut q = c.prepare("SELECT hash FROM unnamed LIMIT 20").map_err(e)?;
+            q.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?
+        };
+        let mut all = vec![];
+        for hash in &some {
+            let raw = self.body_named(hash)?;
+            all.push((hash, raw.map(|r| message::body(&r).attachments).unwrap_or_default()));
+        }
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        for (hash, v) in all {
+            keep_names(&t, hash, &v)?;
+            t.execute("DELETE FROM unnamed WHERE hash = ?1", [hash]).map_err(e)?;
+        }
+        t.commit().map_err(e)?;
+        Ok(!some.is_empty())
+    }
+
+    /// The files in all the mail, the newest first. `words` are looked for in
+    /// their names, and in who sent them.
+    pub fn files(&self, account: Option<i64>, sort: Sort, words: &str, most: usize) -> R<Vec<Filed>> {
+        let c = self.r();
+        let mut q = c
+            .prepare(
+                "SELECT m.id, m.thread, m.date, m.head, f.role, m.hash, a.place, a.name, a.mime, a.size FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN attachments a ON a.hash = m.hash WHERE m.files = 1 AND f.role NOT IN (3, 4, 5) AND (?1 IS NULL OR m.account = ?1) ORDER BY m.date DESC, m.hash, a.place",
+            )
+            .map_err(e)?;
+        let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
+        let (mut v, mut seen) = (vec![], HashSet::new());
+        let mut rows = q.query([account]).map_err(e)?;
+        while let Some(r) = rows.next().map_err(e)? {
+            let place: Option<i64> = r.get(6).map_err(e)?;
+            if !seen.insert((r.get::<_, String>(5).map_err(e)?, place)) {
+                continue;
+            }
+            let file = match place {
+                Some(n) => Some(Attachment {
+                    index: usize::try_from(n).unwrap_or_default(),
+                    name: r.get(7).map_err(e)?,
+                    mime: r.get(8).map_err(e)?,
+                    size: r.get::<_, i64>(9).map_err(e)?.unsigned_abs(),
+                    inline: false,
+                }),
+                None => None,
+            };
+            if file.as_ref().is_some_and(|a| NO_FILES.contains(&a.mime.as_str()))
+                || sort != Sort::All && file.as_ref().map(Sort::of) != Some(sort)
+            {
+                continue;
+            }
+            let head: Head = serde_json::from_str(&r.get::<_, String>(3).map_err(e)?).unwrap_or_default();
+            let sent = r.get::<_, i64>(4).map_err(e)? == 1;
+            let who = if sent { head.to.first().cloned().unwrap_or_default() } else { head.from.clone() };
+            if !words.is_empty() {
+                let name = file.as_ref().map_or("", |a| a.name.as_str());
+                let all = format!("{name} {} {} {}", who.name, who.email, head.subject).to_lowercase();
+                if !words.iter().all(|w| all.contains(w)) {
+                    continue;
+                }
+            }
+            v.push(Filed {
+                message: r.get(0).map_err(e)?,
+                thread: r.get(1).map_err(e)?,
+                date: r.get(2).map_err(e)?,
+                who,
+                sent,
+                subject: head.title().to_string(),
+                file,
+            });
+            if v.len() == most {
+                break;
+            }
+        }
+        Ok(v)
     }
 
     pub fn body(&self, message: i64) -> R<Option<Vec<u8>>> {
@@ -2100,6 +2232,18 @@ fn let_go(t: &Connection, hash: &str) -> R<()> {
     Ok(())
 }
 
+fn keep_names(t: &Connection, hash: &str, all: &[Attachment]) -> R<()> {
+    t.execute("DELETE FROM attachments WHERE hash = ?1", [hash]).map_err(e)?;
+    for a in all.iter().filter(|a| !a.inline) {
+        t.execute(
+            "INSERT INTO attachments(hash, place, name, mime, size) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![hash, a.index as i64, a.name, a.mime.to_lowercase(), a.size as i64],
+        )
+        .map_err(e)?;
+    }
+    Ok(())
+}
+
 fn index(t: &Connection, id: i64, h: &Head, words: &str) -> R<()> {
     let people = |v: &[Address]| v.iter().map(|a| format!("{} {}", a.name, a.email)).collect::<Vec<_>>().join(" ");
     let to: Vec<Address> = h.to.iter().chain(&h.cc).cloned().collect();
@@ -2239,6 +2383,54 @@ mod tests {
         assert_eq!(of(&["resa", "biljett"], 2), ["h", "b"], "some of each");
         assert_eq!(of(&["i:papperskorgen biljett"], 5), ["old"]);
         assert!(of(&["", "finns-inte"], 5).is_empty());
+    }
+
+    #[test]
+    fn files_of_all_the_mail() {
+        let (s, a, [inbox, sent, all, trash]) = store();
+        let mixed = "Content-Type: multipart/mixed; boundary=x\r\n";
+        let get = |uid: u32, who: &str| arrived(uid, who, &format!("nr {uid}"), &uid.to_string(), "", mixed);
+        s.arrived(inbox, &[get(1, "Bo <bo@b.se>"), get(2, "Eva Berg <eva@b.se>"), get(3, "Eva Berg <eva@b.se>")]).unwrap();
+        // The same at Gmail, one that is thrown away, and one that is sent
+        s.arrived(all, &[get(1, "Bo <bo@b.se>")]).unwrap();
+        s.arrived(trash, &[get(9, "Bo <bo@b.se>")]).unwrap();
+        s.arrived(sent, &[get(4, "jag@exempel.se")]).unwrap();
+        let part = |mime: &str, name: &str| {
+            format!("--x\r\nContent-Type: {mime}\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\nabc\r\n")
+        };
+        let raw = |parts: &[String]| format!("{mixed}\r\n--x\r\nContent-Type: text/plain\r\n\r\nHej\r\n{}--x--\r\n", parts.concat());
+        let ids: Vec<(i64, u32)> = s.wordless(a, 999, 9).unwrap().into_iter().map(|m| (m.0, m.2)).collect();
+        for (id, uid) in ids {
+            let parts = match uid {
+                1 => {
+                    vec![part("application/pdf", "Faktura.pdf"), part("image/png", "bild.png"), part("application/pgp-signature", "s.asc")]
+                }
+                2 => vec![part("application/octet-stream", "Ägarlista.XLSX"), part("application/zip", "allt.zip")],
+                4 => vec![part("text/plain", "skickad.txt")],
+                // Too large to be fetched
+                _ => continue,
+            };
+            s.set_body(id, raw(&parts).as_bytes()).unwrap();
+        }
+        let of = |sort, words: &str, most| -> Vec<String> {
+            let v = s.files(Some(a), sort, words, most).unwrap();
+            v.into_iter().map(|f| f.file.map_or_else(|| format!("({})", f.subject), |a| a.name)).collect()
+        };
+        assert_eq!(of(Sort::All, "", 9), ["skickad.txt", "(nr 3)", "Ägarlista.XLSX", "allt.zip", "Faktura.pdf", "bild.png"]);
+        assert_eq!(of(Sort::All, "", 2), ["skickad.txt", "(nr 3)"]);
+        assert_eq!(of(Sort::Pictures, "", 9), ["bild.png"]);
+        assert_eq!(of(Sort::Documents, "", 9), ["skickad.txt", "Ägarlista.XLSX", "Faktura.pdf"]);
+        assert_eq!(of(Sort::Others, "", 9), ["allt.zip"]);
+        assert_eq!(of(Sort::All, "äGAR eva", 9), ["Ägarlista.XLSX"]);
+        let v = s.files(None, Sort::All, "faktura", 9).unwrap();
+        assert_eq!((v.len(), v[0].who.email.as_str(), v[0].sent), (1, "bo@b.se", false));
+        assert!(s.files(None, Sort::All, "skickad", 9).unwrap()[0].sent && s.files(Some(a + 1), Sort::All, "", 9).unwrap().is_empty());
+        // As it is after an older version
+        s.c().execute_batch("INSERT INTO unnamed SELECT DISTINCT hash FROM attachments; DELETE FROM attachments;").unwrap();
+        assert!(s.name_files().unwrap() && !s.name_files().unwrap());
+        assert_eq!(of(Sort::All, "", 9).len(), 6);
+        s.remove_account(a).unwrap();
+        assert_eq!(s.c().query_row("SELECT count(*) FROM attachments", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]
@@ -2744,7 +2936,8 @@ mod tests {
             .unwrap();
         }
         let (s, aside) = Store::open(&p, &key).unwrap();
-        assert!(!aside && inbox(&s).len() == 1 && s.wordless(1, 99, 9).unwrap().is_empty());
+        assert!(!aside && !s.name_files().unwrap(), "the letter has no files");
+        assert!(inbox(&s).len() == 1 && s.wordless(1, 99, 9).unwrap().is_empty());
         assert!(matches!(s.waiting(1, 5).unwrap()[0].op, Op::Move { validity: 0, .. }));
         // New ones begin after all that there was
         assert!(s.save_draft(None, 1, &Draft::default()).unwrap() > 50);

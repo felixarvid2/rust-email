@@ -54,6 +54,7 @@ pub enum Cmd {
     Snoozed,
     Sent,
     Drafts,
+    Files,
     Archived,
     Spammed,
     Trash,
@@ -64,7 +65,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 55] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -112,6 +113,7 @@ impl Cmd {
         Self::Snoozed,
         Self::Sent,
         Self::Drafts,
+        Self::Files,
         Self::Archived,
         Self::Spammed,
         Self::Trash,
@@ -169,6 +171,7 @@ impl Cmd {
             Self::Snoozed => tr("Snoozat", "Snoozed"),
             Self::Sent => tr("Skickat", "Sent"),
             Self::Drafts => tr("Utkast", "Drafts"),
+            Self::Files => tr("Bilagor", "Attachments"),
             Self::Archived => tr("Arkivet", "Archive"),
             Self::Spammed => tr("Skräpposten", "Spam"),
             Self::Trash => tr("Papperskorgen", "Trash"),
@@ -231,6 +234,7 @@ impl Cmd {
             Self::UsualSize => "kuvert:usual",
             Self::Sent => "kuvert:sent",
             Self::Drafts => "edit-symbolic",
+            Self::Files => "kuvert:clip",
             Self::Login => "list-add-symbolic",
             Self::Lists => "kuvert:lists",
             Self::Settings => "emblem-system-symbolic",
@@ -276,6 +280,7 @@ impl Cmd {
             Self::Snoozed => ("Ctrl+3", "g b"),
             Self::Sent => ("Ctrl+4", "g t"),
             Self::Drafts => ("Ctrl+5", "g d"),
+            Self::Files => ("Ctrl+7", "g f"),
             Self::Archived => ("Ctrl+6", "g a"),
             Self::Settings => ("Ctrl+,", ""),
             Self::Keys => ("F1", "?"),
@@ -332,6 +337,7 @@ impl Cmd {
             ("4", _) => Self::Sent,
             ("5", _) => Self::Drafts,
             ("6", _) => Self::Archived,
+            ("7", _) => Self::Files,
             (",", _) => Self::Settings,
             ("q", _) => Self::Quit,
             _ => return None,
