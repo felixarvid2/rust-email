@@ -585,7 +585,7 @@ impl Store {
         let opened = if !path.exists() || Self::fits(path, key) {
             let s = if mend::is_marked(path) { None } else { Some(Self::connect(path, key)) };
             match s {
-                Some(Ok(s)) => (s, Opened::Whole),
+                Some(Ok(s)) if s.can_begin() => (s, Opened::Whole),
                 Some(Err(e)) if !mend::was_heard() => return Err(e),
                 _ => (mend::mend(path, key)?, Opened::Mended),
             }
@@ -602,6 +602,14 @@ impl Store {
         };
         mend::watch(path);
         Ok(opened)
+    }
+
+    /// What is shown first is read once, so that a damage there is mended at
+    /// once. It takes no more time, as it is at hand when it is asked for.
+    fn can_begin(&self) -> bool {
+        mend::was_heard();
+        let _ = (self.accounts(), self.folders(), self.drafts(), self.list(&Filter::new(View::Role(Role::Inbox))));
+        !mend::was_heard()
     }
 
     fn unlock(path: &Path, key: &str) -> rusqlite::Result<Connection> {
@@ -3223,6 +3231,18 @@ mod tests {
             for _ in 0..2 {
                 let (s, _) = Store::open(&p, &key).unwrap();
                 assert_eq!(has(&s), [1, 1, 1, 1], "{step}");
+            }
+            // And one that nobody has marked, with a damage in what is read first
+            if step == 1 {
+                let page = {
+                    let (s, _) = Store::open(&p, &key).unwrap();
+                    s.c().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                    s.c().query_row("SELECT rootpage FROM sqlite_master WHERE name = 'by_time'", [], |r| r.get::<_, i64>(0)).unwrap()
+                };
+                damage(&p, page as usize);
+                std::fs::remove_file(p.with_extension("damaged-mark")).unwrap();
+                let (s, how) = Store::open(&p, &key).unwrap();
+                assert_eq!((how, has(&s)), (Opened::Mended, [1, 1, 1, 1]));
             }
             assert!(old.exists() && !p.with_extension("mended").exists() && !p.with_extension("damaged-mark").exists(), "{step}");
         }

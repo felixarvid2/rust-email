@@ -2,9 +2,9 @@
 //! only on this computer is taken from the old one as far as it can be read.
 //! The mail is on the servers, and comes from there.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, params_from_iter};
@@ -12,7 +12,10 @@ use rusqlite::{Connection, ErrorCode, params_from_iter};
 use super::{R, Store, e};
 use crate::when;
 
-static DAMAGED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// What this thread has read since it was asked last.
+    static DAMAGED: Cell<bool> = const { Cell::new(false) };
+}
 /// A file that says that the one with the mail is to be mended.
 static MARK: OnceLock<PathBuf> = OnceLock::new();
 
@@ -43,7 +46,7 @@ const KEPT: [&str; 14] = [
 pub fn heard(x: &rusqlite::Error) -> bool {
     let bad = matches!(x, rusqlite::Error::SqliteFailure(f, _) if matches!(f.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase));
     if bad {
-        DAMAGED.store(true, Ordering::Relaxed);
+        DAMAGED.set(true);
         if let Some(m) = MARK.get() {
             let _ = std::fs::write(m, "");
         }
@@ -88,9 +91,9 @@ pub fn is_marked(path: &Path) -> bool {
     path.exists() && mark(path).exists()
 }
 
-/// Whether something has said so since it was asked last.
+/// Whether something has said so in this thread since it was asked last.
 pub fn was_heard() -> bool {
-    DAMAGED.swap(false, Ordering::Relaxed)
+    DAMAGED.replace(false)
 }
 
 fn beside(path: &Path, end: &str) -> PathBuf {
