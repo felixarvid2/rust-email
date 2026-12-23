@@ -1448,7 +1448,9 @@ impl Store {
                 .map(|r| r.map(|(h, p, a, w, r)| (serde_json::from_str(&h).unwrap_or_default(), p, a, w, r)))
                 .collect::<Result<_, _>>()
                 .map_err(e)?;
-            let Some((head, preview, account, ..)) = all.last() else { continue };
+            // Among what is sent, it is about what the user wrote and to whom
+            let own = all.iter().rev().find(|(.., r)| *r == Role::Sent).filter(|_| matches!(f.view, View::Role(Role::Sent)));
+            let Some((head, preview, account, ..)) = own.or(all.last()) else { continue };
             // The face is that of the last one who wrote and is not the user
             let other = all.iter().rev().find(|(.., r)| *r != Role::Sent).unwrap_or(all.last().expect("not empty"));
             let sent = matches!(f.view, View::Role(Role::Sent)) || other.4 == Role::Sent;
@@ -3030,6 +3032,14 @@ mod tests {
         // One that answers both ties them together
         s.arrived(inb, &[arrived(9, "Bo <bo@b.se>", "Re: Möte", "4", "<1> <2>", "")]).unwrap();
         assert_eq!((inbox(&s).len(), inbox(&s)[0].count), (1, 4));
+        // Among what is sent it is told what the user wrote, though it has been
+        // answered
+        for m in s.thread(m.thread).unwrap() {
+            s.set_body(m.id, format!("From: a@b.se\r\n\r\nsagt i {:?}", m.role).as_bytes()).unwrap();
+        }
+        let v = s.list(&Filter::new(View::Role(Role::Sent))).unwrap();
+        assert_eq!((v.len(), v[0].preview.as_str(), v[0].count), (1, "sagt i Sent", 4));
+        assert_eq!(inbox(&s)[0].preview, "sagt i Inbox");
     }
 
     #[test]
