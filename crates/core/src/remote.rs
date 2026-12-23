@@ -2,6 +2,7 @@
 //! asks: its pictures, and to be taken off a list. A letter must not get
 //! Kuvert to knock on the router, tell more than it has to, or wait for ever.
 
+use image::ImageDecoder as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,7 +92,13 @@ pub fn decode(data: &[u8]) -> Option<Picture> {
     l.max_image_height = Some(12_000);
     l.max_alloc = Some(200_000_000);
     r.limits(l);
-    let mut i = r.decode().ok()?;
+    let mut decoder = r.into_decoder().ok()?;
+    // Phones write beside the picture how they were held
+    let turned = decoder.orientation().ok();
+    let mut i = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(o) = turned {
+        i.apply_orientation(o);
+    }
     if i.width() > MAX_SIDE || i.height() > MAX_SIDE * 3 {
         i = i.resize(MAX_SIDE, MAX_SIDE * 3, image::imageops::FilterType::Triangle);
     }
@@ -158,6 +165,19 @@ pub async fn unsubscribe(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_taken_on_its_side() {
+        let mut jpeg = std::io::Cursor::new(vec![]);
+        image::RgbImage::new(40, 20).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let mut jpeg = jpeg.into_inner();
+        let exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut part = vec![0xff, 0xe1, 0, exif.len() as u8 + 2];
+        part.extend(exif);
+        jpeg.splice(2..2, part);
+        let p = decode(&jpeg).unwrap();
+        assert_eq!((p.width, p.height), (20, 40));
+    }
 
     #[test]
     fn where_letters_may_not_reach() {

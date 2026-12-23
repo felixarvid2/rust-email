@@ -308,7 +308,8 @@ pub struct App {
     /// A g was pressed, and a place is to follow.
     after_g: bool,
     focused: bool,
-    /// Those that are to go before the end.
+    /// Those that are to go before the end, and the draft with a minus: they
+    /// are numbered apart.
     quitting: Option<Vec<i64>>,
     pub blocked: Vec<kuvert_core::address::Address>,
     pub rules: Vec<(i64, String, i64)>,
@@ -1339,7 +1340,7 @@ impl App {
             }
             Event::Kept(id) => {
                 if let Some(left) = &mut self.quitting {
-                    left.retain(|l| *l != id);
+                    left.retain(|l| *l != -id);
                     if left.is_empty() {
                         return cosmic::iced::exit();
                     }
@@ -1679,7 +1680,7 @@ impl App {
         if soon.is_empty() && draft.is_none() {
             return cosmic::iced::exit();
         }
-        self.quitting = Some(soon.iter().map(|(id, _)| *id).chain(draft.map(|(id, _)| id)).collect());
+        self.quitting = Some(soon.iter().map(|(id, _)| *id).chain(draft.map(|(id, _)| -id)).collect());
         let (words, patience) = if soon.is_empty() {
             (tr("Sparar utkastet på servern innan Kuvert stängs …", "Saving the draft on the server before Kuvert closes …"), 6)
         } else {

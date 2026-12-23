@@ -465,6 +465,49 @@ fn markdown(s: &str, escaped: bool) -> String {
     if escaped { out } else { out.replace(SLASH, "\\") }
 }
 
+/// What Enter does in a list.
+#[derive(Debug, PartialEq)]
+pub enum Enter {
+    /// The next line begins with this.
+    Next(String),
+    /// Nothing was written after the sign: the list ends, and it goes away.
+    End,
+    /// It is no list.
+    No,
+}
+
+/// `line` as it is before the cursor, and what is after it.
+pub fn enter(line: &str, after: &str) -> Enter {
+    let words = line.trim_start_matches(' ');
+    let deep = &line[..line.len() - words.len()];
+    let Some((sign, rest)) = words.split_once(' ') else { return Enter::No };
+    let next = match sign {
+        "-" | "*" | "•" => sign.to_string(),
+        _ => {
+            let end = sign.chars().last().filter(|c| matches!(c, '.' | ')'));
+            let Some(n) = end.and_then(|e| sign.strip_suffix(e)).filter(|n| n.len() < 4).and_then(|n| n.parse::<u32>().ok()) else {
+                return Enter::No;
+            };
+            format!("{}{}", n + 1, end.unwrap_or('.'))
+        }
+    };
+    if !rest.trim().is_empty() {
+        Enter::Next(format!("{deep}{next} "))
+    } else if after.trim().is_empty() {
+        Enter::End
+    } else {
+        Enter::No
+    }
+}
+
+/// Words that are to lead to an address.
+pub fn link(words: &str, to: &str) -> Option<String> {
+    let to = to.trim();
+    let one = !words.trim().is_empty() && !words.contains(['\n', '[', ']']) && Url::parse(words.trim()).is_err();
+    let fits = (to.starts_with("https://") || to.starts_with("http://")) && !to.contains(char::is_whitespace) && Url::parse(to).is_ok();
+    (one && fits).then(|| format!("[{words}]({})", to.replace('(', "%28").replace(')', "%29")))
+}
+
 /// How a letter in what is written will look: bits, for each byte of a line.
 pub mod shape {
     pub const BOLD: u8 = 1;
@@ -528,6 +571,34 @@ mod tests {
             _ => '?',
         };
         shapes(line, false).into_iter().map(letter).collect()
+    }
+
+    #[test]
+    fn lists_go_on() {
+        let next = |s: &str| Enter::Next(s.into());
+        assert_eq!(enter("- ett", ""), next("- "));
+        assert_eq!(enter("  * ett", " två"), next("  * "));
+        assert_eq!(enter("9. nio", ""), next("10. "));
+        assert_eq!(enter("1) ett", ""), next("2) "));
+        assert_eq!(enter("- ", " "), Enter::End);
+        for no in ["", "hej", "-", "- ".trim(), "2026. Det", "a. b", "-5 grader", "1.5 liter"] {
+            assert_eq!(enter(no, ""), Enter::No, "{no}");
+        }
+        assert_eq!(enter("- ", "ord"), Enter::No);
+    }
+
+    #[test]
+    fn words_that_lead_somewhere() {
+        assert_eq!(link("vår sida", " https://a.se/b_(c) ").as_deref(), Some("[vår sida](https://a.se/b_%28c%29)"));
+        for (words, to) in [
+            ("", "https://a.se"),
+            ("a\nb", "https://a.se"),
+            ("a", "javascript:x"),
+            ("a", "https://a.se och"),
+            ("https://b.se", "https://a.se"),
+        ] {
+            assert_eq!(link(words, to), None);
+        }
     }
 
     #[test]

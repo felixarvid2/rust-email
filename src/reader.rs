@@ -183,8 +183,25 @@ fn read_one(store: &Store, m: &store::Message, room: &mut usize) -> Option<Read>
         }
     }
     let is_picture = |a: &&Attachment| !a.inline && a.mime.starts_with("image/") && a.size < 12_000_000;
-    let shown = body.attachments.iter().filter(is_picture).take(SHOWN);
-    let files = shown.filter_map(|a| Some((a.index, decode(&message::attachment(&raw, a.index)?)?))).collect();
+    let shown: Vec<usize> = body.attachments.iter().filter(is_picture).take(SHOWN).map(|a| a.index).collect();
+    let mut files = HashMap::new();
+    // A few at a time: those of a camera are large
+    for few in shown.chunks(4) {
+        if *room == 0 {
+            break;
+        }
+        let got: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = few.iter().map(|i| s.spawn(|| remote::decode(&message::attachment(&raw, *i)?))).collect();
+            all.into_iter().map(|t| t.join().ok().flatten()).collect()
+        });
+        for (i, p) in few.iter().zip(got) {
+            let Some(p) = p else { continue };
+            if let Some(left) = room.checked_sub(p.rgba.len()) {
+                *room = left;
+                files.insert(*i, Picture::from(p));
+            }
+        }
+    }
     let preview = message::preview(&body.page);
     let coming = body.invitation.as_ref().and_then(|i| store.replied(&i.key()).ok().flatten()).and_then(calendar::Answer::from_number);
     Some(Read { body, notes, preview, coming, pictures, files })

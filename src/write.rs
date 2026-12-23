@@ -653,6 +653,12 @@ impl App {
             }
             WriteMessage::Body(a) => {
                 let edit = a.is_edit();
+                if let Action::Edit(Edit::Enter) = a
+                    && let Some(t) = self.enter_in_list()
+                {
+                    return t;
+                }
+                let Some(w) = &mut self.writing else { return Task::none() };
                 match Change::of(&a) {
                     Some(k) => w.history.before(k, || state(&w.body)),
                     None if matches!(a, Action::Scroll { .. }) => {}
@@ -759,7 +765,8 @@ impl App {
                     }
                 }
                 let words = String::from_utf8_lossy(data).replace("\r\n", "\n").replace(['\r', '\0'], "");
-                if words.is_empty() { Task::none() } else { self.paste(words) }
+                let link = w.body.selection().and_then(|s| compose::link(&s, &words));
+                if words.is_empty() { Task::none() } else { self.paste(link.unwrap_or(words)) }
             }
             WriteMessage::DropFile(i) => {
                 if i < w.draft.files.len() {
@@ -916,6 +923,29 @@ impl App {
             w.paste(s);
         }
         self.changed()
+    }
+
+    /// Enter goes on with a list, and twice ends it.
+    fn enter_in_list(&mut self) -> Option<Task> {
+        let w = self.writing.as_mut()?;
+        let c = w.body.cursor();
+        if c.selection.is_some_and(|s| s != c.position) {
+            return None;
+        }
+        let Position { line, column } = c.position;
+        let text = w.body.line(line)?.text.to_string();
+        let (before, after) = text.split_at_checked(column)?;
+        match compose::enter(before, after) {
+            compose::Enter::Next(s) => Some(self.paste(format!("\n{s}"))),
+            compose::Enter::End => {
+                w.history.before(Change::Other, || state(&w.body));
+                let at = |column| Position { line, column };
+                w.body.move_to(Cursor { position: at(text.len()), selection: Some(at(0)) });
+                w.edit(Edit::Delete);
+                Some(self.changed())
+            }
+            compose::Enter::No => None,
+        }
     }
 
     fn around(&mut self, mark: &str) -> Task {
