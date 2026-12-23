@@ -152,7 +152,8 @@ kuvert --quit
   som går någon annanstans och namn som ser ut som en annan adress.
 - **Länkar** visas med sin riktiga adress innan de öppnas, om något är konstigt.
   Spårningsdelar i länken tas bort.
-- **Texten i bilagor** läses av en egen process, som bara får själva filen och inte mer än 1 GB minne och tio sekunder.
+- **Texten i bilagor** läses av en egen process, som bara får själva filen och
+  inte mer än 1 GB minne och tio sekunder.
 - **Farliga bilagor** (program och skript) öppnas inte, bara sparas.
 - Mejlen du skickar avslöjar varken datorns namn eller vilket program du har.
 
