@@ -24,6 +24,8 @@ const MAX_BLOCKS: usize = 6_000;
 const MAX_DEPTH: usize = 180;
 const MAX_QUOTE: u8 = 8;
 const MAX_COLUMNS: usize = 20;
+/// Letters on a line in the narrowest window that a table should look well in.
+const SURE_ROOM: u16 = 56;
 const MAX_TRACKERS: usize = 200;
 /// Of words, however the blocks add up.
 const MAX_WORDS: usize = 3_000_000;
@@ -59,9 +61,11 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub cells: Vec<Cell>,
-    /// How many letters wide the columns are, the same for all of the table.
-    /// None in a column that is empty.
+    /// How the columns share what room there is, the same for all of the
+    /// table. None in a column that is empty.
     pub widths: Arc<[u16]>,
+    /// How many letters wide it is when no cell has to break its lines.
+    pub letters: u16,
 }
 
 /// The words between the cells are not in any of them.
@@ -421,6 +425,8 @@ struct Layout {
     known: Option<usize>,
     /// The tables that this is within, with the blocks that are their rows.
     tables: Vec<Vec<usize>>,
+    /// Rows that are made without a table, after each other.
+    loose: Vec<usize>,
 }
 
 pub fn from_html(html: &str) -> Page {
@@ -444,6 +450,7 @@ pub fn from_html_until(html: &str, end: Instant) -> Page {
         hidden: HashSet::new(),
         known: None,
         tables: vec![],
+        loose: vec![],
     };
     l.styles(&dom.document, 0);
     l.walk(&dom.document, &Style::default(), 0);
@@ -758,7 +765,8 @@ impl Layout {
                 self.tables.push(vec![]);
                 self.children(h, &new, depth);
                 self.flush(&new);
-                self.end_table();
+                let rows = self.tables.pop().unwrap_or_default();
+                self.end_table(&rows);
                 self.button(h, from);
             }
             "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "nav" | "center" | "tbody" | "thead"
@@ -769,8 +777,16 @@ impl Layout {
                 self.flush(st);
                 self.marker = marker;
                 let from = self.page.blocks.len();
-                self.children(h, &new, depth);
-                self.flush(&new);
+                let flex = css(&style, "display").is_some_and(|d| d.ends_with("flex"));
+                if flex && css(&style, "flex-direction").is_none_or(|d| !d.starts_with("column")) {
+                    self.beside(h, &new, depth);
+                } else {
+                    self.children(h, &new, depth);
+                    self.flush(&new);
+                }
+                if class.contains("msolistparagraph") {
+                    self.word_item(from, &style);
+                }
                 self.button(h, from);
             }
             _ => self.children(h, &new, depth),
@@ -788,17 +804,29 @@ impl Layout {
             .filter(|c| matches!(&c.data, NodeData::Element { name, .. } if matches!(&*name.local, "td" | "th")) && !self.unseen(c))
             .cloned()
             .collect();
+        if !self.row_of(&cells, st, depth) {
+            self.children(h, st, depth);
+        }
+    }
+
+    /// False if they are more than words and figures.
+    fn row_of(&mut self, cells: &[Handle], st: &Style, depth: usize) -> bool {
         let short = cells.len() > 1 && cells.iter().all(|c| simple(c, 0).is_some_and(|n| n < 60) && !has_button(c, 0));
         if !short || self.page.blocks.len() >= MAX_BLOCKS {
-            return self.children(h, st, depth);
+            return false;
         }
         let mut spans: Vec<Span> = vec![];
         let mut row = vec![];
         let mut column = 0;
-        for c in &cells {
+        for c in cells {
             let mut st = st.clone();
             st.span.bold |= matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "th");
-            self.inline(c, &st, depth + 1);
+            match &c.data {
+                NodeData::Element { name, .. } if matches!(&*name.local, "a" | "b" | "strong" | "i" | "em" | "span" | "font" | "small") => {
+                    self.walk(c, &st, depth + 1);
+                }
+                _ => self.inline(c, &st, depth + 1),
+            }
             let mut cell = std::mem::take(&mut self.spans);
             while cell.last().is_some_and(|s| s.text.trim().is_empty()) {
                 cell.pop();
@@ -820,49 +848,110 @@ impl Layout {
             }
             let from = spans.len();
             spans.extend(cell);
-            let style = attr(c, "style").unwrap_or_default().to_lowercase();
-            let right = css(&style, "text-align").map(String::from).or(attr(c, "align")).is_some_and(|a| a.eq_ignore_ascii_case("right"));
-            row.push(Cell { spans: from..spans.len(), columns, right });
+            row.push(Cell { spans: from..spans.len(), columns, right: to_the_right(c, 0) });
         }
         if row.is_empty() {
-            return;
+            return true;
         }
         if let Some(t) = self.tables.last_mut() {
             t.push(self.page.blocks.len());
         }
-        let kind = Kind::Row(Row { cells: row, widths: Arc::default() });
+        let kind = Kind::Row(Row { cells: row, widths: Arc::default(), letters: 0 });
         self.page.blocks.push(Block::Text { spans, kind, quote: st.quote });
+        true
     }
 
     /// Its columns are as wide as what is in them, in all its rows.
-    fn end_table(&mut self) {
-        let mut widths: Vec<u16> = vec![];
-        let rows = self.tables.pop().unwrap_or_default();
+    fn end_table(&mut self, rows: &[usize]) {
+        // In letters: without a break in it, and its longest word
+        let mut widths: Vec<(u16, u16)> = vec![];
         for over in [false, true] {
-            for i in &rows {
+            for i in rows {
                 let Block::Text { spans, kind: Kind::Row(r), .. } = &self.page.blocks[*i] else { continue };
                 for c in r.cells.iter().filter(|c| (c.columns.len() > 1) == over) {
-                    widths.resize(widths.len().max(c.columns.end), 0);
+                    widths.resize(widths.len().max(c.columns.end), (0, 0));
                     let words: String = spans[c.spans.clone()].iter().map(|s| s.text.as_str()).collect();
-                    let need = words.lines().map(|l| l.chars().count()).max().unwrap_or(0).clamp(2, 60) as u16;
+                    let most = |all: &mut dyn Iterator<Item = &str>| all.map(|w| w.chars().count()).max().unwrap_or(0).clamp(2, 60) as u16;
+                    let need = (most(&mut words.lines()), most(&mut words.split_whitespace()));
                     let last = c.columns.end - 1;
-                    let has: u16 = widths[c.columns.clone()].iter().sum();
                     // What is over many columns only widens those that are empty
-                    if !over || has == 0 {
-                        widths[last] = widths[last].max(need);
+                    if !over || widths[c.columns.clone()].iter().all(|w| w.0 == 0) {
+                        widths[last] = (widths[last].0.max(need.0), widths[last].1.max(need.1));
                     }
                 }
             }
         }
-        let one = widths.iter().filter(|w| **w > 0).count() < 2;
-        let widths: Arc<[u16]> = widths.into();
+        let one = widths.iter().filter(|w| w.0 > 0).count() < 2;
+        let letters: u16 = widths.iter().map(|w| w.0).sum();
+        let least: u16 = widths.iter().map(|w| w.1).sum();
+        // Where there is not room for all, words are kept whole if they can be
+        let share = |(all, word): &(u16, u16)| match letters {
+            ..=SURE_ROOM => *all,
+            _ if least >= SURE_ROOM => *word,
+            _ => word + (u32::from(all - word) * u32::from(SURE_ROOM - least)).div_ceil(u32::from(letters - least)) as u16,
+        };
+        let widths: Arc<[u16]> = widths.iter().map(share).collect();
         for i in rows {
-            let Block::Text { kind, .. } = &mut self.page.blocks[i] else { continue };
+            let Block::Text { kind, .. } = &mut self.page.blocks[*i] else { continue };
             match kind {
-                Kind::Row(r) if !one => r.widths = widths.clone(),
+                Kind::Row(r) if !one => (r.widths, r.letters) = (widths.clone(), letters),
                 _ => *kind = Kind::Text,
             }
         }
+    }
+
+    /// Things that stand beside each other without a table. Rows that come
+    /// after each other are as one.
+    fn beside(&mut self, h: &Handle, st: &Style, depth: usize) {
+        let parts: Vec<Handle> = h.children.borrow().iter().filter(|c| matches!(&c.data, NodeData::Element { .. })).cloned().collect();
+        let seen: Vec<Handle> = parts.into_iter().filter(|c| !self.unseen(c)).collect();
+        let words = |c: &Handle| matches!(&c.data, NodeData::Text { contents } if !contents.borrow().trim().is_empty());
+        let from = self.page.blocks.len();
+        self.tables.push(vec![]);
+        let done = !h.children.borrow().iter().any(words) && self.row_of(&seen, st, depth);
+        let row = self.tables.pop().unwrap_or_default();
+        if !done {
+            for c in h.children.borrow().iter() {
+                self.walk(c, st, depth + 1);
+                self.flush(st);
+            }
+            return;
+        }
+        if from.checked_sub(1).is_none_or(|last| self.loose.last() != Some(&last)) || self.loose.len() > 40 {
+            self.loose.clear();
+        }
+        self.loose.extend(row);
+        let rows = self.loose.clone();
+        self.end_table(&rows);
+    }
+
+    /// Word writes its lists as paragraphs that begin with a mark.
+    fn word_item(&mut self, from: usize, style: &str) {
+        if self.page.blocks.len() != from + 1 {
+            return;
+        }
+        let Some(Block::Text { spans, kind: kind @ Kind::Text, .. }) = self.page.blocks.last_mut() else { return };
+        let words: String = spans.iter().map(|s| s.text.as_str()).collect();
+        let Some((mark, _)) = words.split_once(char::is_whitespace).filter(|(_, rest)| !rest.trim().is_empty()) else { return };
+        let number = mark.len() < 6 && mark.ends_with(['.', ')']) && mark[..mark.len() - 1].chars().all(char::is_alphanumeric);
+        if mark.chars().count() != 1 && !number || spans[0].text.chars().next().is_some_and(char::is_whitespace) {
+            return;
+        }
+        let deep = style.split("level").nth(1).and_then(|l| l.chars().next()?.to_digit(10)).unwrap_or(1);
+        *kind = Kind::Item(if number { mark.into() } else { "•".into() }, (deep.saturating_sub(1)).min(5) as u8);
+        let mut left = mark.len();
+        for s in spans.iter_mut() {
+            let n = left.min(s.text.len());
+            left -= n;
+            s.text.drain(..n);
+            if left == 0 {
+                s.text = s.text.trim_start().into();
+                if !s.text.is_empty() {
+                    break;
+                }
+            }
+        }
+        spans.retain(|s| !s.text.is_empty());
     }
 
     /// What was within this was only a link, and it has a colour of its own.
@@ -952,6 +1041,19 @@ impl Layout {
         self.flush(st);
         let alt = crate::address::clean(&attr(h, "alt").unwrap_or_default()).trim().chars().take(200).collect();
         self.page.blocks.push(Block::Image { source, alt, link: st.span.link.clone(), width: w.filter(|w| *w > 3.0) });
+    }
+}
+
+/// Whether the words of a cell stand at its right side. Some say so for the
+/// paragraph in it.
+fn to_the_right(h: &Handle, depth: usize) -> bool {
+    let style = attr(h, "style").unwrap_or_default();
+    match css(&style, "text-align").map(String::from).or(attr(h, "align")) {
+        Some(a) => a.eq_ignore_ascii_case("right") || a.eq_ignore_ascii_case("end"),
+        None if depth > 2 => false,
+        None => {
+            h.children.borrow().iter().find(|c| matches!(&c.data, NodeData::Element { .. })).is_some_and(|c| to_the_right(c, depth + 1))
+        }
     }
 }
 
@@ -1319,6 +1421,29 @@ mod tests {
         assert!(rows.iter().all(|r| *r.widths == [10, 0, 9]));
         assert_eq!(rows[1].cells[0], Cell { spans: 0..2, columns: 0..1, right: false });
         assert_eq!((rows[2].cells[0].columns.clone(), rows[2].cells[0].right, rows[1].cells[1].right), (0..2, true, true));
+        // Many columns: no word is broken for the sake of a longer one
+        let cells = ["Måndag", "Matematik 3c, sal 012 i huset", "Svenska", "Idrott och hälsa ute", "Träning med laget i Eriksdalshallen"];
+        let p = from_html(&format!("<table><tr>{}</tr></table>", cells.map(|c| format!("<td>{c}</td>")).concat()));
+        let Block::Text { kind: Kind::Row(r), .. } = &p.blocks[0] else { panic!() };
+        assert!(
+            r.widths[0] >= 6 && r.widths[2] >= 7 && r.widths[4] >= 14 && (50..70).contains(&r.widths.iter().sum::<u16>()),
+            "{:?}",
+            r.widths
+        );
+        assert_eq!(r.letters, 97);
+        // Beside each other without a table
+        let p = from_html(
+            "<div style='display:flex'><span>Belopp</span><span style='text-align:right'>129,00 kr</span></div>
+             <div style='display:flex'><b>Totalt att betala</b><b>129,00 kr</b></div><div style='display:flex'>Hej <b>du</b></div>",
+        );
+        assert_eq!(p.words(false, true), "Belopp  ·  129,00 kr\n\nTotalt att betala  ·  129,00 kr\n\nHej\n\ndu");
+        assert!(matches!(&p.blocks[1], Block::Text { spans, .. } if spans[0].bold && spans[2].bold));
+        for b in &p.blocks[..2] {
+            assert!(matches!(b, Block::Text { kind: Kind::Row(r), .. } if *r.widths == [17, 9]), "{b:?}");
+        }
+        let word = "<p class=MsoListParagraph style='mso-list:l0 level2 lfo1'><span style='font-family:Symbol'>·<span>&nbsp;&nbsp;&nbsp; </span></span><b>Norr</b> växer</p><p class=MsoListParagraph>1.<span>&nbsp; </span>Ett</p><p class=MsoListParagraph>Vanlig text</p>";
+        let p = from_html(word);
+        assert_eq!(p.words(false, true), "• Norr växer\n1. Ett\n\nVanlig text");
         // However many it says that there are
         let p =
             from_html(&format!("<table><tr><td colspan=99999999999>a</td><td colspan=9999>b</td>{}</tr></table>", "<td>c</td>".repeat(50)));
@@ -1384,6 +1509,11 @@ mod tests {
             ("links", "<a href='https://a.se'><p>".repeat(20_000)),
             ("tables", "<table><tr><td>".repeat(20_000)),
             ("large", "<p>å</p>".repeat(200_000)),
+            ("rows", "<table>".to_string() + &"<tr><td>a<td>b<td bgcolor=red>c</tr>".repeat(60_000)),
+            ("beside", "<div style='display:flex'><b>a</b><b>b</b></div>".repeat(40_000)),
+            ("within", "<div style='display:flex;background:red'><p><a href='https://a.se'>".repeat(10_000)),
+            ("cells", "<table><tr><td>a</td><td>".repeat(10_000)),
+            ("lists", "<p class=MsoListParagraph>1. ".repeat(50_000)),
             ("brackets", "https://a.se/((((((((((".to_string() + &"]".repeat(100_000)),
         ] {
             let t = std::time::Instant::now();

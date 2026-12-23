@@ -1380,6 +1380,17 @@ fn page<'a>(look: Look, l: &'a Letter, r: &'a Read, scale: f32, seek: Option<&Se
     while i < end {
         let depth = quote_of(&p.blocks[i]);
         if depth == 0 {
+            // What is in a list stands closer together
+            let mut list = column::with_capacity(4).spacing(5).width(Length::Fill);
+            let start = i;
+            while i < end && matches!(&p.blocks[i], Block::Text { kind: Kind::Item(..), quote: 0, .. }) {
+                list = list.push(block(look, l, r, i, scale, seek));
+                i += 1;
+            }
+            if i > start {
+                c = c.push(list);
+                continue;
+            }
             c = c.push(block(look, l, r, i, scale, seek));
             i += 1;
             continue;
@@ -1500,7 +1511,7 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32, seek:
             let e: Element<'a, Message> = match kind {
                 Kind::Item(mark, deep) => {
                     let mark = text::body(mark.as_str()).size(size).line_height(1.5).class(color(look.dim));
-                    let left = 6.0 + 20.0 * f32::from((*deep).min(6).saturating_sub(1));
+                    let left = 6.0 + 20.0 * f32::from((*deep).min(6));
                     let mark = container(mark).width(24.0 + left).padding([0.0, 0.0, 0.0, left]);
                     row::with_capacity(2).push(mark).push(t).into()
                 }
@@ -1514,7 +1525,7 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32, seek:
 
 /// One row, with its cells below those of the row before.
 fn table_row<'a>(look: Look, r: &'a html::Row, size: f32, cell: impl Fn(&html::Cell) -> Element<'a, Message>) -> Element<'a, Message> {
-    let columns = r.widths.iter().filter(|w| **w > 0).count();
+    let columns = r.widths.iter().filter(|w| **w > 0).count() as u16;
     let wide =
         |of: std::ops::Range<usize>| r.widths.get(of).unwrap_or_default().iter().map(|w| if *w > 0 { w + 2 } else { 0 }).sum::<u16>();
     let mut line = row::with_capacity(r.cells.len() * 2).align_y(Vertical::Top);
@@ -1532,7 +1543,7 @@ fn table_row<'a>(look: Look, r: &'a html::Row, size: f32, cell: impl Fn(&html::C
         line = line.push(container(gap(0.0, 0.0)).width(Length::FillPortion(empty)));
     }
     // No wider than its words need
-    let most = f32::from(wide(0..r.widths.len())) * size * 0.56 + 12.0 * columns as f32;
+    let most = f32::from(r.letters + columns * 2) * size * 0.56 + 12.0 * f32::from(columns);
     let mut all = column::with_capacity(2).push(line).spacing(9);
     if columns > 2 {
         all = all.push(container(gap(1.0, 1.0)).width(Length::Fill).class(look.plate(look.line, 0.0)));

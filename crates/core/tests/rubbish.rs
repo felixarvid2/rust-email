@@ -172,3 +172,66 @@ fn made_to_be_slow() {
     });
     let _ = ask::Task::Summary;
 }
+
+/// Tables, boxes and lists in each other in every way.
+#[test]
+fn any_layout() {
+    const TAGS: [&str; 24] = [
+        "<table>",
+        "</table>",
+        "<tr>",
+        "</tr>",
+        "<td>",
+        "<td align=right>",
+        "<td colspan=3>",
+        "<th colspan=0>",
+        "</td>",
+        "<div style='display:flex'>",
+        "<div style='display:inline-flex;flex-direction:column;background:#000'>",
+        "</div>",
+        "<p class=MsoListParagraph style='mso-list:l0 level9'>",
+        "<p>",
+        "<span style='background:red'>",
+        "</span>",
+        "<a href='https://a.example/' style='background-color:#ab1'>",
+        "</a>",
+        "<b>",
+        "<ul><li>",
+        "<blockquote>",
+        "<br>",
+        "<img src='https://a.example/x.png' width=50>",
+        "<td bgcolor=navy>",
+    ];
+    const WORDS: [&str; 9] = ["Hej", "1. ", "· å", " ", "&nbsp;", "412,00 kr", "\n", "Räksmörgås med sås och lite till", "o  x"];
+    let rounds = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(4_000);
+    let mut d = Dice(0x5eed_1ab1);
+    for i in 0..rounds {
+        let mut s = String::new();
+        for _ in 0..d.next(60) {
+            s.push_str(if d.next(3) == 0 { WORDS[d.next(WORDS.len())] } else { TAGS[d.next(TAGS.len())] });
+        }
+        let p = html::from_html(&s);
+        for b in &p.blocks {
+            let html::Block::Text { spans, kind, .. } = b else { continue };
+            assert!(!spans.is_empty(), "{i}: {s}");
+            if let html::Kind::Row(r) = kind {
+                let mut at = 0;
+                for c in &r.cells {
+                    assert!(c.spans.start >= at && c.spans.start < c.spans.end && c.spans.end <= spans.len(), "{i}: {s}");
+                    let wide: u16 = r.widths[c.columns.clone()].iter().sum();
+                    assert!(wide > 0 && r.letters >= 4, "{i}: {s}");
+                    at = c.spans.end;
+                }
+            }
+        }
+        assert!(!p.words(true, true).contains("\n\n\n"), "{i}: {s}");
+        let paper = html::printed("x", &[html::Sheet { page: p, quoted: true, ..Default::default() }]);
+        for t in ["span", "div", "p", "b", "blockquote"] {
+            let (open, close) = (
+                paper.matches(&format!("<{t}>")).count() + paper.matches(&format!("<{t} ")).count(),
+                paper.matches(&format!("</{t}>")).count(),
+            );
+            assert_eq!(open, close, "{t} {i}: {s}");
+        }
+    }
+}
