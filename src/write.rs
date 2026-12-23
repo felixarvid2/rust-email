@@ -1102,8 +1102,10 @@ impl App {
             // Ctrl and a comma opens the settings, and is not to write one
             .key_binding(|k| {
                 let command = k.modifiers.control() && !k.modifiers.alt();
+                // It is asked when another field is written in too
+                let here = matches!(k.status, text_editor::Status::Focused { .. });
                 let paste = say(WriteMessage::Paste);
-                if let (true, false, Key::Character(c)) = (command, k.modifiers.shift(), &k.key) {
+                if let (true, false, Key::Character(c)) = (command && here, k.modifiers.shift(), &k.key) {
                     match c.to_lowercase().as_str() {
                         "b" => return Some(text_editor::Binding::Custom(say(WriteMessage::Bold))),
                         "i" => return Some(text_editor::Binding::Custom(say(WriteMessage::Italic))),
