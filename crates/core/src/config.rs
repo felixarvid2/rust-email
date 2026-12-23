@@ -8,9 +8,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-fn dir(var: &str, fallback: &str) -> PathBuf {
-    let base = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(fallback));
-    base.join("kuvert")
+fn base(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(fallback))
+}
+
+pub(crate) fn config_home() -> PathBuf {
+    base("XDG_CONFIG_HOME", ".config")
+}
+
+pub(crate) fn data_home() -> PathBuf {
+    base("XDG_DATA_HOME", ".local/share")
 }
 
 pub fn home() -> PathBuf {
@@ -18,11 +25,11 @@ pub fn home() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    dir("XDG_CONFIG_HOME", ".config")
+    config_home().join("kuvert")
 }
 
 pub fn data_dir() -> PathBuf {
-    dir("XDG_DATA_HOME", ".local/share")
+    data_home().join("kuvert")
 }
 
 /// A folder that only the user can look into.
@@ -160,8 +167,7 @@ const AUTOSTART: &str =
     "[Desktop Entry]\nType=Application\nName=Kuvert\nIcon=se.kuvert.Kuvert\nExec=kuvert --background\nTerminal=false\nNoDisplay=true\n";
 
 fn autostart_file() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config"));
-    base.join("autostart/se.kuvert.Kuvert.desktop")
+    config_home().join("autostart/se.kuvert.Kuvert.desktop")
 }
 
 /// Whether Kuvert begins when the user logs in to the computer.

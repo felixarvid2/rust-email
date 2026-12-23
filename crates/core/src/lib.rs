@@ -24,6 +24,7 @@ pub mod query;
 pub mod remote;
 pub mod secrets;
 pub mod spell;
+pub mod standard;
 pub mod store;
 pub mod trust;
 pub mod when;

@@ -330,6 +330,8 @@ pub struct App {
     pub rules: Vec<(i64, String, i64)>,
     pub templates: Vec<store::Template>,
     pub autostart: bool,
+    /// Addresses to write to are opened here.
+    pub standard: bool,
     /// None until something is written, or when there is no dictionary.
     pub speller: Option<Arc<kuvert_core::spell::Speller>>,
     /// When the clocks were last looked at, to notice that the computer has slept.
@@ -451,6 +453,7 @@ impl Application for App {
             rules: vec![],
             templates: vec![],
             autostart: kuvert_core::config::autostart(),
+            standard: kuvert_core::standard::is_ours(),
             clocks: (when::now(), std::time::Instant::now()),
             loose: None,
             mailto: flags.args.into_iter().next(),
@@ -1979,6 +1982,7 @@ impl App {
             Cmd::Lists => self.show_lists(),
             Cmd::Settings => {
                 self.look_up();
+                self.standard = kuvert_core::standard::is_ours();
                 self.ask(Dialog::settings())
             }
             Cmd::Keys => self.ask(Dialog::Keys),

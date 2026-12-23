@@ -125,6 +125,7 @@ pub enum Setting {
     Notify(bool, bool),
     Background(bool),
     Autostart(bool),
+    Standard(bool),
     OnlyHere(bool),
     AskAgain,
 }
@@ -267,6 +268,10 @@ impl App {
                     }
                     Setting::Autostart(on) => match kuvert_core::config::set_autostart(on) {
                         Ok(()) => self.autostart = on,
+                        Err(e) => return self.say(e),
+                    },
+                    Setting::Standard(on) => match kuvert_core::standard::set(on) {
+                        Ok(()) => self.standard = kuvert_core::standard::is_ours(),
                         Err(e) => return self.say(e),
                     },
                     Setting::OnlyHere(on) => c.agent_only_here = on,
@@ -951,7 +956,7 @@ impl App {
         all = all.push(on(
             tr("Dela upp inkorgen", "Part the inbox"),
             tr(
-                "Mejl från människor för sig, aviseringar och nyhetsbrev för sig.",
+                "Mejl från människor för sig, notiser och nyhetsbrev för sig.",
                 "Mail from people by itself, notices and newsletters by themselves.",
             ),
             c.split,
@@ -1038,6 +1043,15 @@ impl App {
                 Setting::Autostart,
             ));
         }
+        all = all.push(on(
+            tr("Öppna mejladresser här", "Open mail addresses here"),
+            tr(
+                "När du trycker på en mejladress på en webbsida eller i ett annat program.",
+                "When you press a mail address on a web page or in another program.",
+            ),
+            self.standard,
+            Setting::Standard,
+        ));
 
         if self.panel.installed {
             all = all.push(part(look, tr("AI-agenten", "The AI agent")));
