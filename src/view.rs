@@ -684,8 +684,8 @@ impl App {
         if self.saved.is_empty() {
             return self.empty(look);
         }
-        let all = self.saved.iter().map(|s| saved_row(look, s));
-        scroll(column::with_children(all).padding([0, 8, 12, 8]).spacing(2)).width(Length::Fill).height(Length::Fill).into()
+        let all = self.saved.iter().map(|s| saved_row(look, s, self.draft_at == Some(s.id)));
+        self.rolling(column::with_children(all).padding([0, 8, 12, 8]).spacing(2).into())
     }
 
     fn outbox_list(&self, look: Look) -> Element<'_, Message> {
@@ -705,7 +705,11 @@ fn chip<'a>(look: Look, label: String, on: bool, text: String) -> Element<'a, Me
     container(b).class(look.framed(Color::TRANSPARENT, look.l, edge, 1.0)).into()
 }
 
-fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {
+pub fn saved_height(s: &Saved) -> f32 {
+    if s.elsewhere { 96.0 } else { 78.0 }
+}
+
+fn saved_row(look: Look, s: &Saved, at: bool) -> Element<'_, Message> {
     let to = if s.draft.to.trim().is_empty() { tr("(ingen mottagare)", "(no recipient)") } else { s.draft.to.as_str() };
     let subject = if s.draft.subject.trim().is_empty() { tr("(inget ämne)", "(no subject)") } else { s.draft.subject.as_str() };
     let mut body = s.draft.body.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
@@ -725,7 +729,9 @@ fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {
         .push_maybe(s.elsewhere.then(|| small(tr("Påbörjat på en annan enhet", "Begun on another device")).class(color(look.accent_text))))
         .spacing(2)
         .width(Length::Fill);
-    let b = button::custom(c).padding([9, 12]).width(Length::Fill).class(look.flat(false, look.m)).on_press(Message::OpenSaved(s.id));
+    let c = container(c).center_y(Length::Fill);
+    let b = button::custom(c).padding([0, 12]).height(saved_height(s)).width(Length::Fill).class(look.row(at));
+    let b = b.on_press(Message::OpenSaved(s.id));
     let drop =
         icon_button(look, "user-trash-symbolic", tr("Kasta utkastet", "Discard the draft").into(), false, Some(Message::DropSaved(s.id)));
     row::with_capacity(2).push(b).push(drop).align_y(Vertical::Center).into()

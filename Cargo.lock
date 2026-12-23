@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "kuvert"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "kuvert-core",
@@ -3479,7 +3479,7 @@ dependencies = [
 
 [[package]]
 name = "kuvert-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ammonia",
  "async-imap",

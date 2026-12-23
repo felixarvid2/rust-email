@@ -450,11 +450,11 @@ async fn letters_that_outlook_does_not_know() {
     t.online().await;
     // Only the newest are here
     assert!(t.store.floor(t.store.folder_of(t.me, Role::Inbox).unwrap().unwrap()).unwrap() > 1);
-    t.engine.tell(t.me, Command::Search(Query::parse("segelbåten")));
+    t.engine.tell(t.me, Command::Search(Box::new(Query::parse("segelbåten"))));
     let e = t.until("an answer", |e| matches!(e, Event::Searched(..))).await;
     assert!(matches!(e, Event::Searched(_, Ok(_))), "{e:?}");
     assert!(t.world.lock().unwrap().said.iter().any(|s| s == "UID SEARCH TEXT \"segelb\""));
-    t.engine.tell(t.me, Command::Search(Query::parse("möte")));
+    t.engine.tell(t.me, Command::Search(Box::new(Query::parse("möte"))));
     let e = t.until("an answer", |e| matches!(e, Event::Searched(..))).await;
     assert!(matches!(e, Event::Searched(_, Err(_))), "{e:?}");
 }

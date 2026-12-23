@@ -18,6 +18,12 @@
   <content_rating type="oars-1.1"/>
   <provides><binary>kuvert</binary><mediatype>x-scheme-handler/mailto</mediatype><mediatype>message/rfc822</mediatype></provides>
   <releases>
+    <release version="0.3.0" date="2026-12-23">
+      <description>
+        <p>Questions can be asked about all the mail, and a draft looked at before it is sent. Drafts are the same here and on the phone. Spelling is checked, formatting shows while writing, and all attachments are in one list. Searches can be kept, and large mailboxes open many times faster.</p>
+        <p xml:lang="sv">Det går att ställa frågor om alla mejl och få ett utkast granskat innan det skickas. Utkasten är desamma här och på telefonen. Stavningen kontrolleras, formateringen syns medan du skriver, och alla bilagor finns i en lista. Sökningar går att spara, och stora brevlådor öppnas många gånger snabbare.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-23">
       <description>
         <p>Mail can be dragged to folders, always sorted from a sender, and unsubscribed from in one place. Invitations can be answered, templates kept, and Kuvert goes on when the window is closed.</p>

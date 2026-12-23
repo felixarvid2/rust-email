@@ -77,7 +77,7 @@ pub enum Command {
     /// A folder is looked at.
     Folder(i64),
     Older(i64),
-    Search(Query),
+    Search(Box<Query>),
     NewFolder(String),
 }
 

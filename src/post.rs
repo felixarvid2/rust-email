@@ -71,7 +71,7 @@ impl Post {
         let mut done = self.searched.clone();
         let until = *done.borrow_and_update() + accounts.len() as u64;
         for a in accounts {
-            self.job(Job::Tell(*a, Command::Search(q.clone())));
+            self.job(Job::Tell(*a, Command::Search(Box::new(q.clone()))));
         }
         let _ = tokio::time::timeout(Duration::from_secs(12), done.wait_for(|n| *n >= until)).await;
     }

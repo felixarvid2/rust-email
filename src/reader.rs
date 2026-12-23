@@ -118,6 +118,10 @@ impl Letter {
         }
     }
 
+    pub fn marked(&self) -> Option<String> {
+        self.select.as_ref()?.selection().filter(|s| !s.trim().is_empty())
+    }
+
     pub fn loose(id: i64, head: message::Head, read: Arc<Read>) -> Self {
         let flags = store::Flags::default();
         let m = store::Message { id, account: 0, folder: 0, role: Role::Other, uid: None, thread: id, head, flags, size: 0, snoozed: None };
@@ -505,7 +509,9 @@ impl App {
                 Task::none()
             }
             ReaderMessage::Selecting(id, a) => {
+                // A press elsewhere is perhaps on the button that answers it
                 if !a.is_edit()
+                    && !matches!(a, text_editor::Action::ClearSelection)
                     && let Some(c) = self.open.as_mut().and_then(|c| c.letter(id)).and_then(|l| l.select.as_mut())
                 {
                     c.perform(a);
@@ -883,7 +889,13 @@ impl App {
         }
         let scale = self.config.scale();
         if let Some(s) = &l.select {
-            let hint = quiet(look, tr("Markera och kopiera med Ctrl+C.", "Select, and copy with Ctrl+C."));
+            let hint = quiet(
+                look,
+                tr(
+                    "Kopiera med Ctrl+C. Svarar du citeras bara det du har markerat.",
+                    "Copy with Ctrl+C. If you answer, only what you have selected is quoted.",
+                ),
+            );
             let done = act(look, None, tr("Klar", "Done"), false, Some(say(ReaderMessage::Select(id))));
             let editor = text_editor::TextEditor::new(s)
                 .size(15.0 * scale)
@@ -924,7 +936,7 @@ impl App {
 
     /// What there is in one that is a file.
     pub fn loose_page<'a>(&'a self, look: Look, l: &'a Letter) -> Element<'a, Message> {
-        let Some(r) = &l.read else { return gap(0.0, 0.0).into() };
+        let Some(r) = &l.read else { return gap(0.0, 0.0) };
         let mut c = column::with_capacity(4).spacing(14).width(Length::Fill);
         for n in r.notes.iter().filter(|n| n.level == Level::Danger) {
             c = c.push(plate(look, look.danger, "kuvert:danger", n.words.clone(), None));

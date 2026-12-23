@@ -20,7 +20,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Mejl från människor för sig, notiser och nyhetsbrev för sig | Gmail, Outlook, Superhuman | Ctrl+Tab |
 | Ångra skickat, 5 till 30 sekunder | Gmail | Ctrl+Z |
 | Skicka och arkivera samtalet på en gång | Gmail, Superhuman | Ctrl+Skift+Enter |
-| Snooza, och skicka senare | Gmail, Spark | Ctrl+B |
+| Snooza, och skicka senare | Gmail, Spark | `b` |
 | Allt i ett fält: kommandon, mappar och sökning | Superhuman | Ctrl+K |
 | En bokstav räcker: `e` arkiverar, `r` svarar, `j` och `k` bläddrar | Gmail | F1 visar alla |
 | Spårning stoppas, och spåraren nämns vid namn | HEY | |
@@ -28,7 +28,13 @@ Microsoft. Det är gratis och tar några minuter, se
 | Första mejlet från en ny avsändare märks ut | HEY | |
 | Avanmälan med ett tryck | Gmail, Apple Mail | |
 | Alla prenumerationer på ett ställe, de du läser minst först | Gmail, Outlook | |
-| Sök med `från:anna har:bilaga -utkast större:5M i:skickat` | Gmail | Ctrl+F |
+| Sök med `från:anna har:bilaga -utkast större:5M i:skickat`, eller tryck på förslagen under fältet | Gmail | Ctrl+L |
+| Spara en sökning, så ligger den i sidofältet | Thunderbird, Apple Mail, Outlook | |
+| Sök i samtalet som är öppet, och gå från träff till träff | Gmail, Apple Mail | Ctrl+F |
+| Alla bilagor i en lista, med små bilder | Yahoo Mail, Spark | Ctrl+7 |
+| Bilder visas direkt i mejlet, och stora i fönstret | Gmail, Apple Mail | |
+| Tryck på en avsändare: era senaste samtal, filer och hur länge ni har skrivit | Outlook, Spark | |
+| Ett mejl som ligger bifogat, eller en `.eml`-fil, öppnas här | Thunderbird, Outlook | |
 | Sammanfatta, föreslå svar, skriv åt mig | Gmail, Superhuman, Spark | Ctrl+J |
 | Svara på kallelser direkt i mejlet | Gmail, Outlook, Apple Mail | |
 | Tysta ett samtal, blockera en avsändare | Gmail, Outlook | `m` |
@@ -36,7 +42,11 @@ Microsoft. Det är gratis och tar några minuter, se
 | Påminnelse om ingen svarar | Gmail, Superhuman, Spark | |
 | Mallar för det du ofta skriver | Gmail, Outlook, Spark | |
 | Skriv från fler av dina adresser, och svara från den mejlet kom till | Gmail, Outlook, Thunderbird | |
-| Fortsätt på ett utkast från telefonen | Gmail, Apple Mail | |
+| Börja på ett utkast här och fortsätt på telefonen, eller tvärtom | Gmail, Apple Mail | |
+| Läs ett annat mejl mitt i ett utkast. *Fortsätt skriva* tar dig tillbaka dit du var | Gmail, Outlook | |
+| Stavningskontroll på flera språk samtidigt, som inget skickar från datorn | Thunderbird, Apple Mail | |
+| Fetstil, listor och länkar syns medan du skriver, och allt går att ångra | Gmail, Outlook | Ctrl+B, Ctrl+I, Ctrl+Z |
+| Klistra in en skärmbild som bilaga, eller en länk på ett markerat ord | Gmail, Outlook | Ctrl+V |
 | Arkivera eller markera som läst direkt i notisen | Gmail på Android | |
 | Dra in filer i mejlet, eller spara ett mejl som fil | Thunderbird, Apple Mail | |
 | Högerklick för allt som går att göra, Skift och Ctrl för att markera flera | Thunderbird, Outlook, Apple Mail | |
@@ -68,6 +78,11 @@ Finns agenten från LFS-bygget (`/etc/ai/agent.toml`) på datorn kan den:
   lägger i Google Kalender eller Outlook med ett tryck, eller sparar som fil
 - **städa inkorgen**: förslag för varje mejl, som du bockar av
 - **svara på frågor** om samtalet eller listan, och på följdfrågor
+- **svara på frågor om alla dina mejl**, som *när går tåget?* eller *vad kostade
+  elen i höstas?* Kuvert letar fram mejlen på datorn, och svaret visar vilka det
+  bygger på
+- **granska utkastet** innan du skickar: frågor som du inte har svarat på, en
+  bilaga som saknas, fel namn eller datum
 - **hitta** mejl utifrån vad du minns: skriv det i Ctrl+K eller i sökfältet
 
 ![Förslag för hela inkorgen, att bocka av](docs/stada.png)
@@ -160,11 +175,11 @@ tools/kontroll.sh
 
 ## Begränsningar
 
-- Snooze, påminnelser, mallar, blockeringar, *skicka senare* och vad som alltid
-  går till en mapp finns bara på den här datorn, och sköts när Kuvert är igång,
-  med eller utan fönster.
-- Utkast som du börjat på i telefonen syns här, men de du börjar på här syns
-  inte där.
+- Snooze, påminnelser, mallar, sparade sökningar, blockeringar, *skicka senare*
+  och vad som alltid går till en mapp finns bara på den här datorn, och sköts när
+  Kuvert är igång, med eller utan fönster.
+- Stavningskontrollen använder datorns ordlistor (hunspell). Finns ingen för
+  språket markeras inget.
 - Bara Google och Microsoft. Någon egen kalender eller adressbok finns inte.
 - Provat mot testservrarna, ännu inte mot riktiga konton hos Google och
   Microsoft.

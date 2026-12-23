@@ -231,12 +231,12 @@ impl App {
             .align_y(Vertical::Center);
         let words = column::with_capacity(2).push(first).push(small(below).class(color(look.dim))).spacing(1).width(Length::Fill);
         let r = row::with_capacity(2).push(sign).push(words).spacing(10).align_y(Vertical::Center).height(Length::Fill);
-        let class = if self.files.cursor == Some(of(f)) {
-            look.colored(look.hover, look.hover, look.press, look.text, look.m)
-        } else {
-            look.flat(false, look.m)
-        };
-        let b = button::custom(r).padding([0, 8]).height(ROW).width(Length::Fill).class(class).on_press(self.pressed(f));
+        let b = button::custom(r)
+            .padding([0, 8])
+            .height(ROW)
+            .width(Length::Fill)
+            .class(look.row(self.files.cursor == Some(of(f))))
+            .on_press(self.pressed(f));
         let to = icon_button(look, "kuvert:mail-open", tr("Visa mejlet", "Show the message").into(), false, Some(show));
         row::with_capacity(2).push(b).push(to).align_y(Vertical::Center).into()
     }

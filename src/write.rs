@@ -406,8 +406,20 @@ impl App {
             spelling: Spelling::default(),
             history: History::default(),
         });
+        self.to_end(&self.signature(account));
         self.learn_names();
         Task::batch([away, focus, self.load_speller()])
+    }
+
+    /// Where there is something to go on with, it is gone on with after it.
+    fn to_end(&mut self, signature: &str) {
+        let Some(w) = &mut self.writing else { return };
+        let text = w.body.text();
+        let text = text.trim_end();
+        let written = text.strip_suffix(signature.trim_end()).unwrap_or(text).trim_end();
+        if let Some((i, last)) = written.split('\n').enumerate().last().filter(|_| !written.is_empty()) {
+            w.go_to((i, last.len()));
+        }
     }
 
     /// Answers the last that somebody else has written in a conversation.
@@ -427,7 +439,9 @@ impl App {
         let Some(l) = self.open.as_ref().and_then(|c| c.letters.iter().find(|l| l.m.id == id)) else { return Task::none() };
         let Some(r) = l.read.clone() else { return self.say(tr("Mejlet har inte kommit än.", "The message has not come yet.")) };
         let (head, account, own) = (l.m.head.clone(), l.m.account, self.own());
-        let mut d = Draft::answer(kind, &head, &r.body.page.words(false, true), &own);
+        // What is marked in it is what the answer is about
+        let marked = l.marked().filter(|_| kind != Kind::Forward);
+        let mut d = Draft::answer(kind, &head, &marked.unwrap_or_else(|| r.body.page.words(false, true)), &own);
         d.body = self.signature(account);
         // From the address that it was sent to
         d.from = self.account_of(account).map(|a| a.reached(&head)).unwrap_or_default();
@@ -653,6 +667,8 @@ impl App {
                     None => to_body(),
                 }
             }
+            // A press elsewhere is perhaps on the button that makes it bold
+            WriteMessage::Body(Action::ClearSelection) => Task::none(),
             WriteMessage::Body(a) => {
                 let edit = a.is_edit();
                 if let Action::Edit(Edit::Enter) = a
@@ -699,12 +715,14 @@ impl App {
             WriteMessage::Italic => self.around("*"),
             WriteMessage::List => {
                 let words = w.body.selection().unwrap_or_default();
-                let new = if words.is_empty() {
-                    "\n- ".to_string()
-                } else {
-                    words.lines().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
+                let empty = w.body.line(w.body.cursor().position.line).is_none_or(|l| l.text.trim().is_empty());
+                let point = |l: &str| if l.trim().is_empty() { String::new() } else { format!("- {l}") };
+                let new = match words.is_empty() {
+                    true if empty => "- ".to_string(),
+                    true => "\n- ".to_string(),
+                    false => words.lines().map(point).collect::<Vec<_>>().join("\n"),
                 };
-                self.paste(new)
+                Task::batch([self.paste(new), to_body()])
             }
             WriteMessage::AddFiles => future(async {
                 let d = cosmic::dialog::file_chooser::open::Dialog::new().title(tr("Bifoga filer", "Attach files"));

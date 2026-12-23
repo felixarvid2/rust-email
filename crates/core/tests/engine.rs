@@ -287,7 +287,7 @@ async fn story(servers: &Servers) {
     // ── Looked for on the server
     let q = Query::parse("segelbåten");
     assert_eq!(store.list(&Filter { query: q.clone(), ..Filter::new(View::Everywhere) }).unwrap().len(), 1);
-    engine.tell(me, Command::Search(q));
+    engine.tell(me, Command::Search(Box::new(q)));
     assert_eq!(until(&mut rx, "an answer", |e| matches!(e, Event::Searched(..))).await, Event::Searched(me, Ok(0)));
 
     // ── A folder that was not there, and one that the server will not have

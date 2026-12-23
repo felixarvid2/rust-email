@@ -276,6 +276,8 @@ pub struct App {
     pub only_unread: bool,
     pub rows: Vec<Row>,
     pub saved: Vec<Saved>,
+    /// The one of them that the keys are at.
+    pub draft_at: Option<i64>,
     pub outbox: Vec<Outgoing>,
     limit: usize,
     /// Of the filter; what comes for an older one is not shown.
@@ -406,6 +408,7 @@ impl Application for App {
             only_unread: false,
             rows: vec![],
             saved: vec![],
+            draft_at: None,
             outbox: vec![],
             limit: PAGE,
             turn: 0,
@@ -886,6 +889,15 @@ impl App {
         self.show_cursor()
     }
 
+    fn step_draft(&mut self, by: isize) -> Task {
+        let Some(last) = self.saved.len().checked_sub(1) else { return Task::none() };
+        let at = self.draft_at.and_then(|id| self.saved.iter().position(|s| s.id == id));
+        let to = at.map_or(0, |i| i.saturating_add_signed(by).min(last));
+        self.draft_at = Some(self.saved[to].id);
+        let above: f32 = self.saved[..to].iter().map(|s| view::saved_height(s) + 2.0).sum();
+        self.show_line(above, view::saved_height(&self.saved[to]))
+    }
+
     pub fn narrow(&self) -> bool {
         self.width < view::NARROW
     }
@@ -1161,7 +1173,7 @@ impl App {
                 f.busy = accounts.len();
                 f.trouble = None;
                 for a in accounts {
-                    post.job(Job::Tell(a, Command::Search(Query::parse(&f.text))));
+                    post.job(Job::Tell(a, Command::Search(Box::new(Query::parse(&f.text)))));
                 }
                 unfocus()
             }
@@ -1871,6 +1883,13 @@ impl App {
             Cmd::Undo => self.undo(),
             Cmd::Next | Cmd::Previous if self.place == Place::Files => self.step_file(if c == Cmd::Next { 1 } else { -1 }),
             Cmd::Open if self.place == Place::Files => self.open_file(),
+            Cmd::Next | Cmd::Previous if self.place == Place::Drafts && self.find.is_none() => {
+                self.step_draft(if c == Cmd::Next { 1 } else { -1 })
+            }
+            Cmd::Open if self.place == Place::Drafts && self.find.is_none() => match self.draft_at {
+                Some(id) if self.saved.iter().any(|s| s.id == id) => self.handle(Message::OpenSaved(id)),
+                _ => self.step_draft(0),
+            },
             Cmd::Next => self.step(1),
             Cmd::Previous => self.step(-1),
             Cmd::NextLetter | Cmd::LastLetter if self.writing.is_none() => {
