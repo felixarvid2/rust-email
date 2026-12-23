@@ -4,6 +4,7 @@
 //! from the network unless the user asks for the pictures.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,10 @@ use crate::links;
 const MAX_INPUT: usize = 3_000_000;
 const MAX_BLOCKS: usize = 6_000;
 const MAX_DEPTH: usize = 180;
+const MAX_QUOTE: u8 = 8;
+const MAX_TRACKERS: usize = 200;
+/// Of words, however the blocks add up.
+const MAX_WORDS: usize = 3_000_000;
 /// Tags within tags within tags take longer and longer to make sense of. A
 /// message made to be slow is only read this far.
 const MAX_TIME: Duration = Duration::from_millis(700);
@@ -89,9 +94,83 @@ impl Page {
     /// each leads to, but never the whole address, which may be a key.
     pub fn words(&self, links: bool, quoted: bool) -> String {
         let end = if quoted { self.blocks.len() } else { self.quoted.unwrap_or(self.blocks.len()) };
+        Self::words_of(&self.blocks[..end], links)
+    }
+
+    /// The words as they are written here, for one that is to be written on:
+    /// with the links, and with `marks` also what is bold or leaning. With
+    /// `escape` nothing in the words is taken for marks.
+    pub fn markdown(&self, marks: bool, escape: bool) -> String {
+        let mut page = self.clone();
+        for b in &mut page.blocks {
+            let Block::Text { spans, kind, .. } = b else { continue };
+            for s in spans.iter_mut() {
+                let mark = |t: &str, m: &str| {
+                    // The marks stand close to the words, or they are none
+                    let words = t.trim();
+                    if words.is_empty() { t.to_string() } else { t.replacen(words, &format!("{m}{words}{m}"), 1) }
+                };
+                if escape {
+                    s.text = plain_marks(&s.text);
+                }
+                if let Some(l) = s.link.as_deref().filter(|l| links::allowed(l).is_some()) {
+                    let words = s.text.trim();
+                    let bare = l.trim_start_matches("mailto:").trim_end_matches('/');
+                    if !words.is_empty() && words.trim_end_matches('/') != bare {
+                        let shown = if escape { words.to_string() } else { words.replace(['[', ']'], "") };
+                        let link = format!("[{shown}]({})", l.replace('(', "%28").replace(')', "%29"));
+                        s.text = s.text.replacen(words, &link, 1);
+                    }
+                }
+                if !marks {
+                    continue;
+                }
+                if s.italic {
+                    s.text = mark(&s.text, "*");
+                }
+                if s.bold {
+                    s.text = mark(&s.text, "**");
+                }
+                if s.strike {
+                    s.text = mark(&s.text, "~~");
+                }
+            }
+            if let (Kind::Heading(n), Some(s)) = (&kind, spans.first_mut()) {
+                s.text = format!("{} {}", "#".repeat(usize::from(*n)), s.text.trim_start());
+            }
+            if let Kind::Item(m, _) = kind
+                && !m.ends_with('.')
+            {
+                *m = "-".into();
+            }
+        }
+        page.words(false, true)
+    }
+
+    /// For the agent: what the program folds away is told apart, so that
+    /// nothing is said there that the user does not know of.
+    pub fn words_for_agent(&self, quoted: bool) -> String {
+        let s = self.words(true, false);
+        match self.quoted.filter(|_| quoted) {
+            Some(q) => {
+                format!("{s}\n\n[quoted from before, and folded away on the user's screen:]\n{}", Self::words_of(&self.blocks[q..], true))
+            }
+            None => s,
+        }
+    }
+
+    fn words_of(blocks: &[Block], links: bool) -> String {
         let mut out = String::new();
-        for b in &self.blocks[..end] {
+        let mut in_list = false;
+        for b in blocks {
+            if out.len() > MAX_WORDS {
+                break;
+            }
             let Block::Text { spans, kind, quote } = b else { continue };
+            if std::mem::replace(&mut in_list, matches!(kind, Kind::Item(..))) && !in_list {
+                // Or it would be a part of the last thing in the list
+                out.push('\n');
+            }
             let mut line = String::new();
             for (i, s) in spans.iter().enumerate() {
                 line.push_str(&s.text);
@@ -104,7 +183,7 @@ impl Page {
                     line.push_str(&format!(" [{} {place}]", crate::tr("länk:", "link:")));
                 }
             }
-            let mark = "> ".repeat(usize::from(*quote));
+            let mark = "> ".repeat(usize::from((*quote).min(MAX_QUOTE)));
             if let Kind::Item(m, depth) = kind {
                 line = format!("{}{m} {line}", "  ".repeat(usize::from(*depth)));
             }
@@ -197,9 +276,40 @@ fn visible(s: &str) -> String {
     s.chars().filter(|c| !is_trick(*c) && (!c.is_control() || matches!(c, '\n' | '\t'))).collect()
 }
 
+/// The words of a link at one of its pieces: "www.swed" and "bank.se" may
+/// look different, but are read as one.
+pub fn link_words(spans: &[Span], at: usize) -> String {
+    let same = |s: &&Span| s.link == spans[at].link;
+    let start = at - spans[..at].iter().rev().take_while(same).count();
+    spans[start..].iter().take_while(same).map(|s| s.text.as_str()).collect()
+}
+
+/// With a backslash before all that would mean something in markdown.
+fn plain_marks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for (i, l) in s.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let words = l.trim_start();
+        let digits = words.len() - words.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let first = l.len() - words.len() + digits;
+        for (n, c) in l.char_indices() {
+            let starts = n == first && if digits > 0 { matches!(c, '.' | ')') } else { matches!(c, '#' | '>' | '-' | '+' | '=') };
+            if starts || matches!(c, '\\' | '*' | '_' | '~' | '`' | '[' | ']' | '<' | '&') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn from_text(text: &str) -> Page {
+    let whole = text.len();
+    let text = &text[..text.floor_char_boundary(MAX_INPUT)];
+    let mut p = Page { cut: text.len() < whole, ..Page::default() };
     let text = visible(&text.replace("\r\n", "\n").replace('\r', "\n"));
-    let mut p = Page::default();
     let mut part: Vec<&str> = vec![];
     let mut depth = 0_u8;
     let mut flush = |part: &mut Vec<&str>, depth: u8| {
@@ -217,7 +327,7 @@ pub fn from_text(text: &str) -> Page {
         let mut rest = l;
         let mut d = 0_u8;
         while let Some(r) = rest.strip_prefix('>') {
-            d = d.saturating_add(1);
+            d = d.saturating_add(1).min(MAX_QUOTE);
             rest = r.strip_prefix(' ').unwrap_or(r);
         }
         if d != depth || rest.trim().is_empty() {
@@ -288,10 +398,14 @@ struct Layout {
 }
 
 pub fn from_html(html: &str) -> Page {
-    let start = Instant::now();
+    from_html_until(html, Instant::now() + MAX_TIME)
+}
+
+/// The time is shared by all the parts of a message.
+pub fn from_html_until(html: &str, end: Instant) -> Page {
     let mut parser = parse_document(RcDom::default(), ParseOpts::default());
     let (mut at, max) = (0, html.floor_char_boundary(MAX_INPUT));
-    while at < max && start.elapsed() < MAX_TIME {
+    while at < max && Instant::now() < end {
         let next = html.floor_char_boundary((at + 4096).min(max));
         parser.process(html[at..next].into());
         at = next;
@@ -305,6 +419,7 @@ pub fn from_html(html: &str) -> Page {
     while matches!(l.page.blocks.last(), Some(Block::Rule)) {
         l.page.blocks.pop();
     }
+    l.page.cut |= l.page.blocks.len() >= MAX_BLOCKS;
     let before = |i: &usize| l.page.blocks[..*i].iter().any(|b| !plain(b).trim().is_empty());
     l.page.quoted = match (l.known.filter(before), quoted_from(&l.page.blocks)) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -330,10 +445,9 @@ fn number(v: &str) -> Option<f32> {
     let v = v.trim();
     let end = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
     let unit = v[end..].trim();
-    if !matches!(unit, "" | "px" | "pt") {
-        return None;
-    }
-    v[..end].parse().ok()
+    let n: f32 = v[..end].parse().ok()?;
+    // Nothing is nothing, whatever it is measured in
+    (matches!(unit, "" | "px" | "pt") || n == 0.0).then_some(n)
 }
 
 /// What the sender has hidden is not shown, nor sent to the agent: such text
@@ -342,7 +456,13 @@ fn hides(style: &str) -> bool {
     let style = style.to_lowercase();
     let is = |k: &str, v: &str| css(&style, k) == Some(v);
     let tiny = |k: &str, below: f32| css(&style, k).and_then(number).is_some_and(|n| n <= below);
+    let away = |k: &str| css(&style, k).and_then(|v| v.strip_prefix('-')).and_then(number).is_some_and(|n| n >= 500.0);
     is("display", "none")
+        || is("color", "transparent")
+        || css(&style, "font")
+            .is_some_and(|f| f.split_whitespace().any(|w| w.starts_with("0/") || matches!(w, "0" | "0px" | "0pt" | "0em")))
+        || away("text-indent")
+        || (matches!(css(&style, "position"), Some("absolute" | "fixed")) && (away("left") || away("top")))
         || matches!(css(&style, "visibility"), Some("hidden" | "collapse"))
         || is("mso-hide", "all") && tiny("font-size", 2.0)
         || tiny("font-size", 2.0)
@@ -369,11 +489,12 @@ impl Layout {
             }
             for r in RULE.captures_iter(&without_at_rules(&sheet)) {
                 if hides(&r[2]) {
-                    for s in r[1].split(',') {
-                        if let Some(c) =
-                            s.trim().rsplit(['.', ' ']).next().filter(|_| s.trim().starts_with('.') && !s.trim().contains([' ', ':', '>']))
-                        {
+                    for s in r[1].split(',').map(str::trim).filter(|s| !s.contains([' ', ':', '>', '[', '+', '~'])) {
+                        // .a, p.a and #a, but not .a.b, which is only some of them
+                        if let Some((_, c)) = s.split_once('.').filter(|(_, c)| !c.contains(['.', '#'])) {
                             self.hidden.insert(c.to_lowercase());
+                        } else if let Some(i) = s.strip_prefix('#').filter(|i| !i.contains(['.', '#'])) {
+                            self.hidden.insert(format!("#{}", i.to_lowercase()));
                         }
                     }
                 }
@@ -383,6 +504,14 @@ impl Layout {
         for c in h.children.borrow().iter() {
             self.styles(c, depth + 1);
         }
+    }
+
+    /// Whether the sender has seen to it that nobody sees it.
+    fn unseen(&self, h: &Handle) -> bool {
+        hides(&attr(h, "style").unwrap_or_default())
+            || attr(h, "hidden").is_some()
+            || attr(h, "class").is_some_and(|c| c.to_lowercase().split_whitespace().any(|c| self.hidden.contains(c)))
+            || attr(h, "id").is_some_and(|i| self.hidden.contains(&format!("#{}", i.to_lowercase())))
     }
 
     fn flush(&mut self, st: &Style) {
@@ -469,7 +598,7 @@ impl Layout {
         let style = attr(h, "style").unwrap_or_default();
         let class = attr(h, "class").unwrap_or_default().to_lowercase();
         let id = attr(h, "id").unwrap_or_default().to_lowercase();
-        let hidden = hides(&style) || attr(h, "hidden").is_some() || class.split_whitespace().any(|c| self.hidden.contains(c));
+        let hidden = self.unseen(h);
         if name == "img" {
             return self.picture(h, st, &style, hidden);
         }
@@ -547,7 +676,7 @@ impl Layout {
             "blockquote" => {
                 // Used by some only to move text to the right
                 if attr(h, "type").is_some_and(|t| t.eq_ignore_ascii_case("cite")) || !style.contains("margin") || class.contains("quote") {
-                    new.quote = new.quote.saturating_add(1);
+                    new.quote = new.quote.saturating_add(1).min(MAX_QUOTE);
                 }
                 self.block(h, st, &new, depth);
             }
@@ -606,7 +735,7 @@ impl Layout {
             .children
             .borrow()
             .iter()
-            .filter(|c| matches!(&c.data, NodeData::Element { name, .. } if matches!(&*name.local, "td" | "th")))
+            .filter(|c| matches!(&c.data, NodeData::Element { name, .. } if matches!(&*name.local, "td" | "th")) && !self.unseen(c))
             .cloned()
             .collect();
         let short = cells.len() > 1 && cells.iter().all(|c| simple(c, 0).is_some_and(|n| n < 60));
@@ -638,7 +767,7 @@ impl Layout {
         for c in h.children.borrow().iter() {
             match &c.data {
                 NodeData::Element { name, .. } if matches!(&*name.local, "p" | "div" | "center") => {
-                    if !hides(&attr(c, "style").unwrap_or_default()) {
+                    if !self.unseen(c) {
                         self.inline(c, st, depth + 1);
                     }
                 }
@@ -660,7 +789,7 @@ impl Layout {
                 let who = links::owner(host);
                 // A thin line is not a spy; one with an address of its own is
                 let line = tiny && [w, height].iter().flatten().any(|m| *m > 10.0);
-                if !line && !self.page.trackers.contains(&who) {
+                if !line && self.page.trackers.len() < MAX_TRACKERS && !self.page.trackers.contains(&who) {
                     self.page.trackers.push(who);
                 }
             }
@@ -755,7 +884,8 @@ fn is_beacon(url: &str) -> bool {
 /// page without scripts, forms and frames, and with rules that keep the
 /// browser from running or fetching anything.
 pub fn original(html: &str, title: &str, pictures: bool) -> String {
-    let html = if from_html(html).cut { "" } else { html };
+    // The cleaner takes four times as long for twice as many
+    let html = if html.matches('&').count() > 200_000 || from_html(html).cut { "" } else { html };
     let clean = ammonia::Builder::default()
         .add_tags(["style", "font", "center"])
         .rm_clean_content_tags(["style"])
@@ -778,10 +908,32 @@ pub fn original(html: &str, title: &str, pictures: bool) -> String {
         .link_rel(Some("noopener noreferrer nofollow"))
         .clean(html)
         .to_string();
-    let esc = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    page(title, &clean, pictures)
+}
+
+/// The message for paper: who wrote it to whom and when, and then what it
+/// says. The browser is the one that prints, or makes a PDF of it.
+pub fn printed(title: &str, head: &[(&str, String)], words: &Page) -> String {
+    let mut body = format!(
+        "<style>body{{font:11pt/1.5 sans-serif;max-width:46em;margin:2em auto;padding:0 1em;overflow-wrap:anywhere}}h1{{font-size:16pt;margin:0 0 .6em}}table{{border-bottom:1px solid #999;padding-bottom:.8em;margin-bottom:1.2em;width:100%}}td:first-child{{color:#666;padding-right:1.2em;vertical-align:top;white-space:nowrap}}td:last-child{{width:100%}}pre{{font:inherit;white-space:pre-wrap;margin:0}}</style><h1>{}</h1><table>",
+        escaped(title)
+    );
+    for (what, value) in head.iter().filter(|(_, v)| !v.is_empty()) {
+        let _ = write!(body, "<tr><td>{}</td><td>{}</td></tr>", escaped(what), escaped(value));
+    }
+    let _ = write!(body, "</table><pre>{}</pre>", escaped(&words.words(true, true)));
+    page(title, &body, false)
+}
+
+fn escaped(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn page(title: &str, body: &str, pictures: bool) -> String {
+    let title = escaped(title);
     let images = if pictures { "data: https:" } else { "data:" };
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src {images}; form-action 'none'; base-uri 'none'\"><meta name=\"referrer\" content=\"no-referrer\"><title>{esc}</title></head><body>{clean}</body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src {images}; form-action 'none'; base-uri 'none'\"><meta name=\"referrer\" content=\"no-referrer\"><title>{title}</title></head><body>{body}</body></html>"
     )
 }
 
@@ -919,5 +1071,13 @@ mod tests {
             assert!(!s.contains(bad), "{bad}");
         }
         assert!(original("", "", true).contains("img-src data: https:"));
+    }
+
+    #[test]
+    fn for_paper() {
+        let p = from_html("<p>Hej <a href='https://a.example/x'>här</a></p><script>x</script><p>1 &lt; 2</p>");
+        let s = printed("<b>Ämne</b>", &[("Från", "Eva <eva@a.example>".into()), ("Kopia", String::new())], &p);
+        assert!(s.contains("&lt;b&gt;Ämne&lt;/b&gt;") && s.contains("Eva &lt;eva@a.example&gt;") && s.contains("1 &lt; 2"));
+        assert!(!s.contains("Kopia") && !s.contains("<script") && s.contains("default-src 'none'"));
     }
 }

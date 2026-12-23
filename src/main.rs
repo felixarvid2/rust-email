@@ -28,8 +28,8 @@ fn main() -> cosmic::iced::Result {
                 println!(
                     "{}",
                     tr(
-                        "Användning: kuvert [mailto:ADRESS]\n\nÄr Kuvert redan igång skrivs mejlet i det fönstret.",
-                        "Usage: kuvert [mailto:ADDRESS]\n\nIf Kuvert is running already, the message is written in that window."
+                        "Användning: kuvert [mailto:ADRESS]\n\nÄr Kuvert redan igång skrivs mejlet i det fönstret.\n\n  --background  hämta mejl utan att visa något fönster\n  --quit        avsluta det Kuvert som är igång",
+                        "Usage: kuvert [mailto:ADDRESS]\n\nIf Kuvert is running already, the message is written in that window.\n\n  --background  get mail without showing a window\n  --quit        end the Kuvert that is running"
                     )
                 );
                 return Ok(());
@@ -38,13 +38,19 @@ fn main() -> cosmic::iced::Result {
                 println!("kuvert {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            _ if a.to_lowercase().starts_with("mailto:") => flags.write = vec![a],
+            "--background" => flags.hidden = true,
+            // Heard by the one that runs; without one there is nothing to do
+            "--quit" => (flags.hidden, flags.args) = (true, vec![app::QUIT.into()]),
+            _ if a.to_lowercase().starts_with("mailto:") => flags.args = vec![a],
             _ => eprintln!("kuvert: {a}?"),
         }
     }
+    let (width, height) = app::SIZE;
+    let (least_width, least_height) = app::LEAST;
     let settings = cosmic::app::Settings::default()
-        .size(Size::new(1280.0, 820.0))
-        .size_limits(Limits::NONE.min_width(420.0).min_height(360.0))
+        .size(Size::new(width, height))
+        .size_limits(Limits::NONE.min_width(least_width).min_height(least_height))
+        .no_main_window(flags.hidden)
         // A message may still be on its way out
         .exit_on_close(false);
     cosmic::app::run_single_instance::<App>(settings, flags)

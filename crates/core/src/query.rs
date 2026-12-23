@@ -1,6 +1,7 @@
 //! What is written in the search field: words, and what the popular mail
 //! programs have taught people to write, such as from:anna has:attachment.
 
+use crate::store::Role;
 use crate::when;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -9,30 +10,88 @@ pub struct Query {
     pub from: Vec<String>,
     pub to: Vec<String>,
     pub subject: Vec<String>,
-    pub files: bool,
-    /// Some(true): only the unread.
+    /// What must not be there, with the column it is about, if any.
+    pub not: Vec<(Column, String)>,
+    /// Some(true): only those with files.
+    pub files: Option<bool>,
     pub unread: Option<bool>,
-    pub starred: bool,
+    pub starred: Option<bool>,
+    pub place: Option<Role>,
+    pub outside: Vec<Role>,
+    /// In bytes.
+    pub larger: Option<u64>,
+    pub smaller: Option<u64>,
     pub after: Option<i64>,
     pub before: Option<i64>,
 }
 
-/// Apart at spaces that are not within quotes.
-fn pieces(s: &str) -> Vec<String> {
-    let (mut v, mut p, mut quoted) = (vec![], String::new(), false);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Any,
+    From,
+    To,
+    Subject,
+}
+
+fn place(s: &str) -> Option<Role> {
+    Some(match s {
+        "inkorgen" | "inkorg" | "inbox" => Role::Inbox,
+        "skickat" | "sent" => Role::Sent,
+        "arkivet" | "arkiv" | "archive" => Role::Archive,
+        "skräpposten" | "skräppost" | "spam" | "junk" => Role::Junk,
+        "papperskorgen" | "trash" => Role::Trash,
+        _ => return None,
+    })
+}
+
+impl Column {
+    fn fts(self) -> &'static str {
+        ["", "people_from:", "people_to:", "subject:"][self as usize]
+    }
+
+    fn imap(self) -> &'static str {
+        ["TEXT", "FROM", "TO", "SUBJECT"][self as usize]
+    }
+}
+
+/// "5M" or "300k".
+fn size(s: &str) -> Option<u64> {
+    let s = s.trim_end_matches('b');
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let unit = match unit {
+        "" => 1,
+        "k" => 1000,
+        "m" => 1_000_000,
+        _ => return None,
+    };
+    n.parse::<u64>().ok()?.checked_mul(unit).filter(|n| *n <= u64::from(u32::MAX))
+}
+
+/// One word for each piece: "anna@b.se" is three to the table.
+fn phrase(column: Column, w: &str) -> Option<String> {
+    let w: Vec<&str> = w.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    (!w.is_empty()).then(|| format!("{}\"{}\"*", column.fts(), w.join(" ")))
+}
+
+/// Apart at spaces that are not within quotes. With "-" first it is about what
+/// is not to be found: true.
+fn pieces(s: &str) -> Vec<(bool, String)> {
+    let (mut v, mut p, mut quoted, mut not) = (vec![], String::new(), false, false);
     for c in s.chars() {
         match c {
             '"' | '”' | '“' => quoted = !quoted,
             c if c.is_whitespace() && !quoted => {
                 if !p.is_empty() {
-                    v.push(std::mem::take(&mut p));
+                    v.push((not, std::mem::take(&mut p)));
                 }
+                not = false;
             }
+            '-' if p.is_empty() && !quoted && !not => not = true,
             c => p.push(c),
         }
     }
     if !p.is_empty() {
-        v.push(p);
+        v.push((not, p));
     }
     v
 }
@@ -40,23 +99,46 @@ fn pieces(s: &str) -> Vec<String> {
 impl Query {
     pub fn parse(s: &str) -> Self {
         let mut q = Self::default();
-        for p in pieces(s) {
+        for (not, p) in pieces(s) {
             let (k, v) = p.split_once(':').unwrap_or(("", &p));
             let (key, value) = (k.to_lowercase(), v.to_lowercase());
             if value.trim().is_empty() {
                 continue;
             }
+            let mut add = |column, words: &str| {
+                let to = match column {
+                    _ if not => return q.not.push((column, words.into())),
+                    Column::Any => &mut q.words,
+                    Column::From => &mut q.from,
+                    Column::To => &mut q.to,
+                    Column::Subject => &mut q.subject,
+                };
+                to.push(words.into());
+            };
             match (key.as_str(), value.as_str()) {
-                ("från" | "from", _) => q.from.push(v.into()),
-                ("till" | "to", _) => q.to.push(v.into()),
-                ("ämne" | "subject", _) => q.subject.push(v.into()),
-                ("har" | "has", "bilaga" | "bilagor" | "fil" | "attachment" | "file") => q.files = true,
-                ("är" | "is", "oläst" | "olästa" | "unread") => q.unread = Some(true),
-                ("är" | "is", "läst" | "lästa" | "read") => q.unread = Some(false),
-                ("är" | "is", "stjärnmärkt" | "stjärnmärkta" | "starred" | "viktigt") => q.starred = true,
-                ("efter" | "after", d) if when::parse_day(d).is_some() => q.after = when::parse_day(d),
-                ("före" | "before" | "innan", d) if when::parse_day(d).is_some() => q.before = when::parse_day(d),
-                _ => q.words.push(p),
+                ("från" | "from", _) => add(Column::From, v),
+                ("till" | "to", _) => add(Column::To, v),
+                ("ämne" | "subject", _) => add(Column::Subject, v),
+                ("har" | "has", "bilaga" | "bilagor" | "fil" | "filer" | "attachment" | "file") => q.files = Some(!not),
+                ("är" | "is", "oläst" | "olästa" | "unread") => q.unread = Some(!not),
+                ("är" | "is", "läst" | "lästa" | "read") => q.unread = Some(not),
+                ("är" | "is", "stjärnmärkt" | "stjärnmärkta" | "starred" | "viktigt") => q.starred = Some(!not),
+                ("efter" | "after", d) if when::parse_day(d).is_some() => {
+                    *(if not { &mut q.before } else { &mut q.after }) = when::parse_day(d)
+                }
+                ("före" | "before" | "innan", d) if when::parse_day(d).is_some() => {
+                    *(if not { &mut q.after } else { &mut q.before }) = when::parse_day(d);
+                }
+                ("större" | "larger", n) if size(n).is_some() => *(if not { &mut q.smaller } else { &mut q.larger }) = size(n),
+                ("mindre" | "smaller", n) if size(n).is_some() => *(if not { &mut q.larger } else { &mut q.smaller }) = size(n),
+                ("i" | "in", r) if place(r).is_some() => {
+                    if not {
+                        q.outside.extend(place(r));
+                    } else {
+                        q.place = place(r);
+                    }
+                }
+                _ => add(Column::Any, &p),
             }
         }
         q
@@ -70,51 +152,88 @@ impl Query {
     /// subject and body. Everything is in quotes, so nothing in it is taken
     /// for the language of FTS5.
     pub fn fts(&self) -> Option<String> {
-        let mut v = vec![];
-        let mut add = |column: &str, words: &[String]| {
-            for w in words {
-                // One word for each piece: "anna@b.se" is three to the table
-                let w: Vec<&str> = w.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-                if !w.is_empty() {
-                    v.push(format!("{column}\"{}\"*", w.join(" ")));
-                }
-            }
-        };
-        add("", &self.words);
-        add("people_from:", &self.from);
-        add("people_to:", &self.to);
-        add("subject:", &self.subject);
+        let of = [(Column::Any, &self.words), (Column::From, &self.from), (Column::To, &self.to), (Column::Subject, &self.subject)];
+        let v: Vec<String> = of.iter().flat_map(|(c, words)| words.iter().filter_map(|w| phrase(*c, w))).collect();
         (!v.is_empty()).then(|| v.join(" AND "))
     }
 
-    /// The same for the mail server.
-    pub fn imap(&self) -> String {
-        let quote = |s: &str| {
-            format!("\"{}\"", s.chars().filter(|c| !c.is_control()).collect::<String>().replace('\\', "\\\\").replace('"', "\\\""))
+    /// The same for those that are not to be shown.
+    pub fn fts_not(&self) -> Option<String> {
+        let v: Vec<String> = self.not.iter().filter_map(|(c, w)| phrase(*c, w)).collect();
+        (!v.is_empty()).then(|| v.join(" OR "))
+    }
+
+    /// The same for the mail server. Each word with other letters than ASCII
+    /// ends one part with how long it is, and begins the next.
+    pub fn imap(&self) -> Vec<String> {
+        let mut parts = vec![String::new()];
+        let mut add = |s: &str, word: Option<&str>| {
+            let last = parts.last_mut().expect("never empty");
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(s);
+            let Some(w) = word else { return };
+            let w: String = w.chars().filter(|c| !c.is_control()).collect();
+            if w.is_ascii() {
+                last.push_str(&format!(" \"{}\"", w.replace('\\', "\\\\").replace('"', "\\\"")));
+            } else {
+                last.push_str(&format!(" {{{}}}", w.len()));
+                parts.push(w);
+            }
         };
-        let mut v: Vec<String> = vec![];
-        for (k, words) in [("TEXT", &self.words), ("FROM", &self.from), ("TO", &self.to), ("SUBJECT", &self.subject)] {
-            v.extend(words.iter().map(|w| format!("{k} {}", quote(w))));
+        for (c, words) in [(Column::Any, &self.words), (Column::From, &self.from), (Column::To, &self.to), (Column::Subject, &self.subject)]
+        {
+            words.iter().for_each(|w| add(c.imap(), Some(w)));
         }
+        self.not.iter().for_each(|(c, w)| add(&format!("NOT {}", c.imap()), Some(w)));
         match self.unread {
-            Some(true) => v.push("UNSEEN".into()),
-            Some(false) => v.push("SEEN".into()),
+            Some(true) => add("UNSEEN", None),
+            Some(false) => add("SEEN", None),
             None => {}
         }
-        if self.starred {
-            v.push("FLAGGED".into());
+        if let Some(is) = self.starred {
+            add(if is { "FLAGGED" } else { "UNFLAGGED" }, None);
+        }
+        if let Some(n) = self.larger {
+            add(&format!("LARGER {n}"), None);
+        }
+        if let Some(n) = self.smaller {
+            add(&format!("SMALLER {n}"), None);
         }
         if let Some(t) = self.after {
-            v.push(format!("SINCE {}", when::imap_day(t)));
+            add(&format!("SINCE {}", when::imap_day(t)), None);
         }
         if let Some(t) = self.before {
-            v.push(format!("BEFORE {}", when::imap_day(t)));
+            add(&format!("BEFORE {}", when::imap_day(t)), None);
         }
-        if v.is_empty() {
-            v.push("ALL".into());
+        if parts == [""] {
+            parts[0].push_str("ALL");
         }
-        let s = v.join(" ");
-        if s.is_ascii() { s } else { format!("CHARSET UTF-8 {s}") }
+        parts
+    }
+
+    /// For a server that only knows ASCII, as Outlook's: the longest piece of
+    /// each word that it can look for. That finds more than what was asked
+    /// for, and the rest is told apart here. None when nothing is left.
+    pub fn plain(&self) -> Option<Self> {
+        let less = |words: &[String]| -> Vec<String> {
+            words
+                .iter()
+                .filter_map(|w| w.split(|c: char| !c.is_ascii()).max_by_key(|p| p.len()).filter(|p| p.trim().len() > 2).map(String::from))
+                .collect()
+        };
+        // What is not to be there cannot be cut: that would hide too much
+        let not = self.not.iter().filter(|(_, w)| w.is_ascii()).cloned().collect();
+        let q = Self {
+            not,
+            words: less(&self.words),
+            from: less(&self.from),
+            to: less(&self.to),
+            subject: less(&self.subject),
+            ..self.clone()
+        };
+        [&q.words, &q.from, &q.to, &q.subject].iter().any(|v| !v.is_empty()).then_some(q)
     }
 }
 
@@ -126,9 +245,25 @@ mod tests {
     fn what_can_be_written() {
         let q = Query::parse("möte från:anna@b.se \"god jul\" har:bilaga is:unread efter:2026-01-01 http://a.se");
         assert_eq!(q.words, ["möte", "god jul", "http://a.se"]);
-        assert_eq!((q.from[0].as_str(), q.files, q.unread, q.after.is_some()), ("anna@b.se", true, Some(true), true));
+        assert_eq!((q.from[0].as_str(), q.files, q.unread, q.after.is_some()), ("anna@b.se", Some(true), Some(true), true));
         assert_eq!(Query::parse("före:igår").words, ["före:igår"]);
         assert!(Query::parse("  \" ").is_empty());
+    }
+
+    #[test]
+    fn what_is_not_to_be_there() {
+        let q = Query::parse("faktura -påminnelse -från:bo -\"god jul\" \"-5 grader\" e-post -är:läst -har:bilaga i:skickat större:5MB");
+        assert_eq!(q.words, ["faktura", "-5 grader", "e-post"]);
+        assert_eq!(q.not, [(Column::Any, "påminnelse".into()), (Column::From, "bo".into()), (Column::Any, "god jul".into())]);
+        assert_eq!((q.unread, q.files, q.place, q.larger), (Some(true), Some(false), Some(Role::Sent), Some(5_000_000)));
+        assert_eq!(q.fts_not().unwrap(), "\"påminnelse\"* OR people_from:\"bo\"* OR \"god jul\"*");
+        assert_eq!(Query::parse("a -b -från:c larger:10k").imap(), ["TEXT \"a\" NOT TEXT \"b\" NOT FROM \"c\" LARGER 10000"]);
+        assert_eq!(Query::parse("segelbåten -möte -x").plain().unwrap().imap(), ["TEXT \"segelb\" NOT TEXT \"x\""]);
+        let q = Query::parse("-i:papperskorgen -större:5M -före:2026-01-01 -efter:2026-02-01");
+        assert!(q.words.is_empty() && q.not.is_empty() && q.larger.is_none() && q.place.is_none());
+        assert_eq!((q.outside, q.smaller), (vec![Role::Trash], Some(5_000_000)));
+        assert_eq!((q.after, q.before), (when::parse_day("2026-01-01"), when::parse_day("2026-02-01")));
+        assert_eq!(Query::parse("i:köket större:x - --a").words, ["i:köket", "större:x"]);
     }
 
     #[test]
@@ -137,8 +272,11 @@ mod tests {
         assert_eq!(q.fts().unwrap(), "\"ab OR NEAR från x ämne hej då\"*");
         assert_eq!(Query::parse("ämne:hej-då").fts().unwrap(), "subject:\"hej då\"*");
         assert!(Query::parse("***").fts().is_none());
-        assert_eq!(Query::parse("a\\ är:oläst").imap(), "TEXT \"a\\\\\" UNSEEN");
-        assert!(Query::parse("möte").imap().starts_with("CHARSET UTF-8 TEXT"));
-        assert!(!Query::parse("a\r\nb:x").imap().contains('\n'));
+        assert_eq!(Query::parse("a\\ är:oläst").imap(), ["TEXT \"a\\\\\" UNSEEN"]);
+        assert_eq!(Query::parse("möte ab från:åsa är:läst").imap(), ["TEXT {5}", "möte TEXT \"ab\" FROM {4}", "åsa SEEN"]);
+        assert_eq!(Query::parse("har:bilaga").imap(), ["ALL"]);
+        assert!(!Query::parse("a\r\nb:x").imap().concat().contains('\n'));
+        assert_eq!(Query::parse("segelbåten möte").plain().unwrap().imap(), ["TEXT \"segelb\""]);
+        assert!(Query::parse("möte").plain().is_none());
     }
 }

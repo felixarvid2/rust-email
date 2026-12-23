@@ -19,6 +19,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Alla konton i en inkorg, med en färg för varje | Thunderbird, Apple Mail, Mimestream | |
 | Mejl från människor för sig, notiser och nyhetsbrev för sig | Gmail, Outlook, Superhuman | Ctrl+Tab |
 | Ångra skickat, 5 till 30 sekunder | Gmail | Ctrl+Z |
+| Skicka och arkivera samtalet på en gång | Gmail, Superhuman | Ctrl+Skift+Enter |
 | Snooza, och skicka senare | Gmail, Spark | Ctrl+B |
 | Allt i ett fält: kommandon, mappar och sökning | Superhuman | Ctrl+K |
 | En bokstav räcker: `e` arkiverar, `r` svarar, `j` och `k` bläddrar | Gmail | F1 visar alla |
@@ -26,8 +27,22 @@ Microsoft. Det är gratis och tar några minuter, se
 | Bilder på nätet hämtas först när du säger till | Apple Mail, Thunderbird | |
 | Första mejlet från en ny avsändare märks ut | HEY | |
 | Avanmälan med ett tryck | Gmail, Apple Mail | |
-| Sök med `från:anna har:bilaga efter:2026-01-01` | Gmail | Ctrl+F |
+| Alla prenumerationer på ett ställe, de du läser minst först | Gmail, Outlook | |
+| Sök med `från:anna har:bilaga -utkast större:5M i:skickat` | Gmail | Ctrl+F |
 | Sammanfatta, föreslå svar, skriv åt mig | Gmail, Superhuman, Spark | Ctrl+J |
+| Svara på kallelser direkt i mejlet | Gmail, Outlook, Apple Mail | |
+| Tysta ett samtal, blockera en avsändare | Gmail, Outlook | `m` |
+| Lägg alltid mejl från en avsändare i en viss mapp, som skapas på stället | Gmail, Outlook, Thunderbird | `v` |
+| Påminnelse om ingen svarar | Gmail, Superhuman, Spark | |
+| Mallar för det du ofta skriver | Gmail, Outlook, Spark | |
+| Skriv från fler av dina adresser, och svara från den mejlet kom till | Gmail, Outlook, Thunderbird | |
+| Fortsätt på ett utkast från telefonen | Gmail, Apple Mail | |
+| Arkivera eller markera som läst direkt i notisen | Gmail på Android | |
+| Dra in filer i mejlet, eller spara ett mejl som fil | Thunderbird, Apple Mail | |
+| Högerklick för allt som går att göra, Skift och Ctrl för att markera flera | Thunderbird, Outlook, Apple Mail | |
+| Dra mejl till en mapp, arkivet eller papperskorgen | Alla stora klienter | |
+| Större eller mindre text i mejlen, och en tätare lista | Gmail, Thunderbird, Outlook | Ctrl +/− |
+| Mejl hämtas och skickas när fönstret är stängt | Thunderbird, Outlook | |
 
 | Skriva | Ctrl+K |
 |---|---|
@@ -43,11 +58,16 @@ Finns agenten från LFS-bygget (`/etc/ai/agent.toml`) på datorn kan den:
 - **föreslå tre svar** att välja mellan och ändra i
 - **skriva åt dig** från några ord, eller göra ditt utkast kortare, vänligare,
   mer formellt eller rättstavat. Ångra tar tillbaka det gamla
+- **låta som du**: kryssa för det, så läser den några mejl du har skickat, helst
+  till samma mottagare, och skriver på samma sätt
 - **översätta** ett mejl
 - bedöma om ett mejl **är äkta**
 - berätta om **dagens post** i korthet
+- ta reda på **vem som väntar på svar**, det mest brådskande först
+- **hitta datum och tider** i ett mejl och göra dem till händelser, som du
+  lägger i Google Kalender eller Outlook med ett tryck, eller sparar som fil
 - **städa inkorgen**: förslag för varje mejl, som du bockar av
-- **svara på frågor** om samtalet eller listan
+- **svara på frågor** om samtalet eller listan, och på följdfrågor
 - **hitta** mejl utifrån vad du minns: skriv det i Ctrl+K eller i sökfältet
 
 ![Förslag för hela inkorgen, att bocka av](docs/stada.png)
@@ -66,6 +86,24 @@ Ett mejl kan vara skrivet för att lura en AI. Därför gäller det här:
 - Engångskoder, lösenord och det som står efter `?` i länkar tas bort innan
   något skickas, liksom det som `[privacy]` i `agent.toml` nämner.
 - Länkar i agentens svar går inte att trycka på.
+- Goose sparar själv sina tio senaste frågor till modellen i
+  `~/.local/state/goose/logs`, som bara du kan läsa. Där kan alltså text ur
+  mejl ligga kvar en tid.
+
+## I bakgrunden
+
+Stänger du fönstret fortsätter Kuvert att hämta och skicka mejl, och säger till
+när det kommer något. **Ctrl+Q** avslutar helt. I inställningarna går det att
+stänga av, och att låta Kuvert börja när du loggar in på datorn. Från en
+terminal:
+
+```bash
+kuvert --background
+```
+
+```bash
+kuvert --quit
+```
 
 ## Säkerheten
 
@@ -122,9 +160,12 @@ tools/kontroll.sh
 
 ## Begränsningar
 
-- Snooze, utkast och *skicka senare* finns bara på den här datorn. Ett mejl som
-  ska skickas senare går iväg när Kuvert är igång.
-- Bara Google och Microsoft. Kalender och kontakter ingår inte.
+- Snooze, påminnelser, mallar, blockeringar, *skicka senare* och vad som alltid
+  går till en mapp finns bara på den här datorn, och sköts när Kuvert är igång,
+  med eller utan fönster.
+- Utkast som du börjat på i telefonen syns här, men de du börjar på här syns
+  inte där.
+- Bara Google och Microsoft. Någon egen kalender eller adressbok finns inte.
 - Provat mot testservrarna, ännu inte mot riktiga konton hos Google och
   Microsoft.
 

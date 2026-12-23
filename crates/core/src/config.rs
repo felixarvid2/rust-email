@@ -67,16 +67,29 @@ pub struct Config {
     pub undo_seconds: u32,
     /// Important, notices and newsletters apart in the inbox.
     pub split: bool,
+    /// Two rows for each conversation in the list, and not three.
+    pub dense: bool,
     /// Single letters do things, as in Gmail.
     pub letter_keys: bool,
     pub notify: bool,
+    /// Goes on getting mail when its window is closed.
+    pub background: bool,
+    /// The user has been told of that.
+    pub background_told: bool,
+    /// How large the text in the messages is, in percent.
+    pub text_size: u32,
     /// Senders whose pictures are fetched from the network without asking.
     pub pictures_from: Vec<String>,
+    /// Accounts that Microsoft does not let send with SMTP.
+    pub no_smtp: Vec<String>,
     /// The one that the user has let read mail that is asked about:
     /// "" for this computer, otherwise the provider's name.
     pub agent_reader: Option<String>,
     /// Only ask the agent when the model runs on this computer.
     pub agent_only_here: bool,
+    /// What it writes is to sound like the user: it reads some of what the
+    /// user has sent.
+    pub agent_style: bool,
     pub oauth: Clients,
 }
 
@@ -87,9 +100,15 @@ impl Default for Config {
             split: true,
             letter_keys: true,
             notify: true,
+            background: true,
+            background_told: false,
+            text_size: 100,
+            dense: false,
             pictures_from: vec![],
+            no_smtp: vec![],
             agent_reader: None,
             agent_only_here: false,
+            agent_style: false,
             oauth: Clients::default(),
         }
     }
@@ -115,9 +134,34 @@ impl Config {
         write_private(&config_dir().join("config.toml"), text.as_bytes()).map_err(|e| e.to_string())
     }
 
+    /// To multiply sizes with, whatever has been written in the file.
+    pub fn scale(&self) -> f32 {
+        self.text_size.clamp(80, 200) as f32 / 100.0
+    }
+
     pub fn pictures_ok(&self, sender: &str) -> bool {
         self.pictures_from.iter().any(|s| s.eq_ignore_ascii_case(sender))
     }
+}
+
+const AUTOSTART: &str =
+    "[Desktop Entry]\nType=Application\nName=Kuvert\nIcon=se.kuvert.Kuvert\nExec=kuvert --background\nTerminal=false\nNoDisplay=true\n";
+
+fn autostart_file() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config"));
+    base.join("autostart/se.kuvert.Kuvert.desktop")
+}
+
+/// Whether Kuvert begins when the user logs in to the computer.
+pub fn autostart() -> bool {
+    fs::read_to_string(autostart_file()).is_ok_and(|s| !s.lines().any(|l| l.trim().eq_ignore_ascii_case("hidden=true")))
+}
+
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    let p = autostart_file();
+    let r = if on { write_private(&p, AUTOSTART.as_bytes()) } else { fs::remove_file(&p) };
+    r.or_else(|e| if !on && e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+        .map_err(|e| format!("{}: {e}", p.display()))
 }
 
 #[cfg(test)]

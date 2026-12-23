@@ -19,6 +19,8 @@ pub enum Cmd {
     Read,
     Unread,
     Snooze,
+    Mute,
+    Block,
     MoveTo,
     Undo,
     Next,
@@ -34,12 +36,18 @@ pub enum Cmd {
     Replies,
     Translate,
     Check,
+    Events,
     Brief,
+    Waiting,
     Tidy,
     Sync,
+    Lists,
     OnlyUnread,
     NextTab,
     Sidebar,
+    Larger,
+    Smaller,
+    UsualSize,
     Inbox,
     Starred,
     Snoozed,
@@ -55,7 +63,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 53] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -68,6 +76,8 @@ impl Cmd {
         Self::Read,
         Self::Unread,
         Self::Snooze,
+        Self::Mute,
+        Self::Block,
         Self::MoveTo,
         Self::Undo,
         Self::Next,
@@ -83,12 +93,18 @@ impl Cmd {
         Self::Replies,
         Self::Translate,
         Self::Check,
+        Self::Events,
         Self::Brief,
+        Self::Waiting,
         Self::Tidy,
         Self::Sync,
+        Self::Lists,
         Self::OnlyUnread,
         Self::NextTab,
         Self::Sidebar,
+        Self::Larger,
+        Self::Smaller,
+        Self::UsualSize,
         Self::Inbox,
         Self::Starred,
         Self::Snoozed,
@@ -117,6 +133,8 @@ impl Cmd {
             Self::Read => tr("Markera som läst", "Mark as read"),
             Self::Unread => tr("Markera som oläst", "Mark as unread"),
             Self::Snooze => tr("Snooza", "Snooze"),
+            Self::Mute => tr("Tysta samtalet", "Mute the conversation"),
+            Self::Block => tr("Blockera avsändaren", "Block the sender"),
             Self::MoveTo => tr("Flytta till mapp", "Move to folder"),
             Self::Undo => tr("Ångra", "Undo"),
             Self::Next => tr("Nästa", "Next"),
@@ -132,12 +150,17 @@ impl Cmd {
             Self::Replies => tr("Föreslå svar", "Suggest replies"),
             Self::Translate => tr("Översätt", "Translate"),
             Self::Check => tr("Är det äkta?", "Is it genuine?"),
+            Self::Events => tr("Till kalendern", "To the calendar"),
             Self::Brief => tr("Dagens post i korthet", "The day's mail in short"),
+            Self::Waiting => tr("Vem väntar på svar?", "Who waits for an answer?"),
             Self::Tidy => tr("Städa inkorgen", "Tidy the inbox"),
             Self::Sync => tr("Hämta mejl", "Get mail"),
             Self::OnlyUnread => tr("Visa bara olästa", "Show only unread"),
             Self::NextTab => tr("Nästa flik", "Next tab"),
             Self::Sidebar => tr("Sidofältet", "The sidebar"),
+            Self::Larger => tr("Större text i mejlen", "Larger text in the messages"),
+            Self::Smaller => tr("Mindre text i mejlen", "Smaller text in the messages"),
+            Self::UsualSize => tr("Vanlig textstorlek", "The usual text size"),
             Self::Inbox => tr("Inkorgen", "Inbox"),
             Self::Starred => tr("Stjärnmärkt", "Starred"),
             Self::Snoozed => tr("Snoozat", "Snoozed"),
@@ -147,10 +170,26 @@ impl Cmd {
             Self::Spammed => tr("Skräpposten", "Spam"),
             Self::Trash => tr("Papperskorgen", "Trash"),
             Self::Login => tr("Lägg till konto", "Add account"),
+            Self::Lists => tr("Prenumerationer", "Subscriptions"),
             Self::Settings => tr("Inställningar", "Settings"),
             Self::Keys => tr("Kortkommandon", "Keyboard shortcuts"),
             Self::Quit => tr("Avsluta", "Quit"),
         }
+    }
+
+    pub fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Self::Agent
+                | Self::Summary
+                | Self::Replies
+                | Self::Translate
+                | Self::Check
+                | Self::Events
+                | Self::Brief
+                | Self::Waiting
+                | Self::Tidy
+        )
     }
 
     pub fn icon(self) -> &'static str {
@@ -167,6 +206,8 @@ impl Cmd {
             Self::Read => "kuvert:mail-open",
             Self::Unread | Self::OnlyUnread => "kuvert:mail",
             Self::Snooze | Self::Snoozed => "kuvert:snooze",
+            Self::Mute => "kuvert:mute",
+            Self::Block => "kuvert:block",
             Self::MoveTo => "folder-symbolic",
             Self::Undo => "edit-undo-symbolic",
             Self::Next => "pan-down-symbolic",
@@ -176,14 +217,19 @@ impl Cmd {
             Self::Choose | Self::ChooseAll => "object-select-symbolic",
             Self::Find => "system-search-symbolic",
             Self::Palette | Self::Keys => "input-keyboard-symbolic",
-            Self::Agent | Self::Summary | Self::Replies | Self::Brief | Self::Tidy => "kuvert:agent",
+            Self::Agent | Self::Summary | Self::Replies | Self::Brief | Self::Waiting | Self::Tidy => "kuvert:agent",
             Self::Translate => "kuvert:translate",
             Self::Check => "kuvert:shield",
+            Self::Events => "kuvert:calendar",
             Self::Sync => "view-refresh-symbolic",
             Self::Sidebar => "kuvert:sidebar",
+            Self::Larger => "kuvert:larger",
+            Self::Smaller => "kuvert:smaller",
+            Self::UsualSize => "kuvert:usual",
             Self::Sent => "kuvert:sent",
             Self::Drafts => "edit-symbolic",
             Self::Login => "list-add-symbolic",
+            Self::Lists => "kuvert:lists",
             Self::Settings => "emblem-system-symbolic",
             Self::Quit => "window-close-symbolic",
         }
@@ -203,6 +249,7 @@ impl Cmd {
             Self::Read => ("", "Shift+I"),
             Self::Unread => ("Ctrl+U", "Shift+U"),
             Self::Snooze => ("Ctrl+B", "b"),
+            Self::Mute => ("", "m"),
             Self::MoveTo => ("Ctrl+Shift+V", "v"),
             Self::Undo => ("Ctrl+Z", "z"),
             Self::Next => ("↓", "j"),
@@ -217,6 +264,9 @@ impl Cmd {
             Self::Sync => ("F5", ""),
             Self::NextTab => ("Ctrl+Tab", ""),
             Self::Sidebar => ("F9", ""),
+            Self::Larger => ("Ctrl++", ""),
+            Self::Smaller => ("Ctrl+-", ""),
+            Self::UsualSize => ("Ctrl+0", ""),
             Self::Inbox => ("Ctrl+1", "g i"),
             Self::Starred => ("Ctrl+2", "g s"),
             Self::Snoozed => ("Ctrl+3", "g b"),
@@ -267,6 +317,10 @@ impl Cmd {
             ("f", false) => Self::Find,
             ("k", false) => Self::Palette,
             ("j", false) => Self::Agent,
+            // "=" is where "+" is on many keyboards
+            ("+" | "=", _) => Self::Larger,
+            ("-" | "_", _) => Self::Smaller,
+            ("0", _) => Self::UsualSize,
             ("1", _) => Self::Inbox,
             ("2", _) => Self::Starred,
             ("3", _) => Self::Snoozed,
@@ -303,6 +357,10 @@ mod tests {
         assert_eq!(Cmd::from_letter("u", false), Some(Cmd::Back));
         assert_eq!(Cmd::from_letter("a", true), Some(Cmd::Archived));
         assert_eq!(Cmd::from_letter("", false).map(Cmd::title), None);
+        // Each has its sign, whatever the theme has
+        for c in Cmd::ALL {
+            assert!(crate::icons::body(c.icon()).is_some(), "{c:?}");
+        }
         // No two do the same
         for (i, a) in Cmd::ALL.iter().enumerate() {
             for b in &Cmd::ALL[i + 1..] {

@@ -59,9 +59,9 @@ async fn browse(url: &str) {
     assert!(page.contains("Kuvert"), "{page}");
 }
 
-async fn log_in(p: Provider) -> (kuvert_core::oauth::LoggedIn, Client) {
+async fn log_in(p: Provider, other: bool) -> (kuvert_core::oauth::LoggedIn, Client) {
     let client = Client { client_id: p.word().into(), client_secret: String::new() };
-    let l = Login::start(p, client.clone(), None).await.unwrap();
+    let l = Login::start(p, client.clone(), None, other).await.unwrap();
     let url = l.url.clone();
     let (done, ()) = tokio::join!(l.finish(), browse(&url));
     (done.unwrap(), client)
@@ -126,7 +126,7 @@ async fn story(servers: &Servers) {
     let (mut engine, mut rx) = Engine::new(store.clone(), secrets.clone());
 
     // ── The first time
-    let (l, client) = log_in(Provider::Google).await;
+    let (l, client) = log_in(Provider::Google, false).await;
     assert_eq!((l.email.as_str(), l.name.as_str()), ("sam@example.com", "Sam Ek"));
     let me = engine.add(l, client).await.unwrap();
     online(&mut rx).await;
@@ -238,12 +238,53 @@ async fn story(servers: &Servers) {
     engine.tell(me, Command::Search(q));
     assert_eq!(until(&mut rx, "an answer", |e| matches!(e, Event::Searched(..))).await, Event::Searched(me, Ok(0)));
 
+    // ── A folder that was not there, and one that the server will not have
+    engine.tell(me, Command::NewFolder("Räkningar & kvitton".into()));
+    soon("a new folder", || store.folders().unwrap().iter().any(|f| f.title == "Räkningar & kvitton" && f.role == Role::Other)).await;
+    engine.tell(me, Command::NewFolder("Räkningar & kvitton".into()));
+    until(&mut rx, "a refusal", |e| matches!(e, Event::Refused(_))).await;
+
     // ── Another account beside the first
-    let (l, client) = log_in(Provider::Microsoft).await;
+    let (l, client) = log_in(Provider::Microsoft, false).await;
     let other = engine.add(l, client).await.unwrap();
     until(&mut rx, "the other online", |e| *e == Event::State(other, State::Online)).await;
     assert!(find(&store, INBOX, "Till hotmail").is_some_and(|r| r.account == other));
     assert_eq!(store.list(&Filter { account: Some(me), ..Filter::new(INBOX) }).unwrap().len(), 3);
+
+    // ── One that may not send as usual: first the user is asked to log in
+    // again, and then it goes the other way
+    http.post(format!("http://127.0.0.1:{}/close", servers.http)).body("sam.ek@hotmail.example").send().await.unwrap();
+    let d = Draft {
+        to: "Bo <bo@example.net>".into(),
+        subject: "Andra vägen".into(),
+        body: "Räksmörgås".into(),
+        remind: Some(2),
+        ..Draft::default()
+    };
+    let b = d.build(&Address::new("Sam Ek", "sam.ek@hotmail.example")).unwrap();
+    let id = store.send(other, &d, &b, when::now()).unwrap();
+    engine.tell(other, Command::Work);
+    until(&mut rx, "that it is closed", |e| *e == Event::NoSmtp(other)).await;
+    until(&mut rx, "not sent", |e| matches!(e, Event::NotSent(n, _) if *n == id)).await;
+    let (l, client) = log_in(Provider::Microsoft, true).await;
+    assert_eq!(engine.add(l, client).await.unwrap(), other);
+    until(&mut rx, "sent the other way", |e| *e == Event::Sent(id)).await;
+    let log = std::fs::read_to_string(servers.log.path()).unwrap();
+    assert!(log.lines().any(|l| l == "other way"));
+    soon("among the sent", || find(&store, View::Role(Role::Sent), "Andra vägen").is_some()).await;
+    // The server has called it something else, and it is still waited for
+    soon("a reminder", || {
+        let r = find(&store, View::Role(Role::Sent), "Andra vägen").unwrap();
+        store.message(r.messages[0]).unwrap().unwrap().snoozed.is_some()
+    })
+    .await;
+    // One that somebody would get in secret does not go at all
+    let d = Draft { bcc: "dold@example.net".into(), ..d };
+    let b = d.build(&Address::new("Sam Ek", "sam.ek@hotmail.example")).unwrap();
+    let id = store.send(other, &d, &b, when::now()).unwrap();
+    engine.tell(other, Command::Work);
+    until(&mut rx, "why not", |e| matches!(e, Event::NotSent(n, _) if *n == id)).await;
+    store.unsend(id).unwrap();
 
     // ── Begun again with what is kept: nothing is new, all is there
     drop(engine);

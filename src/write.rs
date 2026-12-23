@@ -9,19 +9,22 @@ use cosmic::iced::advanced::text::Wrapping;
 use cosmic::iced::advanced::widget::Operation;
 use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
 use cosmic::iced::alignment::Vertical;
+use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::{Length, Rectangle};
-use cosmic::widget::{Id, button, column, container, popover, row, text, text_editor, text_input};
+use cosmic::widget::{Id, button, checkbox, column, container, popover, row, text, text_editor, text_input};
 use kuvert_core::address::Address;
 use kuvert_core::ask::Tone;
 use kuvert_core::compose::{self, Draft, Kind};
+use kuvert_core::html::{Block, Source};
 use kuvert_core::{files, size, sv, tr, when};
 
 use crate::app::{App, Menu, Message, Overlay, Task, Undo, blocking, future};
 use crate::art;
+use crate::cmd::Cmd;
 use crate::dialogs::Dialog;
 use crate::panel::PanelMessage;
 use crate::reader::{menu, paper, plate};
-use crate::style::{Look, act, choice, color, dot, fill, gap, icon_button, line, small, tinted};
+use crate::style::{Look, act, choice, color, dot, fill, gap, icon_button, line, quiet, small, tinted};
 
 /// Seconds of quiet after which a draft is kept.
 const REST: u64 = 2;
@@ -32,6 +35,9 @@ pub enum Field {
     Cc,
     Bcc,
 }
+
+/// What was put in the archive when an answer was sent.
+type Moves = Vec<(i64, kuvert_core::store::Op)>;
 
 #[derive(Debug, Clone)]
 pub enum WriteMessage {
@@ -44,32 +50,49 @@ pub enum WriteMessage {
     Next(Option<Field>),
     Body(text_editor::Action),
     MoreFields,
-    From(i64),
+    /// The account, and which of its other addresses, if any.
+    From(i64, String),
     Bold,
     Italic,
     List,
     AddFiles,
     Added(Vec<PathBuf>),
+    /// Files are held over the window, or no longer.
+    Over(bool),
+    Dropped(Vec<u8>),
     DropFile(usize),
     NoQuote,
     ShowQuote,
     Save(u64),
     /// At once, or at a time.
     Send(Option<i64>),
+    /// At once, and the conversation leaves the inbox.
+    SendArchive,
     /// The user has seen what there is to doubt.
     SendAnyway(Option<i64>),
-    Queued(Result<i64, String>, Option<i64>),
+    Queued(u64, Result<(i64, Moves), String>, Option<i64>),
+    /// Days until the user wants to know that nobody has answered.
+    Remind(Option<u32>),
+    Template(i64),
+    KeepTemplate,
     Close,
     Discard,
     Ready(Box<Draft>, i64),
+    /// One from the server, and what the user has to know of it.
+    GoOn(Box<Draft>, i64, String),
+    /// All of a draft on the server has to be fetched first.
+    NotHere(i64, i64),
     /// The field for the agent.
     Agent,
     Wish(String),
     AskAgent,
+    /// The agent is to write as the user does.
+    LikeMe(bool),
     Tone(Tone),
 }
 
 pub struct Writing {
+    pub id: u64,
     pub account: i64,
     pub draft: Draft,
     pub body: text_editor::Content<cosmic::Renderer>,
@@ -83,6 +106,10 @@ pub struct Writing {
     suggested: Vec<Address>,
     field: Field,
     sending: bool,
+    /// What it answers goes to the archive when it is sent.
+    archive: bool,
+    /// Files are held over it.
+    over: bool,
     /// The agent's field is open, and what is written in it.
     pub agent: bool,
     pub wish: String,
@@ -90,10 +117,32 @@ pub struct Writing {
     pub busy: bool,
 }
 
+/// The files of a message that is sent on are copies that are gone when the
+/// session ends, but the message is still there.
+fn again(store: &kuvert_core::store::Store, d: &mut Draft) {
+    if d.files.iter().all(|p| p.exists()) {
+        return;
+    }
+    let named = store.body_named(&d.source).ok().flatten();
+    for (path, id, index) in &mut d.carried {
+        let Some(old) = d.files.iter_mut().find(|p| *p == path && !p.exists()) else { continue };
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let raw = named.clone().or_else(|| store.body(*id).ok().flatten()).unwrap_or_default();
+        if let Some(p) = kuvert_core::message::attachment(&raw, *index).and_then(|b| files::temporary(&name, &b).ok()) {
+            old.clone_from(&p);
+            *path = p;
+        }
+    }
+}
+
 impl Writing {
     pub fn set_text(&mut self, s: &str) {
         self.body = text_editor::Content::with_text(s);
         self.turn += 1;
+    }
+
+    pub fn is_kept_as(&self, id: i64) -> bool {
+        self.saved == Some(id)
     }
 
     pub fn touched(&mut self) {
@@ -216,8 +265,13 @@ impl App {
     }
 
     /// Opens a draft, and puts away the one that is open.
-    pub fn edit(&mut self, account: i64, draft: Draft, saved: Option<i64>) -> Task {
+    pub fn edit(&mut self, account: i64, mut draft: Draft, saved: Option<i64>) -> Task {
         let away = self.put_away();
+        self.going_on = None;
+        if let Some(post) = &self.post {
+            again(&post.store, &mut draft);
+        }
+        let id = self.id();
         self.overlay = None;
         self.menu = None;
         let focus = if draft.to.trim().is_empty() {
@@ -229,6 +283,7 @@ impl App {
         };
         let more = !draft.cc.trim().is_empty() || !draft.bcc.trim().is_empty();
         self.writing = Some(Writing {
+            id,
             account,
             body: text_editor::Content::with_text(&draft.body),
             draft,
@@ -240,6 +295,8 @@ impl App {
             suggested: vec![],
             field: Field::To,
             sending: false,
+            archive: false,
+            over: false,
             agent: false,
             wish: String::new(),
             busy: false,
@@ -253,7 +310,7 @@ impl App {
         let id = match self.open.as_ref().filter(|c| c.thread == thread && !c.letters.is_empty()) {
             Some(c) => c.answered(&own).map(|l| l.m.id),
             None => {
-                self.then = Some(kind);
+                self.then = Some((kind, thread));
                 return self.open_thread(thread);
             }
         };
@@ -266,6 +323,8 @@ impl App {
         let (head, account, own) = (l.m.head.clone(), l.m.account, self.own());
         let mut d = Draft::answer(kind, &head, &r.body.page.words(false, true), &own);
         d.body = self.signature(account);
+        // From the address that it was sent to
+        d.from = self.account_of(account).map(|a| a.reached(&head)).unwrap_or_default();
         // Also those that stood in the text, as that is written anew
         let all = r.body.attachments.clone();
         let Some(post) = self.post.clone().filter(|_| kind == Kind::Forward && !all.is_empty()) else {
@@ -275,14 +334,81 @@ impl App {
         blocking(
             move || {
                 let raw = post.store.body(id).ok().flatten().unwrap_or_default();
+                d.source = post.store.name_of(id).unwrap_or_default();
                 for a in all {
                     if let Some(p) = kuvert_core::message::attachment(&raw, a.index).and_then(|b| files::temporary(&a.name, &b).ok()) {
+                        d.carried.push((p.clone(), id, a.index));
                         d.files.push(p);
                     }
                 }
                 (d, account)
             },
             |(d, a)| say(WriteMessage::Ready(Box::new(d), a)),
+        )
+    }
+
+    /// Opens a draft that was begun in another program.
+    pub fn go_on(&mut self, id: i64, account: i64) -> Task {
+        let Some(post) = self.post.clone() else { return Task::none() };
+        let store = post.store.clone();
+        let me = self.account_of(account).cloned();
+        let read = move || {
+            let Some(mut d) = store.draft_from(id)? else { return Ok(None) };
+            let raw = store.body(id)?.unwrap_or_default();
+            let body = kuvert_core::message::body(&raw);
+            let mut lost = vec![];
+            if let Some(me) = me {
+                let from = kuvert_core::message::head(&raw).from;
+                d.from = me.others().into_iter().find(|o| from.is(o)).unwrap_or_default();
+                if d.from.is_empty() && !from.email.is_empty() && !from.is(&me.email) {
+                    lost.push(if sv() {
+                        format!("Utkastet skrevs från {}, men skickas från {}.", from.email, me.email)
+                    } else {
+                        format!("The draft was written from {}, but is sent from {}.", from.email, me.email)
+                    });
+                }
+            }
+            if body.page.blocks.iter().any(|b| matches!(b, Block::Image { source: Source::Remote(_), .. })) {
+                lost.push(tr("Bilderna i texten följer inte med.", "The pictures in the text do not come along.").into());
+            }
+            for a in body.attachments {
+                // One that is left out here would be missing when it is sent
+                let b = kuvert_core::message::attachment(&raw, a.index).ok_or_else(|| a.name.clone())?;
+                let p = files::temporary(&a.name, &b)?;
+                d.carried.push((p.clone(), id, a.index));
+                d.files.push(p);
+            }
+            Ok(Some((d, lost.join(" "))))
+        };
+        blocking(read, move |r: Result<Option<(Draft, String)>, String>| match r {
+            Ok(Some((d, lost))) => say(WriteMessage::GoOn(Box::new(d), account, lost)),
+            Ok(None) => say(WriteMessage::NotHere(id, account)),
+            Err(e) => Message::Done(Err(e)),
+        })
+    }
+
+    /// Throws a draft away, here and on the server, where it can be found in
+    /// the trash.
+    pub fn discard(&mut self, saved: Option<i64>, account: i64, draft: Draft, message: Option<i64>) -> Task {
+        let Some(post) = self.post.clone() else { return Task::none() };
+        if saved.is_none() && draft.is_empty() && draft.copy.is_empty() && message.is_none() {
+            return Task::none();
+        }
+        blocking(
+            move || {
+                if let Some(id) = saved {
+                    post.store.drop_draft(id)?;
+                }
+                // Whatever comes of that one, this can be taken back
+                let mut moves = post.store.trash_copy(&draft.copy).unwrap_or_default();
+                if let Some(id) = message {
+                    moves.extend(post.store.move_to(&[id], kuvert_core::store::Role::Trash, crate::app::PATIENCE)?);
+                }
+                post.work([account]);
+                // One that is only on the server comes back by itself
+                Ok((message.is_none().then(|| Box::new(draft)), moves))
+            },
+            move |r| Message::Discarded(account, r),
         )
     }
 
@@ -331,6 +457,20 @@ impl App {
         if let WriteMessage::Ready(d, a) = m {
             return self.edit(a, *d, None);
         }
+        if let WriteMessage::GoOn(d, a, lost) = m {
+            let t = self.edit(a, *d, None);
+            return if lost.is_empty() { t } else { Task::batch([t, self.say(lost)]) };
+        }
+        if let WriteMessage::NotHere(id, account) = m {
+            self.going_on = Some(id);
+            if let Some(post) = &self.post {
+                post.job(crate::post::Job::Tell(account, kuvert_core::engine::Command::Body(id)));
+            }
+            return self.say(tr("Hämtar utkastet …", "Getting the draft …"));
+        }
+        if let WriteMessage::Queued(which, r, at) = m {
+            return self.queued(which, r, at);
+        }
         let Some(w) = &mut self.writing else { return Task::none() };
         match m {
             WriteMessage::Who(f, s) => {
@@ -375,6 +515,15 @@ impl App {
                 self.changed()
             }
             WriteMessage::Next(f) => {
+                // Half a name is of no use, and the first of the suggested is
+                // likely the one
+                if let Some(f) = f
+                    && f == w.field
+                    && !w.suggested.is_empty()
+                    && !last_part(w.who(f)).1.contains('@')
+                {
+                    return self.write_update(WriteMessage::Take(0));
+                }
                 w.suggested.clear();
                 match f {
                     Some(Field::To) if w.more => text_input::focus(Id::new("Cc")),
@@ -393,12 +542,13 @@ impl App {
                 w.more = !w.more;
                 Task::none()
             }
-            WriteMessage::From(a) => {
+            WriteMessage::From(a, other) => {
                 let old = self.signature(self.writing.as_ref().map_or(0, |w| w.account));
                 let new = self.signature(a);
                 self.menu = None;
                 let Some(w) = &mut self.writing else { return Task::none() };
                 w.account = a;
+                w.draft.from = other;
                 let words = w.body.text();
                 if let Some(s) = words.trim_end().strip_suffix(old.trim_end()).filter(|_| !old.is_empty()) {
                     w.set_text(&format!("{s}{new}"));
@@ -432,6 +582,26 @@ impl App {
                 }
                 self.changed()
             }
+            WriteMessage::Over(on) => {
+                w.over = on;
+                Task::none()
+            }
+            WriteMessage::Dropped(list) => {
+                w.over = false;
+                blocking(
+                    move || files::dropped(&list),
+                    |v| {
+                        if v.is_empty() {
+                            let words = tr(
+                                "Bara filer på datorn kan bifogas, inte mappar.",
+                                "Only files on the computer can be attached, not folders.",
+                            );
+                            return Message::Done(Err(words.into()));
+                        }
+                        say(WriteMessage::Added(v))
+                    },
+                )
+            }
             WriteMessage::DropFile(i) => {
                 if i < w.draft.files.len() {
                     w.draft.files.remove(i);
@@ -454,8 +624,10 @@ impl App {
                     Task::none()
                 }
             }
-            WriteMessage::Send(at) => {
+            WriteMessage::Send(_) | WriteMessage::SendArchive => {
                 let d = w.now();
+                w.archive = matches!(m, WriteMessage::SendArchive);
+                let at = if let WriteMessage::Send(at) = m { at } else { None };
                 self.menu = None;
                 if let Some(p) = d.problem() {
                     return self.say(p);
@@ -467,35 +639,34 @@ impl App {
                 self.overlay = None;
                 self.send(at)
             }
-            WriteMessage::Queued(r, at) => {
-                w.sending = false;
-                let id = match r {
-                    Ok(id) => id,
-                    Err(e) => return self.toast(e, None, 10),
-                };
-                self.writing = None;
-                let words = match at {
-                    Some(t) if sv() => format!("Skickas {}", when::long(t)),
-                    Some(t) => format!("Will be sent {}", when::long(t)),
-                    None => tr("Skickar …", "Sending …").into(),
-                };
-                let seconds = if at.is_some() { 6 } else { u64::from(self.config.undo_seconds) };
-                let t = self.refresh();
-                if seconds == 0 {
-                    return t;
-                }
-                Task::batch([t, self.toast(words, Some(Undo::Send(id)), seconds)])
+            WriteMessage::Remind(d) => {
+                w.draft.remind = d;
+                self.menu = None;
+                self.changed()
             }
-            WriteMessage::Close => self.put_away(),
-            WriteMessage::Discard => {
-                let saved = w.saved;
-                self.writing = None;
-                self.panel.stop_draft();
-                let Some(post) = self.post.clone() else { return Task::none() };
-                match saved {
-                    Some(id) => self.write_down(move || post.store.drop_draft(id)),
+            WriteMessage::Template(id) => {
+                self.menu = None;
+                match self.templates.iter().find(|t| t.id == id).map(|t| t.body.clone()) {
+                    Some(b) => self.paste(b),
                     None => Task::none(),
                 }
+            }
+            WriteMessage::KeepTemplate => {
+                self.menu = None;
+                let name = w.draft.subject.trim().chars().take(60).collect();
+                if w.body.text().trim().is_empty() {
+                    return self.say(tr("Skriv något först.", "Write something first."));
+                }
+                self.ask(Dialog::Template(name))
+            }
+            WriteMessage::Close => self.put_away(),
+            // It is on its way, and is taken back from there
+            WriteMessage::Discard if w.sending => Task::none(),
+            WriteMessage::Discard => {
+                let (saved, account, draft) = (w.saved, w.account, w.now());
+                self.writing = None;
+                self.panel.stop_draft();
+                self.discard(saved, account, draft, None)
             }
             WriteMessage::Agent => {
                 w.agent = !w.agent;
@@ -505,12 +676,17 @@ impl App {
                 w.wish = s;
                 Task::none()
             }
+            WriteMessage::LikeMe(on) => {
+                self.config.agent_style = on;
+                self.save_config()
+            }
             WriteMessage::AskAgent => {
                 let wish = w.wish.trim().to_string();
+                let no_subject = w.draft.subject.trim().is_empty();
                 if wish.is_empty() {
                     return Task::none();
                 }
-                self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Write(wish)))
+                self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Write(wish, no_subject)))
             }
             WriteMessage::Tone(t) => {
                 let words = w.body.text();
@@ -519,7 +695,56 @@ impl App {
                 }
                 self.panel_update(PanelMessage::Draft(kuvert_core::ask::Task::Rewrite(t, words)))
             }
-            WriteMessage::Ready(..) => Task::none(),
+            WriteMessage::Ready(..) | WriteMessage::GoOn(..) | WriteMessage::NotHere(..) | WriteMessage::Queued(..) => Task::none(),
+        }
+    }
+
+    /// A message has been made ready to go, or could not be. The user may have
+    /// left it by then, and begun with another.
+    fn queued(&mut self, which: u64, r: Result<(i64, Moves), String>, at: Option<i64>) -> Task {
+        let here = self.writing.as_mut().filter(|w| w.id == which);
+        let (id, moves) = match (r, here) {
+            (Ok(id), here) => {
+                if here.is_some() {
+                    self.writing = None;
+                }
+                id
+            }
+            (Err(e), Some(w)) => {
+                w.sending = false;
+                return self.toast(e, None, 10);
+            }
+            (Err(e), None) => {
+                let kept = tr("Mejlet skickades inte. Det ligger bland utkasten.", "The message was not sent. It is among the drafts.");
+                let t = self.refresh();
+                return Task::batch([t, self.toast(format!("{kept} {e}"), None, 15)]);
+            }
+        };
+        let words = match at {
+            None if !moves.is_empty() => tr("Skickar, och arkiverar samtalet …", "Sending, and archiving the conversation …").into(),
+            Some(t) if sv() => format!("Skickas {}", when::long(t)),
+            Some(t) => format!("Will be sent {}", when::long(t)),
+            None => tr("Skickar …", "Sending …").into(),
+        };
+        let seconds = if at.is_some() { 6 } else { u64::from(self.config.undo_seconds) };
+        if !moves.is_empty() {
+            self.open = None;
+        }
+        let t = self.refresh();
+        if seconds == 0 {
+            return t;
+        }
+        Task::batch([t, self.toast(words, Some(Undo::Send(id, moves)), seconds)])
+    }
+
+    pub fn save_template(&mut self, name: &str) -> Task {
+        let (Some(w), Some(post)) = (&self.writing, &self.post) else { return Task::none() };
+        let words = w.body.text();
+        let signature = self.signature(w.account);
+        let words = words.trim_end().strip_suffix(signature.trim_end()).unwrap_or(&words).trim_end();
+        match post.store.save_template(name, words) {
+            Ok(()) => self.say(tr("Mallen är sparad", "The template is saved")),
+            Err(e) => self.say(e),
         }
     }
 
@@ -536,13 +761,20 @@ impl App {
     }
 
     fn send(&mut self, at: Option<i64>) -> Task {
-        let from = self.writing.as_ref().and_then(|w| self.account_of(w.account)).map(kuvert_core::store::Account::address);
+        let from = self.writing.as_ref().and_then(|w| self.account_of(w.account).map(|a| a.address_of(&w.draft.from)));
         let (Some(w), Some(post), Some(from)) = (&mut self.writing, self.post.clone(), from) else { return Task::none() };
         if w.sending {
             return Task::none();
         }
+        // First to the disk: something may go wrong on the way
+        w.turn += 1;
+        if let Err(e) = self.keep() {
+            return self.say(e);
+        }
+        let Some(w) = &mut self.writing else { return Task::none() };
+        let which = w.id;
         w.sending = true;
-        let (draft, account, saved) = (w.now(), w.account, w.saved);
+        let (draft, account, saved, archive) = (w.now(), w.account, w.saved, w.archive);
         let wait = i64::from(self.config.undo_seconds);
         blocking(
             move || {
@@ -551,10 +783,13 @@ impl App {
                 if let Some(s) = saved {
                     post.store.drop_draft(s)?;
                 }
+                // It is on its way, whatever comes of this
+                let old = if archive { post.store.answered_in(account, &draft.answers).unwrap_or_default() } else { vec![] };
+                let moves = post.store.move_to(&old, kuvert_core::store::Role::Archive, wait.max(crate::app::PATIENCE)).unwrap_or_default();
                 post.work([account]);
-                Ok(id)
+                Ok((id, moves))
             },
-            move |r| say(WriteMessage::Queued(r, at)),
+            move |r| say(WriteMessage::Queued(which, r, at)),
         )
     }
 
@@ -584,23 +819,29 @@ impl App {
             .spacing(8)
             .align_y(Vertical::Center);
         let mut c = column::with_capacity(14).spacing(8);
-        if self.accounts.len() > 1 {
+        if self.own().len() > 1 {
             c = c.push(labelled(look, tr("Från", "From"), self.sender_field(look, w)));
         }
         let mut to = row::with_capacity(2).push(who_field(look, w, Field::To)).spacing(6).align_y(Vertical::Center);
         if !w.more {
             to = to.push(choice(look, tr("Kopia", "Cc"), false, say(WriteMessage::MoreFields)));
         }
-        c = c.push(labelled(look, tr("Till", "To"), to.into()));
+        // The suggestions go with their field, so that no other field changes
+        // its place and loses the focus
+        let mut first = column::with_capacity(2).push(labelled(look, tr("Till", "To"), to.into())).spacing(8);
         if w.field == Field::To {
-            c = c.push(suggested(look, w));
+            first = first.push(suggested(look, w));
         }
+        c = c.push(first);
         if w.more {
-            c = c.push(labelled(look, tr("Kopia", "Cc"), who_field(look, w, Field::Cc)));
-            c = c.push(labelled(look, tr("Dold kopia", "Bcc"), who_field(look, w, Field::Bcc)));
+            let mut rest = column::with_capacity(3)
+                .push(labelled(look, tr("Kopia", "Cc"), who_field(look, w, Field::Cc)))
+                .push(labelled(look, tr("Dold kopia", "Bcc"), who_field(look, w, Field::Bcc)))
+                .spacing(8);
             if w.field != Field::To {
-                c = c.push(suggested(look, w));
+                rest = rest.push(suggested(look, w));
             }
+            c = c.push(rest);
         }
         let subject = text_input::text_input("", w.draft.subject.as_str())
             .id(subject_id())
@@ -617,7 +858,7 @@ impl App {
         let hint = if w.busy { tr("Agenten skriver …", "The agent is writing …") } else { tr("Skriv här …", "Write here …") };
         let editor = text_editor::TextEditor::new(&w.body)
             .placeholder(hint)
-            .size(15)
+            .size(15.0 * self.config.scale())
             .height(Length::Fill)
             .padding(12)
             .style(paper(look))
@@ -637,13 +878,27 @@ impl App {
             c = c.push(quote(look, w));
         }
         // The place of the editor among these stays the same
-        column::with_capacity(5)
+        let all = column::with_capacity(5)
             .push(container(top).padding([8, 10]))
             .push(container(above).padding([0, 18]))
             .push(editor)
             .push(container(c).padding([0, 18]))
             .push(self.write_foot(look, w))
-            .height(Length::Fill)
+            .height(Length::Fill);
+        let all = container(all).class(if w.over {
+            look.framed(crate::style::alpha(look.accent, 0.08), look.m, look.accent, 2.0)
+        } else {
+            look.plate(cosmic::iced::Color::TRANSPARENT, look.m)
+        });
+        cosmic::widget::dnd_destination(all, vec!["text/uri-list".into()])
+            // The same every time: the one that came with the widget is new
+            // whenever it is drawn, and what is held over it was given the old
+            .drag_id(0x6b75_7665_7274)
+            // Never as if the files were moved here: then they would be gone
+            .action(DndAction::Copy)
+            .preferred_action(DndAction::Copy)
+            .on_enter(|_, _, _| say(WriteMessage::Over(true)))
+            .on_finish(|_, data, _, _, _| say(WriteMessage::Dropped(data)))
             .into()
     }
 
@@ -651,7 +906,7 @@ impl App {
         let Some(a) = self.account_of(w.account) else { return gap(1.0, 1.0) };
         let r = row::with_capacity(3)
             .push(dot(art::account_color(a.color), 10.0))
-            .push(line(a.email.as_str()).width(Length::Shrink))
+            .push(line(a.address_of(&w.draft.from).email).width(Length::Shrink))
             .push(tinted("pan-down-symbolic", 12, look.dim))
             .spacing(9)
             .align_y(Vertical::Center);
@@ -661,8 +916,12 @@ impl App {
             .on_press(Message::Menu(Some(Menu::From)));
         let mut p = popover(b).on_close(Message::Menu(None)).position(popover::Position::Bottom);
         if self.menu == Some(Menu::From) {
-            p = p
-                .popup(menu(look, self.accounts.iter().map(|a| ("kuvert:mail", a.email.clone(), say(WriteMessage::From(a.id)))).collect()));
+            let mut all = vec![];
+            for a in &self.accounts {
+                all.push(("kuvert:mail", a.email.clone(), say(WriteMessage::From(a.id, String::new()))));
+                all.extend(a.others().into_iter().map(|o| ("kuvert:mail", o.clone(), say(WriteMessage::From(a.id, o)))));
+            }
+            p = p.popup(menu(look, all));
         }
         p.into()
     }
@@ -690,13 +949,24 @@ impl App {
         } else {
             act(look, Some("kuvert:agent"), tr("Skriv", "Write"), true, (!w.wish.trim().is_empty()).then(|| say(WriteMessage::AskAgent)))
         };
-        let mut tones = row::with_capacity(5).spacing(4).align_y(Vertical::Center);
+        let mut tones = row::with_capacity(6).spacing(4).align_y(Vertical::Center);
         for t in Tone::ALL {
             tones = tones.push(choice(look, t.words(), false, say(WriteMessage::Tone(t))));
         }
-        let c = column::with_capacity(2)
+        let like = self.config.agent_style;
+        let words = tr(
+            "Låt som jag: läs också upp till fem mejl som jag har skickat",
+            "Sound like me: also read up to five messages that I have sent",
+        );
+        let mine = row::with_capacity(2)
+            .push(checkbox(like).on_toggle(|on| say(WriteMessage::LikeMe(on))))
+            .push(quiet(look, words))
+            .spacing(9)
+            .align_y(Vertical::Center);
+        let c = column::with_capacity(3)
             .push(row::with_capacity(2).push(field).push(go).spacing(8).align_y(Vertical::Center))
             .push(tones.wrap())
+            .push(mine)
             .spacing(8);
         container(c).padding(12).width(Length::Fill).class(look.plate(crate::style::alpha(look.accent, 0.10), look.m + 2.0)).into()
     }
@@ -709,25 +979,72 @@ impl App {
             true,
             (!w.sending && !w.busy).then(|| say(WriteMessage::Send(None))),
         );
-        let send = cosmic::widget::tooltip(send, text::caption("Ctrl+Enter"), cosmic::widget::tooltip::Position::Top);
+        let answer = !w.draft.answers.is_empty();
+        let keys = if answer {
+            tr("Ctrl+Enter, och med Skift arkiveras samtalet också", "Ctrl+Enter, and with Shift the conversation is archived too")
+        } else {
+            "Ctrl+Enter"
+        };
+        let send = cosmic::widget::tooltip(send, text::caption(keys), cosmic::widget::tooltip::Position::Top);
         let later = icon_button(
             look,
             "kuvert:snooze",
-            tr("Skicka senare", "Send later").into(),
+            if answer { tr("Fler sätt att skicka", "More ways to send") } else { tr("Skicka senare", "Send later") }.into(),
             self.menu == Some(Menu::Later),
             Some(Message::Menu(Some(Menu::Later))),
         );
         let mut later = popover(later).on_close(Message::Menu(None)).position(popover::Position::Top);
         if self.menu == Some(Menu::Later) {
-            let items = when::later().into_iter().map(|(s, t)| ("kuvert:snooze", s, say(WriteMessage::Send(Some(t))))).collect();
+            let archive =
+                answer.then(|| (Cmd::Archive.icon(), tr("Skicka och arkivera", "Send and archive").into(), say(WriteMessage::SendArchive)));
+            let times = when::later().into_iter().map(|(s, t)| ("kuvert:snooze", s, say(WriteMessage::Send(Some(t)))));
+            let items = archive.into_iter().chain(times).collect();
             later = later.popup(menu(look, items));
         }
+        let days = |n: u32| match (n, sv()) {
+            (1, true) => "Om ingen har svarat i morgon".to_string(),
+            (1, false) => "If nobody has answered tomorrow".into(),
+            (7, true) => "Om ingen har svarat på en vecka".into(),
+            (7, false) => "If nobody has answered in a week".into(),
+            (n, true) => format!("Om ingen har svarat på {n} dagar"),
+            (n, false) => format!("If nobody has answered in {n} days"),
+        };
+        let tip = w.draft.remind.map_or_else(|| tr("Påminn mig", "Remind me").into(), days);
+        let open = self.menu == Some(Menu::Remind) || w.draft.remind.is_some();
+        let remind = icon_button(look, "kuvert:bell", tip, open, Some(Message::Menu(Some(Menu::Remind))));
+        let mut remind = popover(remind).on_close(Message::Menu(None)).position(popover::Position::Top);
+        if self.menu == Some(Menu::Remind) {
+            let mut items: Vec<_> = [1, 3, 7, 14].map(|n| ("kuvert:bell", days(n), say(WriteMessage::Remind(Some(n))))).into();
+            if w.draft.remind.is_some() {
+                items.push(("window-close-symbolic", tr("Ingen påminnelse", "No reminder").into(), say(WriteMessage::Remind(None))));
+            }
+            remind = remind.popup(menu(look, items));
+        }
+        let templates = icon_button(
+            look,
+            "kuvert:template",
+            tr("Mallar", "Templates").into(),
+            self.menu == Some(Menu::Templates),
+            Some(Message::Menu(Some(Menu::Templates))),
+        );
+        let mut templates = popover(templates).on_close(Message::Menu(None)).position(popover::Position::Top);
+        if self.menu == Some(Menu::Templates) {
+            let mut items: Vec<_> =
+                self.templates.iter().take(12).map(|t| ("kuvert:template", t.name.clone(), say(WriteMessage::Template(t.id)))).collect();
+            items.push((
+                "list-add-symbolic",
+                tr("Spara mejlet som mall …", "Save this as a template …").into(),
+                say(WriteMessage::KeepTemplate),
+            ));
+            templates = templates.popup(menu(look, items));
+        }
         let b = |icon, tip: &'static str, m| icon_button(look, icon, tip.into(), false, Some(say(m)));
-        let mut r = row::with_capacity(9).push(send).push(later).push(gap(8.0, 1.0)).spacing(4).align_y(Vertical::Center);
+        let mut r = row::with_capacity(12).push(send).push(later).push(remind).push(gap(8.0, 1.0)).spacing(4).align_y(Vertical::Center);
         r = r.push(b("kuvert:clip", tr("Bifoga filer", "Attach files"), WriteMessage::AddFiles));
         r = r.push(letter_button(look, "B", tr("Fet", "Bold"), true, WriteMessage::Bold));
         r = r.push(letter_button(look, "I", tr("Kursiv", "Italic"), false, WriteMessage::Italic));
         r = r.push(b("open-menu-symbolic", tr("Lista", "List"), WriteMessage::List));
+        r = r.push(templates);
         r = r.push(fill());
         if self.panel.installed {
             let m = say(WriteMessage::Agent);
@@ -850,13 +1167,19 @@ fn quote(look: Look, w: &Writing) -> Element<'_, Message> {
 
 impl App {
     /// The agent has written a draft: it takes the place of the words, and
-    /// what was there can come back.
-    pub fn written_by_agent(&mut self, words: &str) -> Task {
+    /// what was there can come back. `named`: it was asked for a subject too.
+    pub fn written_by_agent(&mut self, words: &str, named: bool) -> Task {
         let Some(account) = self.writing.as_ref().map(|w| w.account) else { return Task::none() };
         let signature = self.signature(account);
         let Some(w) = &mut self.writing else { return Task::none() };
         let old = w.body.text();
         let words = words.trim();
+        let (subject, words) = if named { kuvert_core::ask::subject(words) } else { (None, words) };
+        let before = Undo::Draft(w.id, w.draft.subject.clone(), old.clone());
+        // Or the user has thought of one meanwhile
+        if let Some(s) = subject.filter(|_| w.draft.subject.trim().is_empty()) {
+            w.draft.subject = s;
+        }
         // The signature stays where it was
         let end = if !signature.is_empty() && old.trim_end().ends_with(signature.trim()) && !words.ends_with(signature.trim()) {
             signature
@@ -869,7 +1192,7 @@ impl App {
         if matches!(self.overlay, Some(Overlay::Palette(_))) {
             self.overlay = None;
         }
-        Task::batch([t, self.toast(tr("Agenten skrev i utkastet", "The agent wrote in the draft").into(), Some(Undo::Draft(old)), 12)])
+        Task::batch([t, self.toast(tr("Agenten skrev i utkastet", "The agent wrote in the draft").into(), Some(before), 12)])
     }
 }
 

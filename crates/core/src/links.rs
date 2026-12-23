@@ -120,17 +120,28 @@ impl Doubt {
 const SHORT: [&str; 12] =
     ["bit.ly", "t.co", "tinyurl.com", "goo.gl", "ow.ly", "is.gd", "buff.ly", "rebrand.ly", "cutt.ly", "shorturl.at", "t.ly", "rb.gy"];
 
-/// A place named in the words of a link, if they look like an address.
+/// A place named in the words of a link, if there is something like an
+/// address among them.
 fn place_in(words: &str) -> Option<String> {
-    let w = words.trim();
-    if w.contains(char::is_whitespace) || w.contains('@') || w.len() > 300 {
-        return None;
-    }
-    let u = if w.contains("://") { Url::parse(w).ok()? } else { Url::parse(&format!("https://{w}")).ok()? };
-    let host = u.host_str()?.to_string();
-    // "Hej.Nu" is a sentence, not a place: there must be a known ending
-    let known = psl::suffix(host.as_bytes()).is_some_and(|s| s.is_known());
-    (known && host.contains('.') && psl::domain_str(&host).is_some()).then_some(host)
+    // Endings of files that are also those of countries
+    const FILES: [&str; 11] = ["md", "rs", "py", "sh", "pl", "cc", "zip", "mov", "so", "ps", "ai"];
+    let words = &words[..words.floor_char_boundary(2000)];
+    let alone = words.split_whitespace().count() == 1;
+    words.split_whitespace().find_map(|w| {
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+        if w.contains('@') || w.len() > 300 {
+            return None;
+        }
+        let sure = w.contains("://") || w.to_lowercase().starts_with("www.");
+        let u = if w.contains("://") { Url::parse(w).ok()? } else { Url::parse(&format!("https://{w}")).ok()? };
+        let host = u.host_str()?.to_string();
+        let said = w.split('/').next().unwrap_or_default();
+        let end = said.rsplit('.').next().unwrap_or_default();
+        // "Hej.Nu" is a sentence, not a place: there must be a known ending
+        let known = psl::suffix(host.as_bytes()).is_some_and(|s| s.is_known());
+        let likely = sure || (!FILES.contains(&end) && (alone || !end.starts_with(char::is_uppercase)));
+        (known && likely && host.contains('.') && psl::domain_str(&host).is_some()).then_some(host)
+    })
 }
 
 pub fn doubts(href: &Url, words: &str) -> Vec<Doubt> {
@@ -163,13 +174,29 @@ pub fn doubts(href: &Url, words: &str) -> Vec<Doubt> {
     v
 }
 
+/// With its letters instead of the code for them: xn--rksmrgs-5wao1o.se.
+pub fn unicode(host: &str) -> String {
+    let one = |l: &str| l.to_lowercase().strip_prefix("xn--").and_then(punycode).unwrap_or_else(|| l.to_lowercase());
+    host.split('.').map(one).collect::<Vec<_>>().join(".")
+}
+
+/// Greek, Cyrillic, Armenian, Cherokee and phonetic letters.
+pub fn is_foreign(c: char) -> bool {
+    matches!(c, '\u{0250}'..='\u{02AF}' | '\u{0370}'..='\u{058F}' | '\u{13A0}'..='\u{13FF}' | '\u{1D00}'..='\u{1DBF}')
+}
+
 /// Whether a name mixes alphabets, or is all in letters that pass for Latin.
-fn is_lookalike(host: &str) -> bool {
+pub fn is_lookalike(host: &str) -> bool {
     host.split('.').any(|label| {
-        let Some(code) = label.strip_prefix("xn--") else { return false };
-        let Some(s) = punycode(code) else { return true };
+        let s = match label.strip_prefix("xn--") {
+            Some(code) => match punycode(code) {
+                Some(s) => s,
+                None => return true,
+            },
+            None => label.to_lowercase(),
+        };
         let latin = s.chars().any(|c| c.is_ascii_alphabetic());
-        let other = s.chars().any(|c| matches!(c, '\u{0370}'..='\u{058F}' | '\u{13A0}'..='\u{13FF}' | '\u{1D00}'..='\u{1DBF}'));
+        let other = s.chars().any(is_foreign);
         let passes = s.chars().all(|c| "асеорхуѕіјһԁԛԝӏɡοαν-0123456789".contains(c));
         (latin && other) || (other && passes)
     })
@@ -280,6 +307,10 @@ mod tests {
         assert!(d("https://example.com/", "Läs mer").is_empty());
         assert!(d("https://example.com/", "Hej.nudå").is_empty());
         assert_eq!(d("https://evil.com/", "https://www.swedbank.se/x"), [Doubt::SaysOther("swedbank.se".into())]);
+        assert_eq!(d("https://evil.com/", "Logga in på www.swedbank.se nu"), [Doubt::SaysOther("swedbank.se".into())]);
+        assert_eq!(d("https://evil.com/", "Logga in på swedbank.se."), [Doubt::SaysOther("swedbank.se".into())]);
+        assert!(d("https://github.com/x", "src/main.rs").is_empty() && d("https://github.com/x", "README.md").is_empty());
+        assert!(d("https://example.com/", "Det är klart.Se mer").is_empty());
         assert_eq!(d("https://1.2.3.4/", "x"), [Doubt::Number]);
         assert_eq!(d("https://xn--pple-43d.com/", "x"), [Doubt::Lookalike]);
         assert!(d("https://xn--rksmrgs-5wao1o.se/", "räksmörgås").is_empty());

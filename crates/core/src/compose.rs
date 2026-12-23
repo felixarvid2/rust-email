@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::address::{Address, parse_list, valid, write_list};
 use crate::message::Head;
-use crate::{files, links, secrets, sv, tr, when};
+use crate::{files, html, links, secrets, sv, tr, when};
 
 /// What both providers take, before it grows by a third on the way.
 pub const MAX_FILES: u64 = 20_000_000;
@@ -32,12 +32,17 @@ pub enum Kind {
 #[serde(default)]
 pub struct Draft {
     pub kind: Kind,
+    /// One of the account's other addresses, or nothing for its own.
+    pub from: String,
     pub to: String,
     pub cc: String,
     pub bcc: String,
     pub subject: String,
     /// Markdown: **bold**, lists and links come out as such.
     pub body: String,
+    /// There are backslashes in it before what would else be taken for marks.
+    /// Otherwise a backslash is what the user has written, and nothing more.
+    pub escaped: bool,
     /// Who wrote what is answered, and when.
     pub quote_head: String,
     pub quote: String,
@@ -45,6 +50,21 @@ pub struct Draft {
     /// The message that is answered: its id, and those before it.
     pub answers: String,
     pub refs: Vec<String>,
+    /// Files of a message that is sent on: where the copy is, and in which
+    /// message and place it can be found again when the copy is gone.
+    pub carried: Vec<(PathBuf, i64, usize)>,
+    /// The store's name for that message, which it keeps as long as this does.
+    pub source: String,
+    /// Written by Kuvert to get the user off a list. Whom it goes to does not
+    /// become somebody that the user knows.
+    pub robot: bool,
+    /// Days until the user wants to know if nobody has answered.
+    pub remind: Option<u32>,
+    /// The answer to an invitation, for the calendar that sent it.
+    pub calendar: String,
+    /// Which one on the server it goes on from, by the store's name for it.
+    /// That one goes to the trash when this is sent or thrown away.
+    pub copy: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -147,6 +167,58 @@ impl Draft {
         Some(d)
     }
 
+    /// One that was begun in another program, to go on with here. Its files are
+    /// not in it yet. Not one that would lose something by it.
+    pub fn from_server(raw: &[u8], copy: &str) -> Result<Self, String> {
+        let h = crate::message::head(raw);
+        let body = crate::message::body(raw);
+        if body.encrypted {
+            return Err(tr(
+                "Utkastet är krypterat och går bara att fortsätta på där det skrevs.",
+                "The draft is encrypted, and can only be gone on with where it was written.",
+            )
+            .into());
+        }
+        if body.page.cut {
+            return Err(tr(
+                "Utkastet är för långt för Kuvert. Fortsätt på det där det skrevs.",
+                "The draft is too long for Kuvert. Go on with it where it was written.",
+            )
+            .into());
+        }
+        let mut refs = h.refs;
+        let answers = refs.pop().unwrap_or_default();
+        let [to, cc, bcc] = crate::message::addressed(raw);
+        let (words, escaped) = written(&body.page, body.has_html);
+        Ok(Self {
+            kind: if answers.is_empty() { Kind::New } else { Kind::Reply },
+            to,
+            cc,
+            bcc,
+            subject: h.subject,
+            body: words,
+            escaped,
+            answers,
+            refs,
+            copy: copy.into(),
+            source: copy.into(),
+            ..Self::default()
+        })
+    }
+
+    /// To leave a list, as the list has asked for it: to one address, with a
+    /// line that says from what. The rest of what the link may ask for could
+    /// be words in the user's mouth.
+    pub fn leave(link: &str) -> Option<Self> {
+        let d = Self::from_mailto(link)?;
+        let to = parse_list(&d.to).into_iter().map(|a| a.email).find(|a| valid(a))?;
+        let short = |s: &str| s.trim().chars().take(120).collect::<String>();
+        let subject = Some(short(&d.subject)).filter(|s| !s.is_empty()).unwrap_or_else(|| "unsubscribe".into());
+        // Some old lists only read the text: "signoff the-list"
+        let body = short(d.body.trim().lines().next().unwrap_or_default());
+        Some(Self { to, subject, body, robot: true, ..Self::default() })
+    }
+
     fn people(&self) -> [Vec<Address>; 3] {
         [&self.to, &self.cc, &self.bcc].map(|s| parse_list(s))
     }
@@ -238,7 +310,11 @@ impl Draft {
         // Without this lettre refuses a message with only hidden recipients
         let envelope = envelope(&from.email, &recipients)?;
         m = m.envelope(envelope);
-        let words = MultiPart::alternative().singlepart(SinglePart::plain(self.plain())).singlepart(SinglePart::html(self.html()));
+        let mut words = MultiPart::alternative().singlepart(SinglePart::plain(self.plain())).singlepart(SinglePart::html(self.html()));
+        if !self.calendar.is_empty() {
+            let kind = ContentType::parse("text/calendar; charset=utf-8; method=REPLY").map_err(|e| e.to_string())?;
+            words = words.singlepart(SinglePart::builder().header(kind).body(self.calendar.clone()));
+        }
         let mut size = 0;
         let mut attached = vec![];
         for p in &self.files {
@@ -269,7 +345,9 @@ impl Draft {
     }
 
     fn plain(&self) -> String {
-        let mut s = self.body.trim_end().to_string();
+        static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([\\*_~`\[\]<&#>+=.)-])").expect("a rule"));
+        let body = self.body.trim_end();
+        let mut s = if self.escaped { ESCAPED.replace_all(body, "$1").into_owned() } else { body.to_string() };
         if !self.quote_head.is_empty() {
             s.push_str("\n\n");
             s.push_str(&self.quote_head);
@@ -292,7 +370,7 @@ impl Draft {
         let mut s = String::from(
             "<!doctype html><html><body style=\"font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:15px;line-height:1.5\">",
         );
-        s.push_str(&markdown(&self.body));
+        s.push_str(&markdown(&self.body, self.escaped));
         if !self.quote_head.is_empty() {
             let lines = |t: &str| escape(t).replace('\n', "<br>");
             s.push_str(&format!("<br><div class=\"gmail_quote\"><div>{}</div>", lines(&self.quote_head)));
@@ -318,10 +396,28 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// The words of a page to write on, and whether some are escaped: with no
+/// more of that, and no fewer marks, than what comes out the same again when
+/// it is sent.
+fn written(p: &html::Page, marks: bool) -> (String, bool) {
+    let as_is = p.words(false, true);
+    // Two stars in a text without other marks are meant to be bold
+    let tight = |s: &str| if marks { s.to_string() } else { s.replace("**", "") }.split_whitespace().collect::<String>();
+    let want = tight(&as_is);
+    let same = |(s, escaped): &(String, bool)| tight(&html::from_html(&markdown(s, *escaped)).words(false, true)) == want;
+    let first = if marks { p.markdown(true, false) } else { as_is.clone() };
+    let others = [true, false].into_iter().filter(|m| marks || !m).map(|m| (p.markdown(m, true), true));
+    // Rather a mark too many than that the links are gone
+    let last = if marks { (p.markdown(true, true), true) } else { (as_is, false) };
+    std::iter::once((first, false)).chain(others).find(same).unwrap_or(last)
+}
+
 /// What is written, as HTML. HTML in it is only text, and line breaks stay.
-fn markdown(s: &str) -> String {
-    let mut skipped = 0;
-    let events = Parser::new_ext(s, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES).filter_map(|e| match e {
+fn markdown(s: &str, escaped: bool) -> String {
+    // One that nobody uses stands for the backslashes meanwhile
+    const SLASH: &str = "\u{f8f0}";
+    let (mut skipped, plain) = (0, if escaped { s.to_string() } else { s.replace('\\', SLASH) });
+    let events = Parser::new_ext(&plain, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES).filter_map(|e| match e {
         Event::Html(t) | Event::InlineHtml(t) => Some(Event::Text(t)),
         Event::SoftBreak => Some(Event::HardBreak),
         // A picture elsewhere would tell its owner who opened the message
@@ -338,7 +434,7 @@ fn markdown(s: &str) -> String {
     });
     let mut out = String::new();
     pulldown_cmark::html::push_html(&mut out, events);
-    out
+    if escaped { out } else { out.replace(SLASH, "\\") }
 }
 
 #[cfg(test)]
@@ -416,6 +512,16 @@ mod tests {
     }
 
     #[test]
+    fn leaving_a_list() {
+        let d = Draft::leave("mailto:bort@lista.se,b@c.se?cc=chef@d.se&bcc=x@y.se&subject=Jag%20slutar&body=signoff%20x%0D%0AMer%20text")
+            .unwrap();
+        assert_eq!((d.to.as_str(), d.cc.as_str(), d.bcc.as_str()), ("bort@lista.se", "", ""));
+        assert_eq!((d.subject.as_str(), d.body.as_str(), d.robot), ("Jag slutar", "signoff x", true));
+        assert_eq!(Draft::leave("mailto:bort@lista.se").unwrap().subject, "unsubscribe");
+        assert!(Draft::leave("mailto:?to=x").is_none());
+    }
+
+    #[test]
     fn links_to_addresses() {
         let d =
             Draft::from_mailto("mailto:a+b@c.se,d@e.se?subject=Hej%20du&body=Rad%0D%0Atv%C3%A5&cc=f@g.se&attach=/etc/passwd&X-Header=1")
@@ -441,5 +547,56 @@ mod tests {
         d.to = "a@b.se, trasig".into();
         assert!(d.problem().unwrap().contains("trasig"));
         assert!(Draft::default().is_empty() && Draft::default().problem().is_some());
+    }
+
+    #[test]
+    fn gone_on_with_from_another_program() {
+        let html = "To: bo@b.se, Eva, Kalle <kalle@c.se>\r\nSubject: Avtal\r\nContent-Type: text/html\r\n\r\n<h2>Hej</h2><p>Läs <a href=\"https://docs.example.com/d/a(b)\">avtalet</a> <b>nu </b>och <i>noga</i>.</p><ul><li>ett</ul><p><a href=\"https://a.example/\">https://a.example</a></p>";
+        let d = Draft::from_server(html.as_bytes(), "x").unwrap();
+        assert_eq!(d.body, "## Hej\n\nLäs [avtalet](https://docs.example.com/d/a%28b%29) **nu** och *noga*.\n\n- ett\n\nhttps://a.example");
+        assert_eq!(d.to, "bo@b.se, Eva, Kalle <kalle@c.se>");
+        assert!(d.problem().unwrap().contains("Eva"));
+        let sent = markdown(&d.body, d.escaped);
+        assert!(
+            sent.contains("<a href=\"https://docs.example.com/d/a%28b%29\">avtalet</a> <strong>nu</strong> och <em>noga</em>"),
+            "{sent}"
+        );
+        // The words are the same when it is sent
+        for (page, bold) in [
+            ("<p>2*3*4 och C:\\*mapp\\_x</p>", false),
+            ("<p># 1 i listan</p><p>1. x</p><p>- y</p>", false),
+            ("<p><b>Tid:</b>14.00</p>", false),
+            ("<p><b>Tid</b> 2*3*4</p>", true),
+            ("<p>Anna &lt;a@b.se&gt; [x](y)</p>", false),
+            ("<p>&lt;b&gt; och &amp;amp;</p>", false),
+            ("<p>Se <a href=\"https://a.se/x\">[1]</a> och <b>nu</b></p>", true),
+        ] {
+            let d = Draft::from_server(format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{page}").as_bytes(), "x").unwrap();
+            let sent = markdown(&d.body, d.escaped);
+            let words = |h: &str| html::from_html(h).words(false, true);
+            assert_eq!(words(&sent), words(page), "{} {sent}", d.body);
+            assert_eq!(sent.contains("<strong>"), bold, "{sent}");
+            if !page.contains("href") {
+                assert_eq!(d.plain().trim().replace("**", ""), words(page));
+            }
+            assert_eq!(sent.contains("href=\"https://a.se/x\""), page.contains("href"), "{sent}");
+        }
+        // The links stay, also when it does not come out quite the same
+        let nested = "<ol><li>ett<ol><li><a href=\"https://a.se/x\">två</a></li></ol></li><li>tre</li></ol>";
+        let d = Draft::from_server(format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{nested}").as_bytes(), "x").unwrap();
+        assert!(d.body.contains("](https://a.se/x)"), "{}", d.body);
+        // A backslash that the user writes is one
+        for typed in [r"\\server\share\x", r"C:\_arkiv\#1", r"^\d+\.\d$", r"`a\_b`"] {
+            let d = Draft { body: typed.into(), ..Draft::default() };
+            assert_eq!(d.plain().trim(), typed);
+            assert_eq!(html::from_html(&d.html()).words(false, true), typed.replace('`', ""));
+        }
+        // Not one that would lose its end, or that is locked
+        let long = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{}", "<p>rad</p>".repeat(8000));
+        assert!(Draft::from_server(long.as_bytes(), "x").is_err());
+        let locked = "Subject: x\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b--\r\n";
+        assert!(Draft::from_server(locked.as_bytes(), "x").is_err());
+        let many = format!("To: {}\r\n\r\nx", (0..600).map(|n| format!("a{n}@b.se")).collect::<Vec<_>>().join(",\r\n "));
+        assert_eq!(parse_list(&Draft::from_server(many.as_bytes(), "x").unwrap().to).len(), 600);
     }
 }

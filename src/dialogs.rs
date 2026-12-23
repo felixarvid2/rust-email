@@ -5,15 +5,17 @@ use cosmic::iced::Length;
 use cosmic::iced::advanced::text::Wrapping;
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::{Color, clipboard};
-use cosmic::widget::{Id, button, column, container, row, text, text_input, toggler};
+use cosmic::widget::{Id, button, checkbox, column, container, row, text, text_input, toggler};
 use kuvert_core::agent::Setup;
 use kuvert_core::compose::Draft;
+use kuvert_core::engine::Command;
 use kuvert_core::links::Doubt;
+use kuvert_core::message::Auth;
 use kuvert_core::provider::Provider;
-use kuvert_core::store::{self, Account, Role};
+use kuvert_core::store::{self, Account, Role, Subscription, View};
 use kuvert_core::{files, fuzzy, remote, sv, tr, when};
 
-use crate::app::{App, Message, Overlay, Task, blocking, future, launch};
+use crate::app::{App, Message, Overlay, Place, Task, blocking, future, launch};
 use crate::art;
 use crate::cmd::Cmd;
 use crate::login::LoginMessage;
@@ -27,7 +29,7 @@ pub enum Dialog {
     Settings(Option<Edited>),
     Keys,
     Snooze,
-    Folders(String),
+    Folders(String, Option<Always>),
     /// Where a link leads, what is odd about it, and whether the message is.
     Link(String, Vec<Doubt>, bool),
     RiskyFile(i64, usize, String),
@@ -35,6 +37,29 @@ pub enum Dialog {
     Unsubscribe(Box<store::Message>),
     SendAnyway(Vec<String>, Option<i64>),
     LogOut(Account),
+    /// The newsletters, when they have been counted.
+    Lists(Option<Vec<List>>),
+    /// What a template is to be called.
+    Template(String),
+}
+
+/// Whether all that comes from the sender is to go to the same folder.
+pub struct Always {
+    pub account: i64,
+    pub email: String,
+    pub on: bool,
+    /// The folder it goes to already.
+    pub was: Option<i64>,
+}
+
+/// One of them, and what the user has done about it just now. It stays where
+/// it is: the next one is not to come under the pointer.
+pub struct List {
+    of: Subscription,
+    asked: bool,
+    left: bool,
+    /// What was done to throw them away, to know it by if it is undone.
+    thrown: Option<Vec<i64>>,
 }
 
 /// An account whose name and signature are being changed.
@@ -54,18 +79,34 @@ pub enum DialogMessage {
     Edit(i64),
     EditDone,
     Name(String),
+    Aliases(String),
     Colour(usize),
     Signature(cosmic::widget::text_editor::Action),
     LogOut(i64),
     ForgetPictures(String),
+    Unblock(String),
+    Always(bool),
+    /// A folder that is not there yet: it shows when the server has made it.
+    NewFolder(i64, String),
+    DropRule(i64, String),
+    DropTemplate(i64),
+    Lists(Result<Vec<Subscription>, String>),
+    /// By the number of its newest message.
+    Leave(i64),
+    HasLeft(i64, Result<(), String>),
+    ThrowAll(i64),
+    Thrown(i64, String, Result<Vec<(i64, store::Op)>, String>),
 }
 
 #[derive(Debug, Clone)]
 pub enum Setting {
     Undo(u32),
     Split(bool),
+    Dense(bool),
     Letters(bool),
     Notify(bool),
+    Background(bool),
+    Autostart(bool),
     OnlyHere(bool),
     AskAgain,
 }
@@ -85,7 +126,7 @@ impl Dialog {
 
     pub fn start(&self) -> Task {
         match self {
-            Self::Folders(_) => text_input::focus(field()),
+            Self::Folders(..) | Self::Template(_) => text_input::focus(field()),
             _ => crate::app::unfocus(),
         }
     }
@@ -100,20 +141,43 @@ impl App {
     }
 
     /// The folders of the accounts that the chosen conversations are in.
-    fn suited(&self, query: &str) -> Vec<&store::Folder> {
+    /// The one that all that is to be moved is in.
+    fn one_account(&self) -> Option<i64> {
         let target = self.target();
-        let accounts: Vec<i64> = self.rows.iter().filter(|r| target.contains(&r.thread)).map(|r| r.account).collect();
-        let accounts =
-            if accounts.is_empty() { self.open.iter().flat_map(|c| c.letters.iter().map(|l| l.m.account)).collect() } else { accounts };
+        let mut all: Vec<i64> = self.rows.iter().filter(|r| target.contains(&r.thread)).map(|r| r.account).collect();
+        if all.is_empty() {
+            all = self.open.iter().flat_map(|c| c.letters.iter().map(|l| l.m.account)).collect();
+        }
+        all.dedup();
+        if let [a] = all[..] { Some(a) } else { None }
+    }
+
+    /// What has been written, when there is no such folder.
+    fn unmade(&self, query: &str) -> Option<DialogMessage> {
+        let (name, account) = (query.trim(), self.one_account()?);
+        let known =
+            |f: &store::Folder| f.account == account && [f.words(), &f.title].iter().any(|t| t.to_lowercase() == name.to_lowercase());
+        let good = !name.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control);
+        (good && !self.folders.iter().any(known)).then(|| DialogMessage::NewFolder(account, name.into()))
+    }
+
+    fn suited(&self, query: &str) -> Vec<&store::Folder> {
         // One folder cannot take what is in several accounts
-        let same = accounts.windows(2).all(|w| w[0] == w[1]);
+        let Some(account) = self.one_account() else { return vec![] };
+        // Where it is already
+        let here = self.find.is_none().then_some(self.place);
         let mut v: Vec<(i32, &store::Folder)> = self
             .folders
             .iter()
-            .filter(|f| same && accounts.contains(&f.account) && !matches!(f.role, Role::Sent | Role::Drafts))
-            .filter_map(|f| Some((fuzzy::score(query, &f.title)?, f)))
+            .filter(|f| {
+                f.account == account
+                    && !matches!(f.role, Role::Sent | Role::Drafts)
+                    && here != Some(Place::Mail(View::Role(f.role)))
+                    && here != Some(Place::Mail(View::Folder(f.id)))
+            })
+            .filter_map(|f| Some((fuzzy::score(query, f.words())?, f)))
             .collect();
-        v.sort_by_key(|(p, f)| (std::cmp::Reverse(*p), f.role as i64 == Role::Other as i64, f.title.clone()));
+        v.sort_by_key(|(p, f)| (std::cmp::Reverse(*p), f.role as i64 == Role::Other as i64, f.words().to_string()));
         v.into_iter().map(|(_, f)| f).collect()
     }
 
@@ -129,7 +193,7 @@ impl App {
             }
             DialogMessage::Submit => self.submit(),
             DialogMessage::Input(s) => {
-                if let Some(Dialog::Folders(q)) = self.dialog() {
+                if let Some(Dialog::Folders(q, _) | Dialog::Template(q)) = self.dialog() {
                     *q = s;
                 }
                 Task::none()
@@ -151,8 +215,19 @@ impl App {
                 match s {
                     Setting::Undo(n) => c.undo_seconds = n,
                     Setting::Split(on) => c.split = on,
+                    Setting::Dense(on) => c.dense = on,
                     Setting::Letters(on) => c.letter_keys = on,
                     Setting::Notify(on) => c.notify = on,
+                    Setting::Background(on) => {
+                        (c.background, c.background_told) = (on, true);
+                        if !on && self.autostart {
+                            self.autostart = kuvert_core::config::set_autostart(false).is_err();
+                        }
+                    }
+                    Setting::Autostart(on) => match kuvert_core::config::set_autostart(on) {
+                        Ok(()) => self.autostart = on,
+                        Err(e) => return self.say(e),
+                    },
                     Setting::OnlyHere(on) => c.agent_only_here = on,
                     Setting::AskAgain => c.agent_reader = None,
                 }
@@ -166,6 +241,14 @@ impl App {
             }
             DialogMessage::EditDone => {
                 let Some(Dialog::Settings(e)) = self.dialog() else { return Task::none() };
+                let aliases = e.as_ref().map(|e| e.account.aliases.clone()).unwrap_or_default();
+                let all = kuvert_core::address::parse_list(&aliases);
+                if let Some(bad) = all.iter().find(|a| !kuvert_core::address::valid(&a.email)) {
+                    let words =
+                        tr("Det här är ingen adress. Skriv komma mellan adresserna:", "This is no address. Write a comma between them:");
+                    let words = format!("{words} {}", if bad.email.is_empty() { &bad.name } else { &bad.email });
+                    return self.say(words);
+                }
                 let (Some(e), Some(post)) = (e.take(), self.post.clone()) else { return Task::none() };
                 let mut a = e.account;
                 a.signature = e.signature.text().trim_end().to_string();
@@ -174,6 +257,12 @@ impl App {
             DialogMessage::Name(s) => {
                 if let Some(Dialog::Settings(Some(e))) = self.dialog() {
                     e.account.name = s;
+                }
+                Task::none()
+            }
+            DialogMessage::Aliases(s) => {
+                if let Some(Dialog::Settings(Some(e))) = self.dialog() {
+                    e.account.aliases = s;
                 }
                 Task::none()
             }
@@ -197,19 +286,191 @@ impl App {
                 self.config.pictures_from.retain(|p| *p != s);
                 self.save_config()
             }
+            DialogMessage::Always(on) => {
+                if let Some(Dialog::Folders(_, Some(a))) = self.dialog() {
+                    a.on = on;
+                }
+                Task::none()
+            }
+            DialogMessage::NewFolder(account, name) => {
+                if let Some(post) = &self.post {
+                    post.job(Job::Tell(account, Command::NewFolder(name.clone())));
+                }
+                let words = if sv() { format!("Skapar mappen {name} …") } else { format!("Making the folder {name} …") };
+                self.toast(words, None, 3)
+            }
+            DialogMessage::DropRule(account, email) => {
+                let r = self.post.as_ref().map_or(Ok(()), |p| p.store.set_rule(account, &email, None));
+                self.look_up();
+                r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
+            DialogMessage::Thrown(id, words, result) => {
+                if let (Some(Dialog::Lists(Some(all))), Ok(v)) = (self.dialog(), &result)
+                    && let Some(l) = all.iter_mut().find(|l| l.of.newest.id == id && !v.is_empty())
+                {
+                    l.thrown = Some(v.iter().map(|(n, _)| *n).collect());
+                }
+                self.handle(Message::Moved { words, result })
+            }
+            DialogMessage::Unblock(s) => {
+                let r = self.post.as_ref().map_or(Ok(()), |p| p.store.block(&s, false));
+                self.look_up();
+                r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
+            m @ (DialogMessage::Lists(_) | DialogMessage::Leave(_) | DialogMessage::HasLeft(..) | DialogMessage::ThrowAll(_)) => {
+                self.lists_update(m)
+            }
+            DialogMessage::DropTemplate(id) => {
+                let r = self.post.as_ref().map_or(Ok(()), |p| p.store.drop_template(id));
+                self.look_up();
+                r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
         }
+    }
+
+    pub fn show_lists(&mut self) -> Task {
+        let Some(post) = self.post.clone() else { return Task::none() };
+        let shown = self.ask(Dialog::Lists(None));
+        Task::batch([shown, blocking(move || post.store.subscriptions(), |r| say(DialogMessage::Lists(r)))])
+    }
+
+    fn lists_update(&mut self, m: DialogMessage) -> Task {
+        let Some(Dialog::Lists(all)) = self.dialog() else {
+            // It has been closed in the meantime
+            return match m {
+                DialogMessage::HasLeft(_, r) => crate::app::message(Message::Reader(ReaderMessage::Unsubscribed(r))),
+                _ => Task::none(),
+            };
+        };
+        let id = match m {
+            DialogMessage::Lists(Ok(v)) => {
+                *all = Some(v.into_iter().map(|of| List { of, asked: false, left: false, thrown: None }).collect());
+                return Task::none();
+            }
+            DialogMessage::Lists(Err(e)) => return self.say(e),
+            DialogMessage::Leave(id) | DialogMessage::HasLeft(id, _) | DialogMessage::ThrowAll(id) => id,
+            _ => return Task::none(),
+        };
+        let Some(l) = all.iter_mut().flatten().find(|l| l.of.newest.id == id) else { return Task::none() };
+        match m {
+            DialogMessage::Leave(_) => {
+                let m = &l.of.newest;
+                match m.head.unsubscribe.one_click.clone().filter(|_| m.head.auth == Auth::Pass) {
+                    Some(url) => {
+                        l.asked = true;
+                        future(async move { say(DialogMessage::HasLeft(id, remote::unsubscribe(&url).await)) })
+                    }
+                    // The user is told how first, as it takes more
+                    None => {
+                        let m = m.clone();
+                        self.ask(Dialog::Unsubscribe(Box::new(m)))
+                    }
+                }
+            }
+            DialogMessage::HasLeft(_, r) => {
+                (l.asked, l.left) = (false, r.is_ok());
+                r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
+            _ => {
+                let m = l.of.newest.clone();
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let words = format!("{}: {}", tr("Till papperskorgen", "To the trash"), m.head.from.short());
+                blocking(
+                    move || {
+                        let ids = post.store.letters_from(m.account, &m.head.from.email)?;
+                        let r = post.store.move_to(&ids, Role::Trash, crate::app::PATIENCE);
+                        post.work([m.account]);
+                        r
+                    },
+                    move |r| say(DialogMessage::Thrown(id, words, r)),
+                )
+            }
+        }
+    }
+
+    /// What was thrown away from the list has come back.
+    pub fn thrown_back(&mut self, undone: &[(i64, store::Op)]) {
+        if let Some(Dialog::Lists(Some(all))) = self.dialog() {
+            for l in all {
+                l.thrown.take_if(|t| t.iter().any(|n| undone.iter().any(|(u, _)| u == n)));
+            }
+        }
+    }
+
+    fn lists_view<'a>(&self, look: Look, all: Option<&'a [List]>) -> Element<'a, Message> {
+        let head = row::with_capacity(2)
+            .push(title(Cmd::Lists.title()))
+            .push(icon_button(look, "window-close-symbolic", tr("Stäng", "Close").into(), false, Some(say(DialogMessage::Close))))
+            .align_y(Vertical::Center);
+        let words = match all {
+            None => tr("Räknar …", "Counting …"),
+            Some([]) => tr("Inga nyhetsbrev det senaste halvåret.", "No newsletters in the last half year."),
+            Some(_) => tr(
+                "Det som har kommit det senaste halvåret, med det du läser minst först. Stjärnmärkta mejl kastas aldrig härifrån.",
+                "What has come in the last half year, with what you read the least first. Starred messages are never thrown away from here.",
+            ),
+        };
+        let mut c = column::with_capacity(all.map_or(0, <[_]>::len)).spacing(2);
+        for l in all.into_iter().flatten() {
+            let s = &l.of;
+            let (m, from) = (&s.newest, &s.newest.head.from);
+            let all = kuvert_core::mails(usize::try_from(s.count).unwrap_or(0));
+            let counted = match (s.unread, sv()) {
+                _ if l.thrown.is_some() => tr("I papperskorgen", "In the trash").into(),
+                (0, true) => format!("{all}, {}", if s.count == 1 { "läst" } else { "alla lästa" }),
+                (0, false) => format!("{all}, {}", if s.count == 1 { "read" } else { "all read" }),
+                (n, true) => format!("{all}, {n} {}", if n == 1 { "oläst" } else { "olästa" }),
+                (n, false) => format!("{all}, {n} unread"),
+            };
+            let names = column::with_capacity(2)
+                .push(line(from.short()).font(cosmic::font::semibold()))
+                .push(small(format!("{counted} · {}", from.email)).wrapping(Wrapping::None).class(color(look.dim)))
+                .width(Length::Fill);
+            let leave: Element<'_, Message> = if l.asked || l.left {
+                let words = if l.left { tr("Avanmäld", "Unsubscribed") } else { "…" };
+                container(small(words).width(Length::Shrink).class(color(look.good))).padding([8, 12]).into()
+            } else {
+                act(look, None, tr("Avanmäl", "Unsubscribe"), false, Some(say(DialogMessage::Leave(m.id))))
+            };
+            let bin = l.thrown.is_none().then(|| say(DialogMessage::ThrowAll(m.id)));
+            let throw = tr("Kasta alla från avsändaren", "Throw away all from the sender");
+            let r = row::with_capacity(4)
+                .push(art::face(look, &from.name, &from.email, 34.0))
+                .push(names)
+                .push(leave)
+                .push(icon_button(look, Cmd::Delete.icon(), throw.into(), false, bin))
+                .spacing(12)
+                .align_y(Vertical::Center);
+            c = c.push(container(r).padding([7, 0]));
+        }
+        column::with_capacity(3)
+            .push(head)
+            .push(quiet(look, words))
+            .push(container(scroll(container(c).padding([0, 14, 0, 0]))).max_height(520.0))
+            .spacing(10)
+            .into()
     }
 
     /// The button that Enter stands for. Dangerous things have none.
     fn submit(&mut self) -> Task {
         let pick = match self.dialog() {
-            Some(Dialog::Folders(q)) => Some(q.clone()),
+            Some(Dialog::Folders(q, _)) => Some(q.clone()),
             _ => None,
         };
         if let Some(q) = pick {
             let first = self.suited(&q).first().map(|f| f.id);
-            self.overlay = None;
+            if let (None, Some(m)) = (first, self.unmade(&q)) {
+                return self.dialog_update(m);
+            }
             return first.map_or_else(Task::none, |id| crate::app::message(Message::MoveInto(id)));
+        }
+        if let Some(Dialog::Template(name)) = self.dialog() {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Task::none();
+            }
+            self.overlay = None;
+            return self.save_template(&name);
         }
         let Some(Overlay::Dialog(d)) = self.overlay.take_if(|o| {
             matches!(o, Overlay::Dialog(d) if matches!(**d, Dialog::DeleteForever(..) | Dialog::Unsubscribe(_) | Dialog::LogOut(_) | Dialog::RiskyFile(..)))
@@ -237,18 +498,22 @@ impl App {
     /// that there is. The first two only when it is certain who sent it.
     fn unsubscribe(&mut self, m: &store::Message) -> Task {
         let u = &m.head.unsubscribe;
-        if let Some(url) = u.one_click.clone() {
+        let sure = m.head.auth == Auth::Pass;
+        if let Some(url) = u.one_click.clone().filter(|_| sure) {
             return future(async move { Message::Reader(ReaderMessage::Unsubscribed(remote::unsubscribe(&url).await)) });
         }
-        if let Some(mail) = &u.mail
-            && let (Some(mut d), Some(a), Some(post)) = (Draft::from_mailto(mail), self.account_of(m.account).cloned(), self.post.clone())
+        if let (Some(mut d), Some(a), Some(post)) =
+            (u.mail.as_deref().and_then(Draft::leave), self.account_of(m.account).cloned(), self.post.clone())
         {
-            if d.subject.trim().is_empty() {
-                d.subject = "unsubscribe".into();
+            // The list only knows the address that it writes to
+            d.from = a.reached(&m.head);
+            if !sure {
+                // The user sees it first, and sends it or not
+                return self.edit(a.id, d, None);
             }
             return blocking(
                 move || {
-                    let built = d.build(&a.address())?;
+                    let built = d.build(&a.address_of(&d.from))?;
                     post.store.send(a.id, &d, &built, when::now())?;
                     post.work([a.id]);
                     Ok(())
@@ -256,7 +521,7 @@ impl App {
                 |r| Message::Reader(ReaderMessage::Unsubscribed(r)),
             );
         }
-        match &u.web {
+        match u.web.as_ref().or(u.one_click.as_ref()) {
             Some(w) => crate::app::message(Message::Reader(ReaderMessage::Link(w.clone(), String::new()))),
             None => Task::none(),
         }
@@ -271,6 +536,7 @@ impl App {
             Dialog::Login => (container(self.login_view(look)).padding(8).into(), 580.0),
             Dialog::Settings(None) => (self.settings_view(look), 640.0),
             Dialog::Settings(Some(e)) => (account_view(look, e), 560.0),
+            Dialog::Lists(all) => (self.lists_view(look, all.as_deref()), 640.0),
             Dialog::Keys => (keys_view(look), 720.0),
             Dialog::Snooze => {
                 let mut c = column::with_capacity(8).push(title(tr("Kommer tillbaka …", "Comes back …"))).spacing(4);
@@ -302,7 +568,7 @@ impl App {
                     420.0,
                 )
             }
-            Dialog::Folders(q) => {
+            Dialog::Folders(q, always) => {
                 let f = text_input::text_input(tr("Mapp", "Folder"), q.as_str())
                     .id(field())
                     .on_input(|s| say(DialogMessage::Input(s)))
@@ -310,13 +576,15 @@ impl App {
                     .width(Length::Fill);
                 let mut c = column::with_capacity(16).spacing(1);
                 let all = self.suited(q);
-                if all.is_empty() {
+                let unmade = self.unmade(q);
+                if all.is_empty() && unmade.is_none() {
                     c = c.push(quiet(look, tr("Ingen mapp passar.", "No folder fits.")));
                 }
+                let none = all.is_empty();
                 for (i, f) in all.into_iter().enumerate() {
                     let r = row::with_capacity(2)
                         .push(art::icon(crate::view::role_icon(f.role), 17))
-                        .push(line(f.title.as_str()))
+                        .push(line(f.words()))
                         .spacing(12)
                         .align_y(Vertical::Center);
                     c = c.push(
@@ -327,11 +595,25 @@ impl App {
                             .on_press(Message::MoveInto(f.id)),
                     );
                 }
-                let c = column::with_capacity(3)
+                if let Some(m) = unmade {
+                    let r = row::with_capacity(2)
+                        .push(art::icon("list-add-symbolic", 17))
+                        .push(line(format!("{}: {}", tr("Skapa mappen", "Make the folder"), q.trim())))
+                        .spacing(12)
+                        .align_y(Vertical::Center);
+                    c = c.push(button::custom(r).padding([9, 12]).width(Length::Fill).class(look.flat(none, look.m)).on_press(say(m)));
+                }
+                let mut c = column::with_capacity(4)
                     .push(title(tr("Flytta till", "Move to")))
                     .push(f)
                     .push(container(scroll(c)).max_height(380.0))
                     .spacing(12);
+                if let Some(a) = always {
+                    let words = format!("{} {}", tr("Gör alltid så med mejl från", "Always do so with mail from"), a.email);
+                    let words = text::body(words).size(13.5).wrapping(Wrapping::WordOrGlyph).width(Length::Fill);
+                    let b = checkbox(a.on).on_toggle(|on| say(DialogMessage::Always(on)));
+                    c = c.push(row::with_capacity(2).push(b).push(words).spacing(10).align_y(Vertical::Center));
+                }
                 (c.into(), 420.0)
             }
             Dialog::Link(to, doubts, suspect) => {
@@ -369,18 +651,31 @@ impl App {
                 (c.push(r).into(), 560.0)
             }
             Dialog::RiskyFile(_, _, name) => {
-                let kind = files::mime(name);
-                let words = if sv() {
-                    format!(
-                        "{name} ({kind}) är ett program eller kan starta ett. Kuvert öppnar inte sådana. Du kan spara filen, men öppna den bara om du väntade dig den och vet vem den kommer från."
-                    )
-                } else {
-                    format!(
-                        "{name} ({kind}) is a program or can start one. Kuvert does not open such files. You can save it, but only open it if you expected it and know who it is from."
-                    )
+                let risky = files::risky(name);
+                let words = match (risky, sv()) {
+                    (true, true) => format!(
+                        "{name} är ett program eller kan starta ett. Kuvert öppnar inte sådana. Du kan spara filen, men öppna den bara om du väntade dig den och vet vem den kommer från."
+                    ),
+                    (true, false) => format!(
+                        "{name} is a program or can start one. Kuvert does not open such files. You can save it, but only open it if you expected it and know who it is from."
+                    ),
+                    (false, true) => format!("Kuvert känner inte igen filer som {name} och öppnar dem inte härifrån. Du kan spara filen."),
+                    (false, false) => {
+                        format!("Kuvert does not know files like {name}, and does not open them from here. You can save the file.")
+                    }
                 };
                 (
-                    question(look, tr("Filen kan vara farlig", "The file may be dangerous"), words, tr("Spara ändå", "Save anyway"), true),
+                    if risky {
+                        question(
+                            look,
+                            tr("Filen kan vara farlig", "The file may be dangerous"),
+                            words,
+                            tr("Spara ändå", "Save anyway"),
+                            true,
+                        )
+                    } else {
+                        question(look, tr("Okänd sorts fil", "Unknown kind of file"), words, tr("Spara", "Save"), false)
+                    },
                     480.0,
                 )
             }
@@ -396,24 +691,32 @@ impl App {
             Dialog::Unsubscribe(m) => {
                 let u = &m.head.unsubscribe;
                 let from = m.head.from.short();
-                let how = if u.one_click.is_some() {
-                    tr(
+                let sure = m.head.auth == Auth::Pass;
+                let how = match u.mail.as_deref().and_then(Draft::leave) {
+                    _ if sure && u.one_click.is_some() => tr(
                         "Kuvert ber avsändarens server att sluta. Avsändaren får veta att adressen används.",
                         "Kuvert asks the sender's server to stop. The sender gets to know that the address is in use.",
                     )
-                } else if u.mail.is_some() {
-                    tr(
-                        "Kuvert skickar ett mejl från dig som ber avsändaren att sluta.",
-                        "Kuvert sends a message from you that asks the sender to stop.",
+                    .to_string(),
+                    Some(d) if sure && sv() => {
+                        format!("Kuvert skickar ett mejl från dig till {} med ämnet ”{}”, som ber avsändaren att sluta.", d.to, d.subject)
+                    }
+                    Some(d) if sure => {
+                        format!("Kuvert sends a message from you to {} with the subject “{}”, that asks the sender to stop.", d.to, d.subject)
+                    }
+                    Some(_) => tr(
+                        "Det är inte säkert vem som har skickat mejlet. Du får se svaret innan det skickas. Är det skräppost är det bättre att markera det som skräp: då får avsändaren inte veta att adressen används.",
+                        "It is not certain who sent the message. You get to see the answer before it is sent. If it is spam, it is better to mark it as such: then the sender does not get to know that the address is in use.",
                     )
-                } else {
-                    tr(
+                    .into(),
+                    None => tr(
                         "Avsändaren har en sida för det, som öppnas i webbläsaren.",
                         "The sender has a page for it, which opens in the browser.",
                     )
+                    .into(),
                 };
                 let head = if sv() { format!("Avanmäla från {from}?") } else { format!("Unsubscribe from {from}?") };
-                (question(look, &head, how.into(), tr("Avanmäl", "Unsubscribe"), false), 460.0)
+                (question(look, &head, how, tr("Avanmäl", "Unsubscribe"), false), 460.0)
             }
             Dialog::SendAnyway(doubts, at) => {
                 let mut c = column::with_capacity(4).push(title(tr("Skicka ändå?", "Send anyway?"))).spacing(12);
@@ -426,6 +729,32 @@ impl App {
                     .push(act(look, None, tr("Skicka", "Send"), false, Some(Message::Write(WriteMessage::SendAnyway(*at)))))
                     .spacing(8);
                 (c.push(r).into(), 460.0)
+            }
+            Dialog::Template(name) => {
+                let f = text_input::text_input(tr("Namn", "Name"), name.as_str())
+                    .id(field())
+                    .on_input(|s| say(DialogMessage::Input(s)))
+                    .on_submit(|_| say(DialogMessage::Submit))
+                    .width(Length::Fill);
+                let ok = (!name.trim().is_empty()).then(|| say(DialogMessage::Submit));
+                let r = row::with_capacity(3)
+                    .push(fill())
+                    .push(act(look, None, tr("Avbryt", "Cancel"), false, Some(say(DialogMessage::Close))))
+                    .push(act(look, None, tr("Spara", "Save"), true, ok))
+                    .spacing(8);
+                let c = column::with_capacity(4)
+                    .push(title(tr("Spara som mall", "Save as a template")))
+                    .push(quiet(
+                        look,
+                        tr(
+                            "Orden i mejlet sparas, utan signatur. En mall med samma namn byts ut.",
+                            "The words of the message are kept, without the signature. A template with the same name is replaced.",
+                        ),
+                    ))
+                    .push(f)
+                    .push(r)
+                    .spacing(12);
+                (c.into(), 420.0)
             }
             Dialog::LogOut(a) => {
                 let words = if sv() {
@@ -486,6 +815,12 @@ impl App {
             c.split,
             Setting::Split,
         ));
+        all = all.push(on(
+            tr("Tätare lista", "A denser list"),
+            tr("Avsändare och ämne, men inte början av mejlet.", "The sender and the subject, without the first words."),
+            c.dense,
+            Setting::Dense,
+        ));
         let mut undo = row::with_capacity(5).spacing(2);
         for n in [0, 5, 10, 20, 30] {
             undo = undo.push(choice(
@@ -513,6 +848,26 @@ impl App {
             c.notify,
             Setting::Notify,
         ));
+        all = all.push(on(
+            tr("Fortsätt i bakgrunden", "Go on in the background"),
+            tr(
+                "Mejl hämtas och skickas även när fönstret är stängt. Ctrl+Q avslutar helt.",
+                "Mail is fetched and sent though the window is closed. Ctrl+Q ends it all.",
+            ),
+            c.background,
+            Setting::Background,
+        ));
+        if c.background {
+            all = all.push(on(
+                tr("Starta med datorn", "Start with the computer"),
+                tr(
+                    "Kuvert börjar hämta mejl när du loggar in, utan att visa sig.",
+                    "Kuvert begins to fetch mail when you log in, without showing itself.",
+                ),
+                self.autostart,
+                Setting::Autostart,
+            ));
+        }
 
         if self.panel.installed {
             all = all.push(part(look, tr("AI-agenten", "The AI agent")));
@@ -542,6 +897,36 @@ impl App {
             }
         }
 
+        let x = |m| icon_button(look, "window-close-symbolic", tr("Ta bort", "Remove").into(), false, Some(say(m)));
+        if !self.templates.is_empty() {
+            all = all.push(part(look, tr("Mallar", "Templates")));
+            for t in &self.templates {
+                let names = column::with_capacity(2)
+                    .push(line(t.name.as_str()))
+                    .push(small(t.body.lines().next().unwrap_or_default()).wrapping(Wrapping::None).class(color(look.dim)))
+                    .width(Length::Fill);
+                all = all.push(row::with_capacity(2).push(names).push(x(DialogMessage::DropTemplate(t.id))).align_y(Vertical::Center));
+            }
+        }
+        if !self.rules.is_empty() {
+            all = all.push(part(look, tr("Går alltid till en mapp", "Always goes to a folder")));
+            for (account, email, folder) in &self.rules {
+                let to = self.folders.iter().find(|f| f.id == *folder).map_or("", |f| f.words());
+                let names = column::with_capacity(2)
+                    .push(line(email.as_str()))
+                    .push(small(to).wrapping(Wrapping::None).class(color(look.dim)))
+                    .width(Length::Fill);
+                let gone = x(DialogMessage::DropRule(*account, email.clone()));
+                all = all.push(row::with_capacity(2).push(names).push(gone).align_y(Vertical::Center));
+            }
+        }
+        if !self.blocked.is_empty() {
+            all = all.push(part(look, tr("Blockerade avsändare", "Blocked senders")));
+            for a in &self.blocked {
+                let who = line(a.full()).width(Length::Fill);
+                all = all.push(row::with_capacity(2).push(who).push(x(DialogMessage::Unblock(a.email.clone()))).align_y(Vertical::Center));
+            }
+        }
         if !c.pictures_from.is_empty() {
             all = all.push(part(look, tr("Bilder hämtas alltid från", "Pictures are always fetched from")));
             for p in &c.pictures_from {
@@ -616,6 +1001,20 @@ fn question<'a>(look: Look, head: &str, body: String, ok: &'static str, danger: 
 
 fn account_view(look: Look, e: &Edited) -> Element<'_, Message> {
     let name = text_input::text_input("", e.account.name.as_str()).on_input(|s| say(DialogMessage::Name(s))).width(Length::Fill);
+    let aliases = text_input::text_input(tr("info@exempel.se", "info@example.com"), e.account.aliases.as_str())
+        .on_input(|s| say(DialogMessage::Aliases(s)))
+        .width(Length::Fill);
+    let rules = if e.account.provider == Provider::Google {
+        tr(
+            "Lägg först till dem i Gmail under Inställningar > Konton > Skicka e-post som. Annars byter Gmail till kontots egen adress.",
+            "First add them in Gmail under Settings > Accounts > Send mail as. Otherwise Gmail changes them to the account's own address.",
+        )
+    } else {
+        tr(
+            "Lägg först till dem som alias för Microsoft-kontot. Annars tar Microsoft inte emot mejlet.",
+            "First add them as aliases of the Microsoft account. Otherwise Microsoft does not take the message.",
+        )
+    };
     let mut colours = row::with_capacity(art::COLORS.len()).spacing(6);
     for n in 0..art::COLORS.len() {
         let mark: Element<'_, Message> =
@@ -628,10 +1027,13 @@ fn account_view(look: Look, e: &Edited) -> Element<'_, Message> {
         .padding(10)
         .style(crate::reader::paper(look))
         .on_action(|a| say(DialogMessage::Signature(a)));
-    column::with_capacity(8)
+    column::with_capacity(11)
         .push(title(e.account.email.as_str()))
         .push(quiet(look, tr("Ditt namn, som andra ser det", "Your name, as others see it")))
         .push(name)
+        .push(quiet(look, tr("Fler adresser du skickar från, med komma mellan", "More addresses that you send from, with commas between")))
+        .push(aliases)
+        .push(quiet(look, rules))
         .push(quiet(look, tr("Färg", "Colour")))
         .push(colours)
         .push(quiet(look, tr("Signatur", "Signature")))
@@ -668,12 +1070,19 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
     let send = row::with_capacity(2)
         .push(line(tr("Skicka", "Send")).size(13.5).width(Length::Shrink))
         .push(key("Ctrl+Enter"))
+        .push(line(tr("Skicka och arkivera", "Send and archive")).size(13.5).width(Length::Shrink))
+        .push(key("Ctrl+Shift+Enter"))
         .spacing(10)
         .align_y(Vertical::Center);
-    column::with_capacity(3)
+    let search = tr(
+        "Sök med från: till: ämne: har:bilaga är:oläst är:stjärnmärkt efter:2026-01-31 före:2026-12-31 i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
+        "Search with from: to: subject: has:attachment is:unread is:starred after:2026-01-31 before:2026-12-31 in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
+    );
+    column::with_capacity(4)
         .push(title(Cmd::Keys.title()))
-        .push(container(scroll(container(both).padding([0, 14, 0, 0]))).max_height(560.0))
+        .push(container(scroll(container(both).padding([0, 14, 0, 0]))).max_height(500.0))
         .push(send)
+        .push(quiet(look, search))
         .spacing(14)
         .into()
 }

@@ -61,14 +61,18 @@ impl Setup {
         let port = get("goose", "port").map_or(Some(3284), toml::Value::as_integer).filter(|p| (1..=65535).contains(p));
         let port = port.ok_or("[goose] port")?;
         let base = word("provider", "base_url");
-        let server = base.split("://").last().unwrap_or_default().split('/').next().unwrap_or_default();
-        let here = ["127.0.0.1", "localhost", "[::1]"].iter().any(|h| server == *h || server.starts_with(&format!("{h}:")));
+        let url = url::Url::parse(&base).ok();
+        let server = url.as_ref().and_then(url::Url::host_str).unwrap_or_default();
+        let here = ["127.0.0.1", "localhost", "[::1]"].contains(&server);
+        let server = url.as_ref().and_then(url::Url::port).map_or(server.to_string(), |p| format!("{server}:{p}"));
         let provider = match word("provider", "type").as_str() {
+            // The agent itself is on another computer
+            _ if !["127.0.0.1", "localhost", "[::1]"].contains(&host.as_str()) => Some(host.clone()),
             _ if local => None,
             "local" if base.is_empty() || here => None,
             _ if here => None,
             "anthropic" if base.is_empty() => Some("Anthropic".to_string()),
-            _ if !server.is_empty() => Some(server.to_string()),
+            _ if !server.is_empty() => Some(server),
             "openai" => Some("OpenAI".into()),
             "openrouter" => Some("OpenRouter".into()),
             "google" | "gemini" => Some("Google".into()),
@@ -194,7 +198,9 @@ mod tests {
         assert_eq!(who(&format!("{other}\"http://localhost:8080\""), false), None);
         assert_eq!(who(&format!("{other}\"http://localhost.example.com\""), false).as_deref(), Some("localhost.example.com"));
         // A "local" one that is somewhere else is not on this computer
-        assert_eq!(who("[provider]\ntype = \"local\"\nbase_url = \"http://10.0.0.2:80\"", false).as_deref(), Some("10.0.0.2:80"));
+        assert_eq!(who("[provider]\ntype = \"local\"\nbase_url = \"http://10.0.0.2:80\"", false).as_deref(), Some("10.0.0.2"));
+        assert_eq!(who(&format!("{other}\"http://localhost:80@example.com\""), false).as_deref(), Some("example.com"));
+        assert_eq!(who("[provider]\ntype = \"local\"\n[goose]\nhost = \"10.0.0.2\"", false).as_deref(), Some("10.0.0.2"));
         assert_eq!(Setup::parse("", false).unwrap().url, "ws://127.0.0.1:3284/acp");
         assert_eq!(Setup::parse("[goose]\nhost = \"::1\"\nport = 9", false).unwrap().url, "ws://[::1]:9/acp");
         for bad in ["[goose]\nport = 0", "[goose]\nport = \"x\"", "[privacy]\nredact_keys = \"/x\"", "[", "[privacy]\nredact_keys = [1]"] {

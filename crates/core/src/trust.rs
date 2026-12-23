@@ -1,7 +1,11 @@
 //! What is worth knowing about a message before one believes it.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use url::Url;
 
+use crate::address::Address;
 use crate::message::{Attachment, Auth, Head};
 use crate::{files, links, sv, tr};
 
@@ -17,6 +21,8 @@ pub enum Level {
 pub struct Note {
     pub level: Level,
     pub words: String,
+    /// About where its links lead: none of them is opened without a question.
+    pub link: bool,
 }
 
 /// What is known from before.
@@ -64,18 +70,80 @@ fn skeleton(s: &str) -> String {
         .to_lowercase()
         .chars()
         .map(|c| match c {
-            '0' => 'o',
-            '1' | 'i' | '|' => 'l',
-            '3' => 'e',
-            '5' => 's',
-            'å' | 'ä' | 'á' | 'à' => 'a',
-            'ö' | 'ó' | 'ø' => 'o',
-            'é' | 'è' => 'e',
+            // The wide ones that are used with Chinese and Japanese
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c).to_ascii_lowercase(),
+            c => c,
+        })
+        .map(|c| match c {
+            '0' | 'ö' | 'ó' | 'ø' | 'ô' | 'õ' | 'о' | 'ο' | 'օ' => 'o',
+            '1' | 'i' | '|' | 'í' | 'ì' | 'ı' | 'і' | 'ι' | 'ӏ' => 'l',
+            '3' | 'é' | 'è' | 'ê' | 'ë' | 'ė' | 'е' | 'ε' => 'e',
+            '5' | 'ѕ' | 'ś' | 'š' => 's',
+            'å' | 'ä' | 'á' | 'à' | 'â' | 'ã' | 'а' | 'α' => 'a',
+            'в' | 'β' | 'ь' => 'b',
+            'с' | 'ç' | 'ć' | 'č' => 'c',
+            'ԁ' => 'd',
+            'ɡ' | 'ց' => 'g',
+            'н' | 'һ' => 'h',
+            'ј' => 'j',
+            'к' | 'κ' => 'k',
+            'м' => 'm',
+            'ո' | 'η' | 'ñ' | 'ń' => 'n',
+            'р' | 'ρ' => 'p',
+            'ԛ' => 'q',
+            'т' | 'τ' => 't',
+            'υ' | 'ս' | 'ü' | 'ú' | 'ù' => 'u',
+            'ν' => 'v',
+            'ԝ' | 'ω' => 'w',
+            'х' | 'χ' => 'x',
+            'у' | 'ý' | 'γ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
             c => c,
         })
         .filter(|c| !matches!(c, '-' | '_' | ' ' | '.'))
         .collect();
     s.replace("rn", "m").replace("vv", "w")
+}
+
+/// Where anybody can have an address: there, only the whole of it says who.
+const FOR_ALL: [&str; 26] = [
+    "gmail.com",
+    "googlemail.com",
+    "outlook.com",
+    "outlook.se",
+    "hotmail.com",
+    "hotmail.se",
+    "live.com",
+    "live.se",
+    "msn.com",
+    "yahoo.com",
+    "yahoo.se",
+    "icloud.com",
+    "me.com",
+    "mac.com",
+    "proton.me",
+    "protonmail.com",
+    "pm.me",
+    "tutanota.com",
+    "gmx.com",
+    "gmx.net",
+    "mail.com",
+    "aol.com",
+    "telia.com",
+    "spray.se",
+    "bredband.net",
+    "comhem.se",
+];
+
+fn same_sender(a: &Address, b: &Address) -> bool {
+    let domain = links::owner(a.domain());
+    if FOR_ALL.contains(&domain.as_str()) { a.is(&b.email) } else { links::same_owner(b.domain(), &domain) }
+}
+
+/// A word in more than one alphabet is written to look like another.
+fn mixed(name: &str) -> bool {
+    name.split(|c: char| !c.is_alphabetic())
+        .any(|w| w.chars().any(|c| c.is_ascii_alphabetic()) && w.chars().filter(|c| links::is_foreign(*c)).count() > 0)
 }
 
 /// Whether one letter is added, gone, changed or has swapped places.
@@ -104,7 +172,7 @@ pub fn looks_like(domain: &str, known: &[String]) -> Option<String> {
     if own.is_empty() || all.contains(&own) {
         return None;
     }
-    let bare = label(&own).to_string();
+    let bare = links::unicode(label(&own));
     all.into_iter().find(|k| {
         let l = label(k);
         l.len() >= 5 && bare != l && (skeleton(l) == skeleton(&bare) || (l.len() >= 6 && one_apart(l, &bare)))
@@ -112,7 +180,7 @@ pub fn looks_like(domain: &str, known: &[String]) -> Option<String> {
 }
 
 fn note(level: Level, words: impl Into<String>) -> Note {
-    Note { level, words: words.into() }
+    Note { level, words: words.into(), link: false }
 }
 
 /// Everything, the gravest first.
@@ -136,10 +204,37 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
                 format!("The message says it is from {domain}, but {domain} did not send it.")
             },
         )),
+        Auth::Doubt => v.push(note(
+            Level::Warn,
+            if sv() {
+                format!("Servern som skickade mejlet får inte skicka för {domain}. Det kan vara vidarebefordrat, eller falskt.")
+            } else {
+                format!("The server that sent the message may not send for {domain}. It can be forwarded, or false.")
+            },
+        )),
+        Auth::Unproven => v.push(note(
+            Level::Info,
+            if sv() {
+                format!("Det går inte att bekräfta att mejlet kommer från {domain}.")
+            } else {
+                format!("It cannot be confirmed that the message is from {domain}.")
+            },
+        )),
         Auth::Unknown => {}
     }
+    if head.from.domain().split('.').any(|l| links::is_lookalike(&l.to_lowercase())) || mixed(&head.from.name) {
+        v.push(note(
+            Level::Danger,
+            tr(
+                "Avsändaren är skriven med bokstäver från ett annat alfabet, som liknar våra.",
+                "The sender is written with letters of another alphabet, that look like ours.",
+            ),
+        ));
+    }
     // "anna@bank.se" <x@elsewhere.com>
-    let said = head.from.name.split([' ', '(', ')', '<', '>', ',']).find(|w| crate::address::valid(w));
+    static ADDRESS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)[^\s<>()\[\]",;:'@]+@[^\s<>()\[\]",;:'@]+\.[a-z]{2,}"#).expect("a rule"));
+    let said = ADDRESS.find(&head.from.name).map(|m| m.as_str());
     if let Some(s) = said.filter(|s| !links::same_owner(s.rsplit('@').next().unwrap_or_default(), &domain)) {
         v.push(note(
             Level::Danger,
@@ -165,8 +260,12 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
         } else if let Some((b, own)) = brand
             && !own.contains(&links::owner(&domain).as_str())
             && !domain.is_empty()
-            // "Swedbank" from swedbank.lv, or a person at a firm's list
-            && !skeleton(label(&links::owner(&domain))).contains(&skeleton(b))
+            // "Swedbank" from swedbank.lv, but not from swedbank-service.com
+            && match skeleton(label(&links::owner(&domain))) {
+                l if l == skeleton(b) => false,
+                l if l.contains(&skeleton(b)) => head.from.name.split(|c: char| !c.is_alphanumeric()).any(|w| skeleton(w) == skeleton(b)),
+                _ => true,
+            }
         {
             let real = own[0];
             v.push(note(
@@ -179,9 +278,11 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
             ));
         }
     }
-    let elsewhere = head.reply_to.iter().find(|r| !links::same_owner(r.domain(), &domain));
+    let elsewhere = head.reply_to.iter().find(|r| !same_sender(&head.from, r));
     if let Some(r) = elsewhere
-        && !head.unsubscribe.any()
+        // Newsletters often have another, and that is of no use to a thief
+        // when it is known who sent it
+        && !(head.unsubscribe.any() && head.auth == Auth::Pass)
     {
         v.push(note(
             Level::Warn,
@@ -201,7 +302,7 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
         .collect();
     strange.dedup();
     strange.truncate(2);
-    v.extend(strange.into_iter().map(|w| note(Level::Warn, w)));
+    v.extend(strange.into_iter().map(|w| Note { link: true, ..note(Level::Warn, w) }));
     if let Some(f) = files.iter().find(|f| files::risky(&f.name)) {
         v.push(note(
             Level::Danger,
@@ -222,7 +323,6 @@ pub fn notes(head: &Head, known: &Known, found: &[(String, String)], files: &[At
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::address::Address;
 
     fn worst(name: &str, email: &str, known: &Known) -> Option<Level> {
         let h = Head { from: Address::new(name, email), ..Head::default() };
@@ -242,6 +342,39 @@ mod tests {
         assert_eq!(worst("Bo", "bo@post.minfirma.se", &k), None);
         // Somebody that the user writes to is known
         assert_eq!(worst("Bo", "bo@paypa1.com", &Known { written_to: true, ..k }), None);
+    }
+
+    #[test]
+    fn those_who_pretend_with_more_care() {
+        let k = Known::default();
+        for (name, email, level) in [
+            ("info@swedbank.se:", "x@evil.com", Level::Danger),
+            ("[info@swedbank.se]", "x@evil.com", Level::Danger),
+            ("Swedbank Kundservice", "x@swedbank-kundservice.com", Level::Warn),
+            // Cyrillic letters, in the name and in the domain
+            ("Swеdbank", "x@evil.com", Level::Danger),
+            ("Bo", "bo@рaypal.com", Level::Danger),
+            ("Bo", "bo@xn--aypal-uye.com", Level::Danger),
+            ("ＰａｙＰａｌ", "x@evil.com", Level::Warn),
+            ("Bo", "bo@swedbänk.se", Level::Danger),
+        ] {
+            assert_eq!(worst(name, email, &k), Some(level), "{name} {email}");
+        }
+        for (name, email) in [("Иван Петров", "ivan@example.com"), ("Swedbank", "x@swedbank.lv"), ("Applebees", "x@applebees.com")]
+        {
+            assert_eq!(worst(name, email, &k), None, "{name} {email}");
+        }
+    }
+
+    #[test]
+    fn answers_that_go_elsewhere() {
+        let warned = |from: &str, to: &str, list: bool, auth: Auth| {
+            let mut h = Head { from: Address::new("", from), reply_to: vec![Address::new("", to)], auth, ..Head::default() };
+            h.unsubscribe.web = list.then(|| "https://x.y".into());
+            notes(&h, &Known::default(), &[], &[]).iter().any(|n| n.level == Level::Warn)
+        };
+        assert!(warned("anna@gmail.com", "anna.f@gmail.com", false, Auth::Pass) && warned("a@b.se", "a@c.se", true, Auth::Unknown));
+        assert!(!warned("a@bosse.se", "c@mail.bosse.se", false, Auth::Pass) && !warned("a@b.se", "a@c.se", true, Auth::Pass));
     }
 
     #[test]

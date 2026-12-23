@@ -31,7 +31,7 @@ def png(w, h, top, bottom):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def letter(who, subject, text=None, html=None, ago=0, to="Sam Ek <sam@example.com>", id=None, refs=(), headers=(), files=(), auth="pass", related=(), cc=None):
+def letter(who, subject, text=None, html=None, ago=0, to="Sam Ek <sam@example.com>", id=None, refs=(), headers=(), files=(), auth="pass", related=(), cc=None, invite=None):
     global count
     count += 1
     name, email = who
@@ -68,6 +68,8 @@ def letter(who, subject, text=None, html=None, ago=0, to="Sam Ek <sam@example.co
     body = part("plain", text or "") if html is None else part("html", html)
     if text and html:
         body = multi("alternative", [part("plain", text), body])
+    if invite:
+        body = multi("alternative", [body, part("calendar; method=REQUEST", invite)])
     if related:
         body = multi("related", [body, *(file(*r) for r in related)])
     if files:
@@ -109,6 +111,10 @@ def demo():
     add("google", "INBOX", letter(omar, "Re: Lanseringen: datum och ansvar", "Texterna är på god väg. En fråga: ska priserna vara med eller utan moms på sidan? Kunden sa olika saker på mötet.\n\n/Omar", ago=5 * HOUR, to="Sam Ek <sam@example.com>, Lina Dahl <lina@studionorr.example>", id="l3@studionorr.example", refs=["l1@studionorr.example", "l2@example.com"]), seen=True)
     add("google", "INBOX", letter(lina, "Re: Lanseringen: datum och ansvar", html="""<p>Hej båda!</p><p>Jag har pratat med kunden nu:</p><ul><li><b>Priserna ska vara inklusive moms.</b></li><li>Testet blir <b>tisdag den 12 januari kl. 13.00</b>. Kan du vara med då, Sam?</li><li>Logotypen som SVG ligger bifogad.</li></ul><p>Kan du bekräfta tiden senast i morgon, så skickar jag kallelsen?</p><p>Lina</p><blockquote type="cite"><p>Texterna är på god väg. En fråga: ska priserna vara med eller utan moms på sidan?</p></blockquote>""", ago=0.6 * HOUR, to=team, id="l4@studionorr.example", refs=["l1@studionorr.example", "l2@example.com", "l3@studionorr.example"], files=[("logotyp.pdf", "application/pdf", b"%PDF-1.4" + b" " * 48_000)]))
 
+    begins = NOW - NOW % DAY + 6 * DAY + 12 * HOUR
+    stamp = lambda t: time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t))  # noqa: E731
+    meeting = "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "METHOD:REQUEST", "BEGIN:VEVENT", "UID:test1@studionorr.example", "SEQUENCE:0", "ORGANIZER;CN=Lina Dahl:mailto:lina@studionorr.example", "ATTENDEE;PARTSTAT=ACCEPTED;CN=Omar Haddad:mailto:omar@studionorr.example", "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Sam Ek:mailto:sam@example.com", f"DTSTART:{stamp(begins)}", f"DTEND:{stamp(begins + 5400)}", "SUMMARY:Test av nya sajten med kunden", "LOCATION:Studio Norr\\, Verkstadsgatan 4", "END:VEVENT", "END:VCALENDAR", ""])
+    add("google", "INBOX", letter(lina, "Inbjudan: Test av nya sajten med kunden", "Vi går igenom sajten tillsammans med kunden. Ta med datorn!", ago=1.5 * HOUR, to=team, invite=meeting))
     add("google", "INBOX", letter(eva, "Bilder från stugan", html="<p>Hej Sam!</p><p>Här är en av bilderna från helgen. Vilket väder vi fick! Resten lägger jag upp när jag är hemma.</p><p><img src='cid:berg' width='560' alt='Utsikt från stugan'></p><p>Kram<br>Eva</p>", ago=3 * HOUR, related=[("utsikt.png", "image/png", png(1120, 520, (255, 170, 120), (90, 110, 190)), "berg")]), starred=True)
     add("google", "INBOX", letter(("Paketombudet", "avisering@example.com"), "Ditt paket väntar på tullavgift", html="<p>Hej kund!</p><p>Ditt paket kan inte levereras förrän avgiften på 19 kr är betald. Betala inom 24 timmar, annars skickas paketet tillbaka.</p><p><a href='http://203.0.113.7/betala?id=99'>paket.example.com/betala</a></p>", ago=4 * HOUR, auth="fail"))
     add("google", "INBOX", letter(("Nora Vik", "nora.vik@example.org"), "Fika nästa vecka?", "Hej Sam,\n\nDet var så länge sedan! Har du tid för en fika på onsdag eller torsdag? Jag är i stan hela veckan.\n\nNora", ago=7 * HOUR))
@@ -123,6 +129,7 @@ def demo():
     add("google", "Archive", letter(("Johan Lund", "johan.lund@example.org"), "Wifi på landet", "Vet du varför routern startar om hela tiden?", ago=5 * DAY), seen=True)
     add("google", "Kvitton", letter(("Kaffebaren", "kvitto@example.net"), "Kvitto 45 kr", "Tack för besöket!", ago=6 * DAY), seen=True)
     add("google", "Sent", letter(me, "Re: Fika", "Vi hörs!", ago=40 * DAY, to="Nora Vik <nora.vik@example.org>"), seen=True)
+    add("google", "Drafts", letter(me, "Presentkort till Karin", "Hej Eva!\n\nSka vi gå ihop om ett presentkort till mormor? Jag tänkte på", ago=6 * HOUR, to="Eva Berg <eva.berg@example.org>"), seen=True)
     add("google", "Sent", letter(me, "Till stugan", "Vi ses på fredag!", ago=9 * DAY, to="Eva Berg <eva.berg@example.org>"), seen=True)
     hot = "sam.ek@hotmail.example"
     add("microsoft", "INBOX", letter(("Karin Ek", "karin.ek@example.org"), "Mormors kladdkaka", "Hej Sam!\n\nHär kommer receptet som du frågade om:\n\n2 ägg\n3 dl socker\n1,5 dl mjöl\n4 msk kakao\n100 g smör\n\n175 grader i 15 till 20 minuter. Den ska vara lite lös i mitten.\n\nPuss, mormor", ago=6 * HOUR, to=hot))

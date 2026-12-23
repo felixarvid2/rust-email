@@ -36,11 +36,19 @@ pub struct Endpoints {
     /// Where a login can be taken back, for those that have it.
     pub revoke: Option<String>,
     pub scope: &'static str,
+    /// The other way to send, for accounts that have no SMTP.
+    pub other: Option<Other>,
     /// What the browser is sent back to: Microsoft only lets the port vary
     /// for the name, and Google recommends the address.
     pub redirect_host: &'static str,
     pub imap: Server,
     pub smtp: Server,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Other {
+    pub scope: &'static str,
+    pub url: String,
 }
 
 const SYSTEM_CLIENTS: &str = "/etc/kuvert/oauth.toml";
@@ -78,6 +86,7 @@ impl Provider {
                 token: "https://oauth2.googleapis.com/token".into(),
                 revoke: Some("https://oauth2.googleapis.com/revoke".into()),
                 scope: "https://mail.google.com/ openid email profile",
+                other: None,
                 redirect_host: "127.0.0.1",
                 imap: server("imap.gmail.com", 993, Security::Tls),
                 smtp: server("smtp.gmail.com", 465, Security::Tls),
@@ -87,6 +96,10 @@ impl Provider {
                 token: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(),
                 revoke: None,
                 scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access openid email profile",
+                other: Some(Other {
+                    scope: "https://graph.microsoft.com/Mail.Send",
+                    url: "https://graph.microsoft.com/v1.0/me/sendMail".into(),
+                }),
                 redirect_host: "localhost",
                 imap: server("outlook.office365.com", 993, Security::Tls),
                 smtp: server("smtp-mail.outlook.com", 587, Security::StartTls),
@@ -137,6 +150,7 @@ fn test_server(p: Provider) -> Option<Endpoints> {
         token: format!("http://127.0.0.1:{http}/token"),
         revoke: Some(format!("http://127.0.0.1:{http}/revoke")),
         scope: "mail",
+        other: (p == Provider::Microsoft).then(|| Other { scope: "send", url: format!("http://127.0.0.1:{http}/sendMail") }),
         redirect_host: if p == Provider::Google { "127.0.0.1" } else { "localhost" },
         imap: server(imap),
         smtp: server(smtp),
@@ -151,7 +165,7 @@ mod tests {
     fn everything_is_encrypted() {
         for p in Provider::ALL {
             let e = p.endpoints();
-            for u in [Some(&e.authorize), Some(&e.token), e.revoke.as_ref()].into_iter().flatten() {
+            for u in [Some(&e.authorize), Some(&e.token), e.revoke.as_ref(), e.other.as_ref().map(|o| &o.url)].into_iter().flatten() {
                 assert!(u.starts_with("https://"), "{u}");
             }
             assert!(e.imap.security == Security::Tls && matches!(e.smtp.security, Security::Tls | Security::StartTls));

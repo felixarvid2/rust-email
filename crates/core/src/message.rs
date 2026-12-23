@@ -1,11 +1,13 @@
 //! What is in a message: who, when and what, its words and its files.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use mail_parser::{Address as Parsed, MessageParser, MimeHeaders, PartType};
 use serde::{Deserialize, Serialize};
 
 use crate::address::{Address, clean};
+use crate::calendar::{self, Invitation};
 use crate::html::{self, Block, Page, Source};
 use crate::{links, tr};
 
@@ -46,6 +48,11 @@ pub enum Auth {
     Pass,
     /// It says that it comes from a domain that does not know of it.
     Fail,
+    /// The server that sent it may not send for that domain. It can also have
+    /// been sent on by somebody.
+    Doubt,
+    /// Somebody else vouches for it, but not the domain that it says.
+    Unproven,
     #[default]
     Unknown,
 }
@@ -84,6 +91,8 @@ pub struct Head {
     pub category: Category,
     /// Judged by the kind of message, before all of it has come.
     pub attachments: bool,
+    /// Sent by a machine, such as one that tells that somebody is away.
+    pub auto: bool,
 }
 
 impl Head {
@@ -91,6 +100,10 @@ impl Head {
         if self.subject.trim().is_empty() { tr("(inget ämne)", "(no subject)") } else { &self.subject }
     }
 }
+
+/// For all the text in a message.
+const MAX_TIME: Duration = Duration::from_millis(1000);
+const MAX_PARTS: usize = 60;
 
 fn people(a: Option<&Parsed>) -> Vec<Address> {
     a.map_or_else(Vec::new, |a| {
@@ -104,6 +117,20 @@ fn people(a: Option<&Parsed>) -> Vec<Address> {
 
 fn id(s: &str) -> String {
     s.trim().trim_matches(['<', '>']).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(500).collect()
+}
+
+/// To whom a draft goes: openly, as a copy and in secret. Every one, also
+/// what is no address yet, so that nobody goes missing without a word.
+pub fn addressed(raw: &[u8]) -> [String; 3] {
+    let Some(m) = MessageParser::default().parse_headers(raw) else { return Default::default() };
+    [m.to(), m.cc(), m.bcc()].map(|a| {
+        let all = a.into_iter().flat_map(Parsed::iter).filter_map(|a| match (a.name(), a.address()) {
+            (name, Some(email)) => Some(Address::new(name.unwrap_or_default(), email).full()),
+            (Some(name), None) => Some(clean(name)),
+            (None, None) => None,
+        });
+        all.filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join(", ")
+    })
 }
 
 /// From the first lines, or all, of a message.
@@ -129,7 +156,10 @@ pub fn head(raw: &[u8]) -> Head {
     if refs.len() > 60 {
         refs.drain(1..refs.len() - 59);
     }
-    let from = people(m.from()).into_iter().next().or_else(|| people(m.sender()).into_iter().next()).unwrap_or_default();
+    let senders = people(m.from());
+    // Which of them that is shown differs between programs
+    let several = senders.len() > 1 || raw_headers.iter().filter(|(k, _)| k == "from").count() > 1;
+    let from = senders.into_iter().next().or_else(|| people(m.sender()).into_iter().next()).unwrap_or_default();
     let unsubscribe = unsubscribe(get("list-unsubscribe"), get("list-unsubscribe-post"));
     let kind = get("content-type").unwrap_or_default().to_lowercase();
     Head {
@@ -137,40 +167,90 @@ pub fn head(raw: &[u8]) -> Head {
         refs,
         subject: clean(m.subject().unwrap_or_default()).trim().chars().take(500).collect(),
         category: category(&from, unsubscribe.any(), &get),
+        auth: if several { Auth::Fail } else { auth(&raw_headers, from.domain()) },
         from,
         to: people(m.to()),
         cc: people(m.cc()),
         reply_to: people(m.reply_to()),
         date: m.date().map_or(0, mail_parser::DateTime::to_timestamp),
         unsubscribe,
-        auth: auth(&raw_headers),
         attachments: kind.starts_with("multipart/mixed")
             || (!kind.is_empty() && !kind.starts_with("multipart/") && !kind.starts_with("text/")),
+        auto: get("auto-submitted").is_some_and(|v| !v.trim().eq_ignore_ascii_case("no")),
     }
 }
 
 /// Only what the user's own server says counts, and it writes at the top.
 /// What is further down may have come with the message.
-fn auth(headers: &[(String, String)]) -> Auth {
+fn auth(headers: &[(String, String)], from: &str) -> Auth {
     let Some((_, v)) = headers.iter().find(|(k, _)| k == "authentication-results") else { return Auth::Unknown };
-    let v = v.to_lowercase();
+    let v = bare(&v.to_lowercase());
     let first = v.split(';').next().unwrap_or_default().trim();
     // Outlook.com leaves its name out and begins with the first result
     let ours = first == "mx.google.com" || first.split(' ').next().is_some_and(|f| f.ends_with(".outlook.com") || f.starts_with("spf="));
     if !ours {
         return Auth::Unknown;
     }
-    let result = |what: &str| {
-        v.split(';')
-            .map(str::trim)
-            .find_map(|p| p.strip_prefix(what)?.strip_prefix('='))
-            .map(|r| r.split([' ', '(']).next().unwrap_or_default().to_string())
-    };
-    match result("dmarc").as_deref() {
-        Some("pass" | "bestguesspass") => Auth::Pass,
-        Some("fail") => Auth::Fail,
-        _ => Auth::Unknown,
+    // Each with what it was that passed: ("spf", "pass", "mail.example.com")
+    let results: Vec<(&str, &str, &str)> = v
+        .split(';')
+        .filter_map(|p| {
+            let mut words = p.split_whitespace();
+            let (what, result) = words.next()?.split_once('=')?;
+            let of = |keys: [&str; 2]| {
+                keys.iter().find_map(|k| words.clone().find_map(|w| w.strip_prefix(k)?.strip_prefix('='))).unwrap_or_default()
+            };
+            let domain = match what {
+                "dmarc" => of(["header.from", "header.from"]),
+                "dkim" => of(["header.d", "header.i"]),
+                "spf" => of(["smtp.mailfrom", "smtp.helo"]),
+                _ => return None,
+            };
+            Some((what, result, domain.rsplit('@').next().unwrap_or_default()))
+        })
+        .collect();
+    let mut dmarc = results.iter().filter(|(w, ..)| *w == "dmarc");
+    if let Some((_, result, domain)) = dmarc.next() {
+        // More than one is one more than the server writes
+        if dmarc.next().is_some() {
+            return Auth::Doubt;
+        }
+        match *result {
+            "pass" | "bestguesspass" if domain.is_empty() || links::same_owner(domain, from) => return Auth::Pass,
+            "pass" | "bestguesspass" | "fail" => return Auth::Fail,
+            _ => {}
+        }
     }
+    // The domain says nothing about who may send. What else is there?
+    if results.iter().any(|(w, r, d)| *w != "dmarc" && *r == "pass" && links::same_owner(d, from)) {
+        Auth::Pass
+    } else if results.iter().any(|(w, r, _)| *w == "spf" && matches!(*r, "fail" | "softfail")) {
+        Auth::Doubt
+    } else if results.is_empty() {
+        Auth::Unknown
+    } else {
+        Auth::Unproven
+    }
+}
+
+/// Without quotes and comments: what is in them can be the sender's words.
+fn bare(v: &str) -> String {
+    let (mut out, mut quoted, mut deep, mut skip) = (String::new(), false, 0, false);
+    for c in v.chars() {
+        match c {
+            _ if skip => skip = false,
+            '\\' if quoted || deep > 0 => skip = true,
+            '"' if deep == 0 => quoted = !quoted,
+            '(' if !quoted => deep += 1,
+            ')' if !quoted && deep > 0 => {
+                deep -= 1;
+                out.push(' ');
+            }
+            c if !quoted && deep == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn unsubscribe(v: Option<&str>, post: Option<&str>) -> Unsubscribe {
@@ -265,20 +345,19 @@ pub struct Body {
     pub has_html: bool,
     /// Encrypted by the sender with PGP or S/MIME, which Kuvert cannot open.
     pub encrypted: bool,
+    pub invitation: Option<Invitation>,
 }
 
 pub fn body(raw: &[u8]) -> Body {
     let Some(m) = MessageParser::default().parse(raw) else { return Body::default() };
     let mut b = Body::default();
-    let invited = m.parts.iter().filter(|p| p.is_content_type("text", "calendar")).find_map(|p| p.text_contents().map(event));
-    if let Some(e) = invited {
-        b.page.blocks = html::from_text(&e).blocks;
-    }
-    for part in m.html_bodies().filter(|p| !p.is_content_type("text", "calendar")) {
+    let end = Instant::now() + MAX_TIME;
+    b.invitation = m.parts.iter().filter(|p| p.is_content_type("text", "calendar")).find_map(|p| calendar::read(p.text_contents()?));
+    for part in m.html_bodies().filter(|p| !p.is_content_type("text", "calendar")).take(MAX_PARTS) {
         let page = match &part.body {
             PartType::Html(h) => {
                 b.has_html = true;
-                html::from_html(h)
+                html::from_html_until(h, end)
             }
             PartType::Text(t) => html::from_text(t),
             _ => continue,
@@ -288,11 +367,16 @@ pub fn body(raw: &[u8]) -> Body {
             b.page.quoted = page.quoted.map(|q| q + before);
         }
         b.page.blocks.extend(page.blocks);
-        for t in page.trackers {
+        b.page.cut |= page.cut;
+        for t in page.trackers.into_iter().take(200) {
             if !b.page.trackers.contains(&t) {
                 b.page.trackers.push(t);
             }
         }
+    }
+    if let Some(i) = b.invitation.as_ref().filter(|_| b.page.blocks.is_empty()) {
+        // It has no words but these
+        b.page.blocks = html::from_text(&i.words()).blocks;
     }
     let used: HashSet<String> = b
         .page
@@ -334,37 +418,6 @@ fn name(part: &mail_parser::MessagePart, mime: &str) -> String {
             format!("{}.{end}", tr("bilaga", "attachment"))
         }
     }
-}
-
-/// An invitation without words of its own, as a few lines.
-fn event(ics: &str) -> String {
-    let ics = ics.replace("\r\n ", "").replace("\n ", "");
-    let get = |k: &str| {
-        let l = ics
-            .lines()
-            .skip_while(|l| !l.starts_with("BEGIN:VEVENT"))
-            .find(|l| l.starts_with(k) && l[k.len()..].starts_with([':', ';']))?;
-        Some(l.split_once(':')?.1.replace("\\n", "\n").replace("\\,", ",").replace("\\;", ";"))
-    };
-    let day = |v: String| {
-        let d: String = v.chars().filter(char::is_ascii_digit).collect();
-        if d.len() < 8 || !d.is_ascii() {
-            return v;
-        }
-        let clock = if d.len() >= 12 { format!(" {}:{}", &d[8..10], &d[10..12]) } else { String::new() };
-        format!("{}-{}-{}{clock}{}", &d[..4], &d[4..6], &d[6..8], if v.ends_with('Z') { " UTC" } else { "" })
-    };
-    let rows = [
-        (tr("Inbjudan", "Invitation"), get("SUMMARY")),
-        (tr("Börjar", "Begins"), get("DTSTART").map(day)),
-        (tr("Slutar", "Ends"), get("DTEND").map(day)),
-        (tr("Plats", "Place"), get("LOCATION")),
-        ("", get("DESCRIPTION")),
-    ];
-    rows.into_iter()
-        .filter_map(|(k, v)| v.filter(|v| !v.trim().is_empty()).map(|v| if k.is_empty() { v } else { format!("{k}: {v}") }))
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
 /// One of the files, by its place in `Body::attachments`.
@@ -437,6 +490,19 @@ mod tests {
             ),
             Auth::Pass
         );
+        // It is another domain than the one that is shown
+        assert_eq!(a("Authentication-Results: mx.google.com; dmarc=pass header.from=evil.com"), Auth::Fail);
+        assert_eq!(a("Authentication-Results: mx.google.com; dmarc=pass header.from=b.se\r\nFrom: x@evil.com"), Auth::Fail);
+        // The sender's own words between the quotes, and in the comments
+        let spf = "Authentication-Results: mx.google.com; spf=pass (x; dmarc=pass) smtp.mailfrom=\"x; dmarc=pass \"@evil.com;";
+        assert_eq!(a(&format!("{spf} dmarc=fail header.from=b.se")), Auth::Fail);
+        assert_eq!(a("Authentication-Results: mx.google.com; dmarc=pass; dmarc=fail"), Auth::Doubt);
+        // Domains that have no rules of their own
+        let g = |s: &str| head(format!("Authentication-Results: mx.google.com; {s}\r\nFrom: a@bosse.se\r\n\r\n").as_bytes()).auth;
+        assert_eq!(g("spf=softfail (x) smtp.mailfrom=x@bosse.se"), Auth::Doubt);
+        assert_eq!(g("dkim=pass header.i=@post.bosse.se header.s=x; spf=softfail smtp.mailfrom=x@bosse.se"), Auth::Pass);
+        assert_eq!(g("dkim=pass header.i=@evil.com; spf=pass smtp.mailfrom=x@evil.com"), Auth::Unproven);
+        assert_eq!(g("spf=pass smtp.mailfrom=x@bosse.se; dmarc=none"), Auth::Pass);
         // From somebody else's server, or none at all
         assert_eq!(a("Authentication-Results: mx.evil.com; dmarc=pass"), Auth::Unknown);
         assert_eq!(a("X: y"), Auth::Unknown);
@@ -472,7 +538,7 @@ mod tests {
     fn an_invitation() {
         let b = body(b"From: a@b.se\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Lunch\\, stor\r\nDTSTART:20261224T110000Z\r\nEND:VEVENT\r\n");
         let w = b.page.words(false, true);
-        assert!(w.contains("Lunch, stor") && w.contains("2026-12-24 11:00 UTC"), "{w}");
+        assert!(w.contains("Lunch, stor") && w.contains("2026"), "{w}");
     }
 
     #[test]

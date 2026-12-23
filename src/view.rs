@@ -2,15 +2,16 @@
 
 use cosmic::Element;
 use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::widget::{opaque, stack};
-use cosmic::iced::{Color, Length};
+use cosmic::iced::{Color, Length, Vector};
 use cosmic::widget::{self, button, column, container, mouse_area, row, text, text_input};
 use kuvert_core::engine::State;
 use kuvert_core::message::Category;
 use kuvert_core::store::{Outgoing, Role, Row, Saved, View};
 use kuvert_core::{sv, tr, when};
 
-use crate::app::{App, INBOX, Message, Overlay, Place, find_id, list_id};
+use crate::app::{App, INBOX, Menu, Message, Overlay, Place, find_id, list_id};
 use crate::art;
 use crate::cmd::Cmd;
 use crate::dialogs::DialogMessage;
@@ -18,13 +19,17 @@ use crate::style::{Look, act, alpha, color, dot, fill, gap, icon_button, line, m
 
 /// Under this only one thing at a time has room.
 pub const NARROW: f32 = 860.0;
-pub const ROW: f32 = 82.0;
+/// How high a conversation in the list is.
+pub fn row_height(dense: bool) -> f32 {
+    if dense { 60.0 } else { 82.0 }
+}
+
 const HEAD: f32 = 32.0;
 const SIDEBAR: f32 = 228.0;
 const PANEL: f32 = 372.0;
 
 /// How far down in the list a conversation is.
-pub fn place_of(rows: &[Row], thread: i64) -> Option<f32> {
+pub fn place_of(rows: &[Row], thread: i64, height: f32) -> Option<f32> {
     let (mut y, mut group) = (0.0, "");
     for r in rows {
         let g = when::group(r.date);
@@ -35,7 +40,7 @@ pub fn place_of(rows: &[Row], thread: i64) -> Option<f32> {
         if r.thread == thread {
             return Some(y);
         }
-        y += ROW;
+        y += height;
     }
     None
 }
@@ -70,7 +75,13 @@ impl App {
             return vec![];
         }
         let text = self.find.as_ref().map_or("", |f| f.text.as_str());
-        let hint = tr("Sök, till exempel från:anna har:bilaga", "Search, for example from:anna has:attachment");
+        let width = (self.width * 0.36).clamp(150.0, 520.0);
+        // Half an example helps nobody
+        let hint = if width < 380.0 {
+            tr("Sök", "Search")
+        } else {
+            tr("Sök, till exempel från:anna har:bilaga", "Search, for example from:anna has:attachment")
+        };
         let look = Look::now();
         let glass = container(tinted("system-search-symbolic", 16, look.dim)).padding([0, 4, 0, 10]);
         let mut f = text_input::text_input(hint, text)
@@ -84,7 +95,7 @@ impl App {
             let end = button::custom(tinted("window-close-symbolic", 14, look.dim)).padding(3).class(look.flat(false, look.s));
             f = f.trailing_icon(end.on_press(Message::FindClose).into());
         }
-        vec![container(f).width((self.width * 0.36).clamp(150.0, 520.0)).into()]
+        vec![container(f).width(width).into()]
     }
 
     pub fn header_right(&self) -> Vec<Element<'_, Message>> {
@@ -111,10 +122,11 @@ impl App {
         } else {
             self.panes(look)
         };
-        let mut layers = vec![main];
+        // Each has its place, so that a field keeps the focus when a note comes
+        let mut layers = vec![main, gap(0.0, 0.0), gap(0.0, 0.0)];
         if let Some(t) = &self.toast {
             let side = !self.narrow() && self.sidebar && !(self.panel.open && self.width < 1440.0);
-            layers.push(toast_view(look, if side { 256.0 } else { 20.0 }, t));
+            layers[2] = toast_view(look, if side { 256.0 } else { 20.0 }, t);
         }
         if let Some(o) = &self.overlay {
             let (e, wide, top) = match o {
@@ -134,7 +146,7 @@ impl App {
                 .align_x(Horizontal::Center)
                 .align_y(if top { Vertical::Top } else { Vertical::Center })
                 .padding(if top { [70, 16, 16, 16] } else { [16; 4] });
-            layers.push(opaque(stack![shade, e]));
+            layers[1] = opaque(stack![shade, e]);
         }
         container(stack(layers).width(Length::Fill).height(Length::Fill)).padding([0, 0, 8, 0]).into()
     }
@@ -205,15 +217,9 @@ impl App {
         let mut place = |p: Place, icon, label: &'static str, count: usize, strong: bool| {
             let on = self.place == p && self.find.is_none();
             let c2 = std::mem::replace(&mut c, column::with_capacity(0));
-            c = c2.push(side_row(
-                look,
-                tinted(icon, 18, if on { look.accent_text } else { look.dim }),
-                label,
-                count,
-                strong,
-                on,
-                Message::Go(p),
-            ));
+            let e =
+                side_row(look, tinted(icon, 18, if on { look.accent_text } else { look.dim }), label, count, strong, on, Message::Go(p));
+            c = c2.push(self.droppable(look, p, e));
         };
         place(INBOX, "kuvert:inbox", tr("Inkorgen", "Inbox"), n.inbox, true);
         place(Place::Mail(View::Starred), "kuvert:star", tr("Stjärnmärkt", "Starred"), 0, false);
@@ -244,12 +250,14 @@ impl App {
             let on = self.account == Some(a.id) || self.accounts.len() == 1;
             let mark = container(dot(art::account_color(a.color), 11.0)).center(18.0);
             let mut names = column::with_capacity(2).push(line(a.email.as_str()).size(13.5)).width(Length::Fill);
-            if let Some((words, bad)) = state_words(state) {
-                names = names.push(small(words).class(color(if bad { look.warn } else { look.dim })));
+            let closed = self.no_smtp.contains(&a.id).then(|| tr("Logga in igen för att skicka", "Log in again to send").to_string());
+            if let Some(words) = closed.or_else(|| state.and_then(trouble)) {
+                names = names.push(small(words).class(color(look.warn)));
             }
             let mine: Vec<_> = self.folders.iter().filter(|f| f.account == a.id && f.role == Role::Other).collect();
             let folded = self.folded.contains(&a.id);
             let pressed = match state {
+                _ if self.no_smtp.contains(&a.id) => Message::Login(crate::login::LoginMessage::Again(a.id)),
                 Some(State::Login(_)) => Message::Login(crate::login::LoginMessage::Again(a.id)),
                 _ => Message::Account(Some(a.id)),
             };
@@ -281,7 +289,7 @@ impl App {
                     on,
                     Message::Go(p),
                 );
-                c = c.push(container(e).padding([0, 0, 0, 16]));
+                c = c.push(container(self.droppable(look, p, e)).padding([0, 0, 0, 16]));
             }
         }
         c = c.push(gap(1.0, 4.0)).push(side_row(
@@ -295,7 +303,20 @@ impl App {
         ));
         let sync = icon_button(look, "view-refresh-symbolic", Cmd::Sync.tip(false), false, Some(Message::Do(Cmd::Sync)));
         let keys = icon_button(look, "input-keyboard-symbolic", Cmd::Keys.tip(false), false, Some(Message::Do(Cmd::Keys)));
-        let foot = row::with_capacity(4).push(sync).push(fill()).push(keys).align_y(Vertical::Center);
+        // Down here, as nothing is to move for something that goes by itself
+        let is = |s: State| self.states.values().any(|o| *o == s);
+        let now = if is(State::Busy) {
+            tr("Hämtar mejl …", "Getting mail …")
+        } else if is(State::Connecting) {
+            tr("Ansluter …", "Connecting …")
+        } else {
+            ""
+        };
+        let foot = row::with_capacity(4)
+            .push(sync)
+            .push(container(small(now).class(color(look.dim))).width(Length::Fill))
+            .push(keys)
+            .align_y(Vertical::Center);
         let all = column::with_capacity(2).push(scroll(container(c).padding([0, 4, 0, 0])).height(Length::Fill)).push(foot).spacing(6);
         container(all).padding([4, 0, 0, 8]).width(SIDEBAR).height(Length::Fill).into()
     }
@@ -328,6 +349,9 @@ impl App {
                 .align_y(Vertical::Center);
             if self.place == INBOX && self.find.is_none() && self.panel.installed && !self.rows.is_empty() {
                 r = r.push(icon_button(look, "kuvert:agent", Cmd::Tidy.title().into(), false, Some(Message::Do(Cmd::Tidy))));
+            }
+            if self.parted() && self.tab == Category::News {
+                r = r.push(icon_button(look, Cmd::Lists.icon(), Cmd::Lists.title().into(), false, Some(Message::Do(Cmd::Lists))));
             }
             if !matches!(self.place, Place::Drafts | Place::Outbox) || self.find.is_some() {
                 r = r.push(icon_button(
@@ -474,6 +498,12 @@ impl App {
             first = first.push(date.width(Length::Shrink));
         }
         let mut second = row::with_capacity(4).spacing(6).align_y(Vertical::Center);
+        if r.muted {
+            second = second.push(tinted("kuvert:mute", 13, look.dim));
+        }
+        if r.unanswered {
+            second = second.push(small(tr("Inget svar än", "No answer yet")).width(Length::Shrink).class(color(look.warn)));
+        }
         if r.answered {
             second = second.push(tinted("kuvert:reply", 13, look.dim));
         }
@@ -490,15 +520,21 @@ impl App {
         if r.starred {
             second = second.push(tinted("kuvert:starred", 15, look.warn));
         }
+        let dense = self.config.dense;
         let mut third = row::with_capacity(2).spacing(7).align_y(Vertical::Center);
         if self.accounts.len() > 1
             && self.account.is_none()
             && let Some(a) = self.account_of(r.account)
         {
-            third = third.push(dot(art::account_color(a.color), 7.0));
+            let mark = dot(art::account_color(a.color), 7.0);
+            if dense {
+                second = second.push(mark);
+            } else {
+                third = third.push(mark);
+            }
         }
         third = third.push(small(r.preview.as_str()).size(12.5).class(color(look.dim)).width(Length::Fill));
-        let words = column::with_capacity(3).push(first).push(second).push(third).spacing(2).width(Length::Fill);
+        let words = column::with_capacity(3).push(first).push(second).push_maybe((!dense).then_some(third)).spacing(2).width(Length::Fill);
         let unread = container(gap(3.0, 30.0)).class(look.plate(if r.unread { look.accent } else { Color::TRANSPARENT }, 1.5));
         let all = row::with_capacity(3).push(unread).push(face).push(words).spacing(9).align_y(Vertical::Center).height(Length::Fill);
         let on = open || chosen;
@@ -510,12 +546,84 @@ impl App {
         } else {
             look.flat(false, look.m)
         };
-        let b = button::custom(all).padding([6, 10, 6, 4]).width(Length::Fill).height(ROW).class(class).on_press(Message::Open(r.thread));
-        mouse_area(b)
+        let b = button::custom(all)
+            .padding([6, 10, 6, 4])
+            .width(Length::Fill)
+            .height(row_height(self.config.dense))
+            .class(class)
+            .on_press(Message::Open(r.thread));
+        let menu = Menu::Row(r.thread);
+        let b = mouse_area(b)
             .on_enter(Message::Hover(r.thread, true))
             .on_exit(Message::Hover(r.thread, false))
-            .on_right_press(Message::Choose(r.thread))
+            .on_right_press(Message::Menu(Some(menu.clone())));
+        let many = if chosen { self.chosen.len() } else { 1 };
+        let b = widget::dnd_source::<Message, Dragged>(b)
+            .action(DndAction::Move)
+            .drag_content(|| Dragged)
+            .drag_icon(move |_| (dragged(many), cosmic::iced::core::widget::tree::State::None, Vector::new(-14.0, -10.0)))
+            .on_start(Some(Message::Drag(r.thread)))
+            .on_cancel(Some(Message::DragEnd))
+            .on_finish(Some(Message::DragEnd));
+        let mut p = widget::popover(b).on_close(Message::Menu(None)).position(widget::popover::Position::Bottom);
+        if self.menu == Some(menu) {
+            p = p.popup(self.row_menu(look, r));
+        }
+        p.into()
+    }
+
+    /// A place in the sidebar that conversations can be dropped on.
+    fn droppable<'a>(&self, look: Look, p: Place, e: Element<'a, Message>) -> Element<'a, Message> {
+        let Some(s) = spot(p) else { return e };
+        let over = self.over == Some(s);
+        let e = container(e).class(if over {
+            look.framed(alpha(look.accent, 0.15), look.m, look.accent, 1.5)
+        } else {
+            look.plate(Color::TRANSPARENT, look.m)
+        });
+        // The same every time, as what is held over it was given the old one
+        let id = match s {
+            Spot::Do(c) => 0x6b75_0000 + c as u64,
+            Spot::Folder(id) => 0x6b76_0000_0000 + id.unsigned_abs(),
+        };
+        widget::dnd_destination(e, vec![DRAGGED.into()])
+            .drag_id(id)
+            .action(DndAction::Move)
+            .preferred_action(DndAction::Move)
+            .on_enter(move |_, _, _| Message::DragOver(s, true))
+            .on_leave(move || Message::DragOver(s, false))
+            .on_finish(move |_, _, _, _, _| Message::DropOn(s))
             .into()
+    }
+
+    /// For all that are chosen, when it is one of them.
+    fn row_menu(&self, look: Look, r: &Row) -> Element<'_, Message> {
+        let many = self.chosen.len() > 1 && self.chosen.contains(&r.thread);
+        let here = |role| self.place == Place::Mail(View::Role(role)) && self.find.is_none();
+        let mut all = vec![];
+        if !many {
+            all.extend([Cmd::Reply, Cmd::Forward]);
+        }
+        all.push(if here(Role::Archive) || here(Role::Trash) || here(Role::Junk) { Cmd::ToInbox } else { Cmd::Archive });
+        all.extend([Cmd::Delete, Cmd::Snooze, Cmd::MoveTo, if r.unread { Cmd::Read } else { Cmd::Unread }, Cmd::Star, Cmd::Mute]);
+        if !here(Role::Junk) {
+            all.push(Cmd::Spam);
+        }
+        if !many {
+            all.push(Cmd::Block);
+        }
+        // As it is decided when it is done: for all of them
+        let acted = self.rows.iter().filter(|o| if many { self.chosen.contains(&o.thread) } else { o.thread == r.thread });
+        let (starred, muted) = (acted.clone().all(|o| o.starred), acted.clone().all(|o| o.muted));
+        let words = |c| match c {
+            Cmd::Star if starred => tr("Ta bort stjärnan", "Remove the star"),
+            Cmd::Mute if muted => tr("Sluta tysta samtalet", "Unmute the conversation"),
+            c => c.title(),
+        };
+        let mut items: Vec<_> = all.into_iter().map(|c| (c.icon(), words(c).to_string(), Message::DoTo(c, r.thread))).collect();
+        let choose = if self.chosen.contains(&r.thread) { tr("Avmarkera", "Deselect") } else { Cmd::Choose.title() };
+        items.push((Cmd::Choose.icon(), choose.into(), Message::Choose(r.thread)));
+        crate::reader::menu(look, items)
     }
 
     fn saved_list(&self, look: Look) -> Element<'_, Message> {
@@ -538,8 +646,12 @@ impl App {
 fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {
     let to = if s.draft.to.trim().is_empty() { tr("(ingen mottagare)", "(no recipient)") } else { s.draft.to.as_str() };
     let subject = if s.draft.subject.trim().is_empty() { tr("(inget ämne)", "(no subject)") } else { s.draft.subject.as_str() };
-    let body = s.draft.body.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
-    let c = column::with_capacity(3)
+    let mut body = s.draft.body.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
+    if body.is_empty() {
+        let names = s.draft.files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        body = names.collect::<Vec<_>>().join(", ");
+    }
+    let c = column::with_capacity(4)
         .push(
             row::with_capacity(2)
                 .push(line(to).font(cosmic::font::semibold()).width(Length::Fill))
@@ -548,6 +660,7 @@ fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {
         )
         .push(line(subject).size(13.5))
         .push(small(body).class(color(look.dim)))
+        .push_maybe(s.elsewhere.then(|| small(tr("Påbörjat på en annan enhet", "Begun on another device")).class(color(look.accent_text))))
         .spacing(2)
         .width(Length::Fill);
     let b = button::custom(c).padding([9, 12]).width(Length::Fill).class(look.flat(false, look.m)).on_press(Message::OpenSaved(s.id));
@@ -585,6 +698,53 @@ fn tab<'a>(look: Look, k: Category, n: usize, on: bool) -> Element<'a, Message> 
     button::custom(r).padding([6, 10]).class(look.flat(on, look.m)).on_press(Message::Tab(k)).into()
 }
 
+/// What is dragged from the list. Other programs are told nothing of it, and
+/// what they drag here themselves moves nothing.
+struct Dragged;
+
+const DRAGGED: &str = "application/x-kuvert-conversations";
+
+impl cosmic::iced::clipboard::mime::AsMimeTypes for Dragged {
+    fn available(&self) -> std::borrow::Cow<'static, [String]> {
+        vec![DRAGGED.to_string()].into()
+    }
+
+    fn as_bytes(&self, mime: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+        (mime == DRAGGED).then(|| b"1".as_slice().into())
+    }
+}
+
+fn dragged(n: usize) -> Element<'static, ()> {
+    let look = Look::now();
+    let words = if sv() { format!("{n} samtal") } else { format!("{n} {}", if n == 1 { "conversation" } else { "conversations" }) };
+    let r = row::with_capacity(2)
+        .push(art::icon("kuvert:mail", 16))
+        .push(text::body(words).font(cosmic::font::semibold()))
+        .spacing(9)
+        .align_y(Vertical::Center);
+    container(r).padding([8, 14]).class(look.framed(look.raised()[1], look.m, look.accent, 1.0)).into()
+}
+
+/// Where in the sidebar conversations can be dropped, and what comes of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spot {
+    Do(Cmd),
+    Folder(i64),
+}
+
+fn spot(p: Place) -> Option<Spot> {
+    Some(match p {
+        Place::Mail(View::Role(Role::Inbox)) => Spot::Do(Cmd::ToInbox),
+        Place::Mail(View::Role(Role::Archive)) => Spot::Do(Cmd::Archive),
+        Place::Mail(View::Role(Role::Junk)) => Spot::Do(Cmd::Spam),
+        Place::Mail(View::Role(Role::Trash)) => Spot::Do(Cmd::Delete),
+        Place::Mail(View::Starred) => Spot::Do(Cmd::Star),
+        Place::Mail(View::Snoozed) => Spot::Do(Cmd::Snooze),
+        Place::Mail(View::Folder(id)) => Spot::Folder(id),
+        _ => return None,
+    })
+}
+
 fn side_row<'a>(
     look: Look,
     icon: Element<'a, Message>,
@@ -605,14 +765,13 @@ fn side_row<'a>(
     button::custom(r).padding([8, 12]).width(Length::Fill).class(look.flat(on, look.m)).on_press(m).into()
 }
 
-/// Only what the user has to know; and whether something is wrong.
-fn state_words(s: Option<&State>) -> Option<(String, bool)> {
-    match s? {
-        State::Online => None,
-        State::Connecting => Some((tr("Ansluter …", "Connecting …").into(), false)),
-        State::Busy => Some((tr("Hämtar mejl …", "Getting mail …").into(), false)),
-        State::Offline(e) => Some((if e.is_empty() { tr("Ingen kontakt", "Offline").into() } else { e.clone() }, true)),
-        State::Login(_) => Some((tr("Logga in igen", "Log in again").into(), true)),
+/// Only what the user has to know.
+fn trouble(s: &State) -> Option<String> {
+    match s {
+        State::Online | State::Connecting | State::Busy => None,
+        State::Offline(e) if e.is_empty() => Some(tr("Ingen kontakt", "Offline").into()),
+        State::Offline(e) => Some(e.clone()),
+        State::Login(_) => Some(tr("Logga in igen", "Log in again").into()),
     }
 }
 
@@ -656,12 +815,15 @@ mod tests {
             answered: false,
             category: Category::Main,
             snoozed: None,
+            unanswered: false,
+            muted: false,
         };
         let now = when::now();
+        let row_h = row_height(true);
         let rows = [row(1, now), row(2, now), row(3, now - 400 * 86400)];
-        assert_eq!(place_of(&rows, 1), Some(HEAD));
-        assert_eq!(place_of(&rows, 2), Some(HEAD + ROW));
-        assert_eq!(place_of(&rows, 3), Some(2.0 * HEAD + 2.0 * ROW));
-        assert_eq!(place_of(&rows, 4), None);
+        assert_eq!(place_of(&rows, 1, row_h), Some(HEAD));
+        assert_eq!(place_of(&rows, 2, row_h), Some(HEAD + row_h));
+        assert_eq!(place_of(&rows, 3, row_h), Some(2.0 * HEAD + 2.0 * row_h));
+        assert_eq!(place_of(&rows, 4, row_h), None);
     }
 }

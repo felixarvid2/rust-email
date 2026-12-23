@@ -59,7 +59,7 @@ impl App {
         };
         let target = !self.target().is_empty();
         for c in Cmd::ALL {
-            let ai = matches!(c, Cmd::Agent | Cmd::Summary | Cmd::Replies | Cmd::Translate | Cmd::Check | Cmd::Brief | Cmd::Tidy);
+            let ai = c.is_agent();
             let needs = matches!(
                 c,
                 Cmd::Reply

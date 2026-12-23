@@ -45,6 +45,8 @@ enum Step {
 
 #[derive(Default)]
 pub struct LoginPage {
+    /// The account that is to log in again.
+    expected: Option<String>,
     step: Step,
     turn: u64,
     id: String,
@@ -106,8 +108,10 @@ impl App {
     fn log_in(&mut self, p: Provider, hint: Option<String>) -> Task {
         let client = p.client(&self.config);
         let id = self.id();
+        let other = hint.as_ref().is_some_and(|h| self.config.no_smtp.contains(h));
         let Some(l) = &mut self.login else { return Task::none() };
         l.trouble = None;
+        l.expected.clone_from(&hint);
         let Some(client) = client else {
             l.step = Step::Setup(p);
             return Task::none();
@@ -115,7 +119,7 @@ impl App {
         l.turn = id;
         l.step = Step::Waiting(p, String::new(), None);
         future(async move {
-            let r = Login::start(p, client, hint.as_deref()).await;
+            let r = Login::start(p, client, hint.as_deref(), other).await;
             say(LoginMessage::Started(id, r.map(Parcel::new)))
         })
     }
@@ -199,6 +203,24 @@ impl App {
                         return Task::none();
                     }
                 };
+                // Whoever is logged in to the browser may be somebody else
+                if let (Some(w), Some(e)) = (&who, &l.expected)
+                    && !w.email.eq_ignore_ascii_case(e)
+                {
+                    let words = if sv() {
+                        format!("Du loggade in som {}, men det var {e} som skulle logga in igen. Välj det kontot i webbläsaren.", w.email)
+                    } else {
+                        format!(
+                            "You logged in as {}, but it was {e} that was to log in again. Choose that account in the browser.",
+                            w.email
+                        )
+                    };
+                    l.failed(words);
+                    return Task::none();
+                }
+                if let Some(a) = who.as_ref().and_then(|w| self.accounts.iter().find(|a| a.email.eq_ignore_ascii_case(&w.email))) {
+                    self.no_smtp.remove(&a.id);
+                }
                 if let (Some(who), Some(post)) = (who, &self.post)
                     && let Some(c) = who.provider.client(&self.config)
                 {

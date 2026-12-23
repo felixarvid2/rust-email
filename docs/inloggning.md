@@ -71,6 +71,26 @@ efterhand, så skapa ett nytt.
 
 Jobb- och skolkonton fungerar bara om administratören tillåter IMAP och appen.
 
+## Om det inte går
+
+- **Outlook: "User is authenticated but not connected".** Inloggningen gick bra
+  men Microsoft släpper inte in till inkorgen. Kontrollera först att IMAP är på
+  (steg 5). Andra har fått det att fungera genom att lägga till en
+  @outlook.com-adress som alias för kontot. Felet kommer och går hos Microsoft,
+  och Kuvert fortsätter att försöka.
+- **Outlook: mejl kommer men går inte att skicka.** Många konton som skapades
+  under 2026 får inte skicka från andra program på det vanliga sättet (SMTP).
+  Kuvert märker det och ber dig logga in igen. Då frågar Microsoft också om
+  Kuvert får skicka mejl åt dig, och sedan går mejlen den vägen (Microsoft
+  Graph). På ett sådant konto går det inte att skicka dolda kopior eller mer än
+  3 MB.
+- **Gmail: det går inte att arkivera.** Mappen *Alla mejl* är dold för andra
+  program. Öppna Gmails inställningar, fliken *Etiketter*, och kryssa i *Visa i
+  IMAP* för den.
+- **Gmail: "Too many simultaneous connections" eller stopp en stund.** Google
+  begränsar hur mycket ett konto får hämta per dag, för alla program
+  tillsammans. Det går över av sig självt.
+
 ## Vad Kuvert får göra
 
 Läsa, flytta, radera och skicka mejl i kontot, och se din adress. Inget annat:
