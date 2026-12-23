@@ -406,13 +406,13 @@ impl App {
             spelling: Spelling::default(),
             history: History::default(),
         });
-        self.to_end(&self.signature(account));
+        self.after_words(&self.signature(account));
         self.learn_names();
         Task::batch([away, focus, self.load_speller()])
     }
 
     /// Where there is something to go on with, it is gone on with after it.
-    fn to_end(&mut self, signature: &str) {
+    fn after_words(&mut self, signature: &str) {
         let Some(w) = &mut self.writing else { return };
         let text = w.body.text();
         let text = text.trim_end();

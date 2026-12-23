@@ -105,6 +105,8 @@ pub enum DialogMessage {
     HasLeft(i64, Result<(), String>),
     ThrowAll(i64),
     Thrown(i64, String, Result<Vec<(i64, store::Op)>, String>),
+    /// The one that is shown is a favourite from now on, or no more.
+    Dear(bool),
     /// All the mail, or all the files, from an address.
     AllFrom(String),
     FilesFrom(String),
@@ -119,7 +121,8 @@ pub enum Setting {
     Letters(bool),
     OpenNext(bool),
     Spelling(bool),
-    Notify(bool),
+    /// Of any mail, and only of that from the favourites.
+    Notify(bool, bool),
     Background(bool),
     Autostart(bool),
     OnlyHere(bool),
@@ -199,6 +202,13 @@ impl App {
     #[allow(clippy::too_many_lines)]
     pub fn dialog_update(&mut self, m: DialogMessage) -> Task {
         match m {
+            DialogMessage::Dear(on) => {
+                let post = self.post.clone();
+                let (Some(Dialog::Person(p)), Some(post)) = (self.dialog(), post) else { return Task::none() };
+                p.dear = on;
+                let a = p.address.clone();
+                self.write_down(move || post.store.hold_dear(&a, on))
+            }
             DialogMessage::AllFrom(email) => {
                 self.overlay = None;
                 self.handle(Message::Find(format!("{}:{email}", tr("med", "with"))))
@@ -248,7 +258,7 @@ impl App {
                     Setting::Spelling(on) => c.spelling = on,
                     Setting::Letters(on) => c.letter_keys = on,
                     Setting::OpenNext(on) => c.open_next = on,
-                    Setting::Notify(on) => c.notify = on,
+                    Setting::Notify(on, dear) => (c.notify, c.notify_dear) = (on, dear),
                     Setting::Background(on) => {
                         (c.background, c.background_told) = (on, true);
                         if !on && self.autostart {
@@ -437,21 +447,31 @@ impl App {
             names = names.push(small(a.email.as_str()).class(color(look.dim)));
         }
         let known = match (p.got, own) {
+            (1, false) if sv() => format!("Ett mejl, {}.", when::iso_day(p.first)),
+            (1, false) => format!("One message, {}.", when::iso_day(p.first)),
             (_, true) => tr("Det är du.", "This is you.").into(),
             (0, _) if p.written => tr("Du har skrivit hit, men inte fått något.", "You have written here, but got nothing.").into(),
             (0, _) => tr("Ni har inte skrivit till varandra.", "You have not written to each other.").into(),
             (n, _) => {
                 let since = when::iso_day(p.first);
                 let answer = if p.written { "" } else { tr(" Du har aldrig svarat.", " You have never answered.") };
-                if sv() {
-                    format!("{n} mejl sedan {since}.{answer}")
-                } else {
-                    format!("{n} {} since {since}.{answer}", if n == 1 { "message" } else { "messages" })
-                }
+                if sv() { format!("{n} mejl sedan {since}.{answer}") } else { format!("{n} messages since {since}.{answer}") }
             }
         };
         names = names.push(quiet(look, known));
-        let top = row::with_capacity(2).push(art::face(look, &a.name, &a.email, 56.0)).push(names).spacing(16).align_y(Vertical::Center);
+        let dear = icon_button(
+            look,
+            if p.dear { "kuvert:starred" } else { "kuvert:star" },
+            if p.dear { tr("Inte favorit längre", "No longer a favourite") } else { tr("Gör till favorit", "Make a favourite") }.into(),
+            p.dear,
+            Some(say(DialogMessage::Dear(!p.dear))),
+        );
+        let top = row::with_capacity(3)
+            .push(art::face(look, &a.name, &a.email, 56.0))
+            .push(names)
+            .push_maybe((!own).then_some(dear))
+            .spacing(16)
+            .align_y(Vertical::Center);
         let mut c = column::with_capacity(14).push(top).push(gap(1.0, 4.0)).spacing(2).width(Length::Fill);
         if p.blocked {
             let words = tr("Blockerad: mejl härifrån går till papperskorgen.", "Blocked: mail from here goes to the trash.").to_string();
@@ -982,11 +1002,21 @@ impl App {
             c.open_next,
             Setting::OpenNext,
         ));
-        all = all.push(on(
+        let mut told = row::with_capacity(3).spacing(2);
+        for (words, on, dear) in
+            [(tr("Av", "Off"), false, false), (tr("Favoriter", "Favourites"), true, true), (tr("Alla", "All"), true, false)]
+        {
+            let now = c.notify == on && (!on || c.notify_dear == dear);
+            told = told.push(choice(look, words, now, set(Setting::Notify(on, dear))));
+        }
+        all = all.push(setting(
+            look,
             tr("Aviseringar", "Notifications"),
-            tr("När det kommer mejl. Aldrig för nyhetsbrev.", "When mail arrives. Never for newsletters."),
-            c.notify,
-            Setting::Notify,
+            tr(
+                "När det kommer mejl, men aldrig för nyhetsbrev. Tryck på en avsändares bild för att göra den till favorit.",
+                "When mail arrives, but never for newsletters. Press the picture of a sender to make it a favourite.",
+            ),
+            told.into(),
         ));
         all = all.push(on(
             tr("Fortsätt i bakgrunden", "Go on in the background"),
@@ -1236,8 +1266,8 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
         send = send.push(one.spacing(8).align_y(Vertical::Center));
     }
     let search = tr(
-        "Sök med från: till: med: ämne: har:bilaga är:oläst är:stjärnmärkt efter:2026-01-31 före:2026-12-31 i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
-        "Search with from: to: with: subject: has:attachment is:unread is:starred after:2026-01-31 before:2026-12-31 in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
+        "Sök med från: till: med: ämne: har:bilaga är:oläst är:stjärnmärkt är:favorit efter:2026-01-31 före:2026-12-31 i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
+        "Search with from: to: with: subject: has:attachment is:unread is:starred is:favourite after:2026-01-31 before:2026-12-31 in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
     );
     column::with_capacity(4)
         .push(title(Cmd::Keys.title()))

@@ -74,6 +74,8 @@ pub struct Config {
     /// Single letters do things, as in Gmail.
     pub letter_keys: bool,
     pub notify: bool,
+    /// Only of mail from those that the user cares most about.
+    pub notify_dear: bool,
     /// Goes on getting mail when its window is closed.
     pub background: bool,
     /// The user has been told of that.
@@ -107,6 +109,7 @@ impl Default for Config {
             letter_keys: true,
             open_next: true,
             notify: true,
+            notify_dear: false,
             background: true,
             background_told: false,
             text_size: 100,

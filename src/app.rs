@@ -1384,7 +1384,11 @@ impl App {
             Event::Changed => self.refresh(),
             Event::New(ids) => {
                 let Some(post) = self.post.clone().filter(|_| self.config.notify) else { return Task::none() };
-                let read = move || ids.iter().filter_map(|i| post.store.message(*i).ok().flatten()).collect();
+                let some = self.config.notify_dear;
+                let read = move || {
+                    let told = |id: &&i64| !some || post.store.place_of(**id).is_ok_and(|p| p.1);
+                    ids.iter().filter(told).filter_map(|i| post.store.message(*i).ok().flatten()).collect()
+                };
                 blocking(read, Message::New)
             }
             Event::Body(id) if self.going_on == Some(id) => {
@@ -1461,8 +1465,7 @@ impl App {
 
     /// New mail, for the desktop to show. Newsletters can wait.
     fn tell_of(&mut self, all: &[store::Message]) -> Task {
-        let all: Vec<_> = all.iter().filter(|m| m.head.category != Category::News).collect();
-        if self.focused && self.place == INBOX {
+        if self.focused && self.place == INBOX || !self.config.notify {
             return Task::none();
         }
         if all.len() > 3 {
@@ -1470,7 +1473,7 @@ impl App {
             let title = if sv() { format!("{} nya mejl", all.len()) } else { format!("{} new messages", all.len()) };
             return notify_of(all[0].thread, None, title, from.join(", "));
         }
-        Task::batch(all.into_iter().map(|m| {
+        Task::batch(all.iter().map(|m| {
             // One of the user's own, that nobody has answered
             let who = match m.head.to.first() {
                 Some(a) if m.role == Role::Sent && sv() => format!("Inget svar från {}", a.short()),
@@ -1498,7 +1501,8 @@ impl App {
                 let woken = post.store.wake(when::now()).unwrap_or_default();
                 woken.iter().filter_map(|i| post.store.message(*i).ok().flatten()).collect::<Vec<_>>()
             },
-            |v| if v.is_empty() { Message::Nothing } else { Message::Engine(Event::New(v.iter().map(|m| m.id).collect())) },
+            // Asked for by the user, so it is told of whoever it is from
+            |v| if v.is_empty() { Message::Nothing } else { Message::New(v) },
         )
         .chain(message(Message::Engine(Event::Changed)))
     }

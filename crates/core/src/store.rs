@@ -174,6 +174,8 @@ pub struct Person {
     /// The user has written there.
     pub written: bool,
     pub blocked: bool,
+    /// One of those that the user cares most about.
+    pub dear: bool,
     pub recent: Vec<Row>,
     pub files: Vec<Filed>,
 }
@@ -434,6 +436,7 @@ const THIRD: &str = "
 ALTER TABLE drafts ADD COLUMN due INTEGER;
 ALTER TABLE drafts ADD COLUMN trying TEXT NOT NULL DEFAULT '';
 ALTER TABLE drafts ADD COLUMN there INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE senders ADD COLUMN dear INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL UNIQUE);
 CREATE TABLE attachments(hash TEXT NOT NULL, place INTEGER NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(hash, place)) WITHOUT ROWID;
 CREATE TABLE unnamed AS SELECT DISTINCT hash FROM messages WHERE files = 1 AND worded = 1;
@@ -653,7 +656,7 @@ impl Store {
         t.execute("DELETE FROM accounts WHERE id = ?1", [id]).map_err(e)?;
         t.execute(ORPHANS, []).map_err(e)?;
         // Those that only this account knew
-        t.execute("DELETE FROM senders WHERE NOT EXISTS(SELECT 1 FROM accounts) OR (written = 0 AND blocked = 0 AND email NOT IN (SELECT from_email FROM messages))", [])
+        t.execute("DELETE FROM senders WHERE NOT EXISTS(SELECT 1 FROM accounts) OR (written = 0 AND blocked = 0 AND dear = 0 AND email NOT IN (SELECT from_email FROM messages))", [])
             .map_err(e)?;
         t.commit().map_err(e)?;
         c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;").map_err(e)
@@ -1068,10 +1071,10 @@ impl Store {
                 |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)),
             )
             .map_err(e)?;
-        let (name, written, blocked) = self
+        let (name, written, blocked, dear) = self
             .r()
-            .query_row("SELECT name, written > 0, blocked FROM senders WHERE email = ?1", [&email], |r| {
-                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+            .query_row("SELECT name, written > 0, blocked, dear FROM senders WHERE email = ?1", [&email], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()
             .map_err(e)?
@@ -1086,6 +1089,7 @@ impl Store {
             first,
             written,
             blocked,
+            dear,
             recent,
             files,
         })
@@ -1224,6 +1228,9 @@ impl Store {
         }
         if let Some(is) = q.files {
             and.push(format!("m.files = {}", i64::from(is)));
+        }
+        if let Some(is) = q.dear {
+            and.push(format!("COALESCE(s.dear, 0) = {}", i32::from(is)));
         }
         if let Some(is) = q.starred {
             and.push(format!("m.starred = {}", i64::from(is)));
@@ -1996,6 +2003,27 @@ impl Store {
         Ok(())
     }
 
+    /// Mail from there is always important, and is told of also when only that
+    /// of some is.
+    pub fn hold_dear(&self, a: &Address, on: bool) -> R<()> {
+        self.c()
+            .execute(
+                "INSERT INTO senders(email, name, dear, category) VALUES(?1, ?2, ?3, CASE WHEN ?3 THEN 0 END) ON CONFLICT(email) DO UPDATE SET dear = excluded.dear, category = COALESCE(excluded.category, category)",
+                params![a.email.to_lowercase(), a.name, on],
+            )
+            .map_err(e)?;
+        Ok(())
+    }
+
+    /// Where a message belongs by what the user has said of its sender, and
+    /// whether the user cares most about that one.
+    pub fn place_of(&self, message: i64) -> R<(Category, bool)> {
+        let sql =
+            format!("SELECT {KIND}, COALESCE(s.dear, 0) FROM messages m LEFT JOIN senders s ON s.email = m.from_email WHERE m.id = ?1");
+        let found = self.r().query_row(&sql, [message], |r| Ok((Category::from_number(r.get(0)?), r.get(1)?)));
+        Ok(found.optional().map_err(e)?.unwrap_or_default())
+    }
+
     /// What comes from there goes to the spam from now on, or no more.
     pub fn block(&self, email: &str, on: bool) -> R<()> {
         self.c()
@@ -2587,7 +2615,19 @@ mod tests {
         assert_eq!((v.len(), v[0].who.email.as_str(), v[0].sent), (1, "bo@b.se", false));
         assert!(s.files(None, Sort::All, "skickad", 9).unwrap()[0].sent && s.files(Some(a + 1), Sort::All, "", 9).unwrap().is_empty());
         let p = s.person(&Address { name: String::new(), email: "Eva@b.se".into() }, 3).unwrap();
+        let v_of_eva = p.recent[0].messages[0];
         assert_eq!((p.address.name.as_str(), p.got, p.recent.len(), p.files.len(), p.written), ("Eva Berg", 2, 2, 2, false));
+        // One that the user cares about is important, whatever was said before
+        let eva = Address { name: String::new(), email: "eva@b.se".into() };
+        s.teach("eva@b.se", Category::News).unwrap();
+        assert_eq!(s.place_of(v_of_eva).unwrap(), (Category::News, false));
+        s.hold_dear(&eva, true).unwrap();
+        assert_eq!(s.place_of(v_of_eva).unwrap(), (Category::Main, true));
+        let found = |q: &str| s.list(&Filter { query: Query::parse(q), ..Filter::new(View::Everywhere) }).unwrap().len();
+        assert_eq!((found("är:favorit"), found("är:favorit bo"), found("-är:favorit från:eva")), (2, 0, 0));
+        s.hold_dear(&eva, false).unwrap();
+        assert_eq!(s.place_of(v_of_eva).unwrap(), (Category::Main, false));
+        assert_eq!(s.person(&eva, 1).unwrap().address.name, "Eva Berg");
         // As it is after an older version
         s.c().execute_batch("INSERT INTO unnamed SELECT DISTINCT hash FROM attachments; DELETE FROM attachments;").unwrap();
         assert!(s.name_files().unwrap() && !s.name_files().unwrap());

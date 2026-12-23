@@ -625,7 +625,7 @@ impl Reader {
         for id in ids {
             if let Some(m) = self.store.message(*id)?
                 && !m.flags.seen
-                && m.head.category != Category::News
+                && self.store.place_of(*id)?.0 != Category::News
                 && !m.head.from.is(&self.login.email)
             {
                 v.push(*id);

@@ -449,6 +449,7 @@ impl App {
             (tr("Har bilaga", "Has a file"), tr("har:bilaga", "has:attachment"), tr("har:bilaga", "has:attachment")),
             (tr("Olästa", "Unread"), tr("är:oläst", "is:unread"), tr("är:oläst", "is:unread")),
             (tr("Stjärnmärkta", "Starred"), tr("är:stjärnmärkt", "is:starred"), tr("är:stjärnmärkt", "is:starred")),
+            (tr("Favoriter", "Favourites"), tr("är:favorit", "is:favourite"), tr("är:favorit", "is:favourite")),
             (tr("Senaste månaden", "The last month"), after, since.as_str()),
         ] {
             chips = chips.push(chip(look, label.into(), query::has(&f.text, start), query::toggled(&f.text, start, piece)));

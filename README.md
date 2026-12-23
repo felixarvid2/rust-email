@@ -31,6 +31,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Sök med `från:anna har:bilaga -utkast större:5M i:skickat`, eller tryck på förslagen under fältet | Gmail | Ctrl+L |
 | Spara en sökning, så ligger den i sidofältet | Thunderbird, Apple Mail, Outlook | |
 | Sök i samtalet som är öppet, och gå från träff till träff | Gmail, Apple Mail | Ctrl+F |
+| Gör någon till favorit: mejlen är alltid viktiga, och du kan få aviseringar bara från favoriter | Apple Mail, Outlook | |
 | Alla bilagor i en lista, med små bilder | Yahoo Mail, Spark | Ctrl+7 |
 | Bilder visas direkt i mejlet, och stora i fönstret | Gmail, Apple Mail | |
 | Tryck på en avsändare: era senaste samtal, filer och hur länge ni har skrivit | Outlook, Spark | |
@@ -41,6 +42,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Lägg alltid mejl från en avsändare i en viss mapp, som skapas på stället | Gmail, Outlook, Thunderbird | `v` |
 | Påminnelse om ingen svarar | Gmail, Superhuman, Spark | |
 | Mallar för det du ofta skriver | Gmail, Outlook, Spark | |
+| Svara på bara det du har markerat i mejlet | Thunderbird, Apple Mail | |
 | Skriv från fler av dina adresser, och svara från den mejlet kom till | Gmail, Outlook, Thunderbird | |
 | Börja på ett utkast här och fortsätt på telefonen, eller tvärtom | Gmail, Apple Mail | |
 | Läs ett annat mejl mitt i ett utkast. *Fortsätt skriva* tar dig tillbaka dit du var | Gmail, Outlook | |

@@ -18,6 +18,8 @@ pub struct Query {
     pub files: Option<bool>,
     pub unread: Option<bool>,
     pub starred: Option<bool>,
+    /// From those that the user cares most about.
+    pub dear: Option<bool>,
     pub place: Option<Role>,
     pub outside: Vec<Role>,
     /// In bytes.
@@ -151,6 +153,7 @@ impl Query {
                 ("är" | "is", "oläst" | "olästa" | "unread") => q.unread = Some(!not),
                 ("är" | "is", "läst" | "lästa" | "read") => q.unread = Some(not),
                 ("är" | "is", "stjärnmärkt" | "stjärnmärkta" | "starred" | "viktigt") => q.starred = Some(!not),
+                ("är" | "is", "favorit" | "favoriter" | "favourite" | "favorite") => q.dear = Some(!not),
                 ("efter" | "after", d) if when::parse_day(d).is_some() => {
                     *(if not { &mut q.before } else { &mut q.after }) = when::parse_day(d)
                 }
@@ -301,6 +304,7 @@ mod tests {
         assert_eq!(q.words, ["möte", "god jul", "http://a.se"]);
         assert_eq!((q.from[0].as_str(), q.files, q.unread, q.after.is_some()), ("anna@b.se", Some(true), Some(true), true));
         assert_eq!(Query::parse("före:igår").words, ["före:igår"]);
+        assert_eq!(Query::parse("-är:favorit").dear, Some(false));
         assert!(Query::parse("  \" ").is_empty());
     }
 
