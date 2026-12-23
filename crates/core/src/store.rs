@@ -382,6 +382,7 @@ const THIRD: &str = "
 ALTER TABLE drafts ADD COLUMN due INTEGER;
 ALTER TABLE drafts ADD COLUMN trying TEXT NOT NULL DEFAULT '';
 ALTER TABLE drafts ADD COLUMN there INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL UNIQUE);
 PRAGMA user_version = 3;
 ";
 
@@ -940,7 +941,11 @@ impl Store {
     pub fn set_body(&self, message: i64, raw: &[u8]) -> R<()> {
         // Read before the file is locked: it takes some time
         let body = message::body(raw);
-        let (preview, words) = (message::preview(&body.page), body.page.words(false, true));
+        let (preview, mut words) = (message::preview(&body.page), body.page.words(false, true));
+        for a in body.attachments.iter().filter(|a| !a.inline) {
+            words.push('\n');
+            words.push_str(&a.name);
+        }
         let files = body.attachments.iter().any(|a| !a.inline);
         let mut c = self.c();
         let t = c.transaction().map_err(e)?;
@@ -1937,6 +1942,30 @@ impl Store {
 
     pub fn drop_template(&self, id: i64) -> R<()> {
         self.c().execute("DELETE FROM templates WHERE id = ?1", [id]).map_err(e)?;
+        Ok(())
+    }
+
+    /// Searches that the user has kept: what they are called, and what is
+    /// written in the field.
+    pub fn searches(&self) -> R<Vec<Template>> {
+        let c = self.r();
+        let mut q = c.prepare("SELECT id, name, query FROM searches ORDER BY id").map_err(e)?;
+        let v = q.query_map([], |r| Ok(Template { id: r.get(0)?, name: r.get(1)?, body: r.get(2)? }));
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
+    pub fn save_search(&self, name: &str, query: &str) -> R<()> {
+        self.c()
+            .execute(
+                "INSERT INTO searches(name, query) VALUES(?1, ?2) ON CONFLICT(query) DO UPDATE SET name = excluded.name",
+                params![name.trim(), query.trim()],
+            )
+            .map_err(e)?;
+        Ok(())
+    }
+
+    pub fn drop_search(&self, id: i64) -> R<()> {
+        self.c().execute("DELETE FROM searches WHERE id = ?1", [id]).map_err(e)?;
         Ok(())
     }
 

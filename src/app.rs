@@ -27,6 +27,7 @@ use crate::palette::{Palette, PaletteMessage};
 use crate::panel::{Panel, PanelMessage};
 use crate::post::{Job, Parcel, Post};
 use crate::reader::{Conversation, ReadLetter, ReaderMessage};
+use crate::seek::{Seek, SeekMessage};
 use crate::view::Spot;
 use crate::write::{WriteMessage, Writing};
 use crate::{notify, view};
@@ -79,6 +80,7 @@ pub struct Fresh {
     rows: Vec<Row>,
     saved: Vec<Saved>,
     outbox: Vec<Outgoing>,
+    searches: Vec<store::Template>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +121,10 @@ pub enum Message {
     TakeBack(i64),
     SendNow(i64),
     Find(String),
+    Seek(SeekMessage),
+    /// Asks what the search is to be called.
+    KeepSearch,
+    DropSearch(i64),
     FindSubmit,
     FindClose,
     Moved {
@@ -210,6 +216,8 @@ pub enum Undo {
     Tidied(crate::panel::Tidied),
     /// Which draft, and its subject and text before the agent changed it.
     Draft(u64, String, String),
+    /// The name of a kept search, and what is looked for.
+    Search(String, String),
 }
 
 pub struct Find {
@@ -247,6 +255,8 @@ pub struct App {
     /// How far down the list is, how much of it is seen, and its height.
     pub scrolled: (f32, f32, f32),
     pub find: Option<Find>,
+    pub searches: Vec<store::Template>,
+    pub seek: Option<Seek>,
     pub chosen: HashSet<i64>,
     dragged: Vec<i64>,
     pub over: Option<Spot>,
@@ -361,6 +371,8 @@ impl Application for App {
             loaded: false,
             scrolled: (0.0, 600.0, 0.0),
             find: None,
+            searches: vec![],
+            seek: None,
             chosen: HashSet::new(),
             held: keyboard::Modifiers::empty(),
             dragged: vec![],
@@ -562,6 +574,7 @@ impl App {
                 folders: store.folders()?,
                 counts: store.counts()?,
                 outbox: store.outbox()?,
+                searches: store.searches()?,
                 ..Fresh::default()
             };
             match place {
@@ -604,6 +617,7 @@ impl App {
             self.login = Some(LoginPage::default());
         }
         (self.accounts, self.folders, self.counts, self.outbox) = (f.accounts, f.folders, f.counts, f.outbox);
+        self.searches = f.searches;
         if f.turn == self.turn {
             (self.rows, self.saved, self.loaded) = (f.rows, f.saved, true);
             self.chosen.retain(|t| self.rows.iter().any(|r| r.thread == *t));
@@ -748,6 +762,7 @@ impl App {
         }
         let saved = self.put_away();
         self.open = Some(Conversation::new(thread));
+        self.seek = None;
         self.panel.moved_on();
         let top = cosmic::iced::widget::operation::scroll_to(crate::reader::page_id(), AbsoluteOffset { x: 0.0, y: 0.0 });
         Task::batch([saved, self.read(thread), top, self.show_cursor(), unfocus()])
@@ -980,6 +995,21 @@ impl App {
                 }
                 self.find = Some(Find { text, busy: 0, asked: false, trouble: None });
                 self.turn_page()
+            }
+            Message::Seek(m) => self.seek_update(m),
+            Message::KeepSearch => {
+                let Some(f) = &self.find else { return Task::none() };
+                let name = f.text.trim().chars().take(40).collect();
+                self.ask(Dialog::Search(name))
+            }
+            Message::DropSearch(id) => {
+                let (Some(s), Some(post)) = (self.searches.iter().find(|s| s.id == id).cloned(), &self.post) else { return Task::none() };
+                if let Err(e) = post.store.drop_search(id) {
+                    return self.say(e);
+                }
+                let t = self.refresh();
+                let said = self.toast(tr("Sökningen är borttagen", "The search is removed").into(), Some(Undo::Search(s.name, s.body)), 6);
+                Task::batch([t, said])
             }
             Message::FindSubmit => {
                 let Some(post) = &self.post else { return Task::none() };
@@ -1355,6 +1385,7 @@ impl App {
                     Ok(())
                 })
             }
+            Undo::Search(name, query) => self.keep_search(&name, &query),
             Undo::Mute(ids, moves) => {
                 let Some(post) = self.post.clone() else { return Task::none() };
                 let accounts: Vec<i64> = self.accounts.iter().map(|a| a.id).collect();
@@ -1474,6 +1505,14 @@ impl App {
         }
         let saved = self.put_away();
         Task::batch([saved, self.turn_page()])
+    }
+
+    pub fn keep_search(&mut self, name: &str, query: &str) -> Task {
+        let Some(post) = &self.post else { return Task::none() };
+        match post.store.save_search(name, query) {
+            Ok(()) => self.refresh(),
+            Err(e) => self.say(e),
+        }
     }
 
     /// The window goes away, but the mail goes on coming if the user wants.
@@ -1647,6 +1686,9 @@ impl App {
             self.chosen.clear();
             return Task::none();
         }
+        if self.seek.is_some() && self.open.is_some() {
+            return self.seek_update(SeekMessage::Close);
+        }
         if self.open.take().is_some() {
             return Task::none();
         }
@@ -1678,7 +1720,8 @@ impl App {
                 self.chosen = self.rows.iter().map(|r| r.thread).collect();
                 Task::none()
             }
-            Cmd::Find => text_input::focus(find_id()),
+            Cmd::FindHere if self.open.is_some() && self.writing.is_none() && !(self.narrow() && self.panel.open) => self.seek_start(),
+            Cmd::Find | Cmd::FindHere => text_input::focus(find_id()),
             Cmd::Palette => self.open_palette(),
             Cmd::Agent => self.toggle_panel(),
             Cmd::Summary | Cmd::Replies | Cmd::Translate | Cmd::Check | Cmd::Events | Cmd::Brief | Cmd::Waiting | Cmd::Tidy => {

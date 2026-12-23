@@ -397,7 +397,13 @@ impl App {
                 self.panel.all = Some(on);
                 text_input::focus(input_id())
             }
-            PanelMessage::Show(thread) => self.open_thread(thread),
+            PanelMessage::Show(thread) => {
+                if self.narrow() {
+                    // It would lie on top of what is to be read
+                    self.panel.open = false;
+                }
+                self.open_thread(thread)
+            }
             PanelMessage::Done(turn, r) => self.answered(turn, r),
             PanelMessage::Stop => {
                 if let Some(s) = self.panel.running.as_mut().and_then(|r| r.stop.take()) {

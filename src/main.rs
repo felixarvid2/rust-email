@@ -11,6 +11,7 @@ mod palette;
 mod panel;
 mod post;
 mod reader;
+mod seek;
 mod style;
 mod view;
 mod write;

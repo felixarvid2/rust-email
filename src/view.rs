@@ -233,6 +233,14 @@ impl App {
         place(role(Role::Junk), "kuvert:spam", tr("Skräppost", "Spam"), 0, false);
         place(role(Role::Trash), "user-trash-symbolic", tr("Papperskorgen", "Trash"), 0, false);
 
+        if !self.searches.is_empty() {
+            c = c.push(gap(1.0, 14.0)).push(container(small(tr("Sökningar", "Searches")).class(color(look.faint))).padding([0, 12, 4, 12]));
+        }
+        for s in &self.searches {
+            let on = self.kept_search().is_some_and(|k| k.id == s.id);
+            let icon = tinted("system-search-symbolic", 16, if on { look.accent_text } else { look.dim });
+            c = c.push(side_row(look, icon, s.name.as_str(), 0, false, on, Message::Find(s.body.clone())));
+        }
         c = c.push(gap(1.0, 14.0)).push(container(small(tr("Konton", "Accounts")).class(color(look.faint))).padding([0, 12, 4, 12]));
         if self.accounts.len() > 1 {
             c = c.push(side_row(
@@ -323,9 +331,15 @@ impl App {
 
     // ── The list ────────────────────────────────────────────────────────
 
+    /// The one that is written in the field, if it has been kept.
+    fn kept_search(&self) -> Option<&kuvert_core::store::Template> {
+        let text = self.find.as_ref()?.text.trim();
+        self.searches.iter().find(|s| s.body == text)
+    }
+
     fn list_title(&self) -> String {
         if self.find.is_some() {
-            return tr("Sökresultat", "Search results").into();
+            return self.kept_search().map_or_else(|| tr("Sökresultat", "Search results").into(), |s| s.name.clone());
         }
         match self.place {
             Place::Mail(View::Folder(id)) => self.folders.iter().find(|f| f.id == id).map(|f| f.title.clone()).unwrap_or_default(),
@@ -404,7 +418,14 @@ impl App {
         } else {
             tr("I mejlen på datorn. Enter söker på servern också.", "In the mail on this computer. Enter searches the server too.").into()
         };
-        let mut c = column::with_capacity(2).push(quiet(look, words)).spacing(8);
+        let mut c = column::with_capacity(3).push(quiet(look, words)).spacing(8);
+        if !f.text.trim().is_empty() {
+            let (label, m) = match self.kept_search() {
+                Some(s) => (tr("Ta bort sökningen", "Remove the search"), Message::DropSearch(s.id)),
+                None => (tr("Spara sökningen", "Keep the search"), Message::KeepSearch),
+            };
+            c = c.push(act(look, Some("kuvert:star"), label, false, Some(m)));
+        }
         if self.panel.installed && !f.text.contains(':') && f.text.split_whitespace().count() > 1 {
             c = c.push(act(
                 look,

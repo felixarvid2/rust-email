@@ -99,6 +99,16 @@ impl App {
                 },
             );
         }
+        for s in &self.searches {
+            let c = Choice {
+                icon: "system-search-symbolic",
+                title: s.name.clone(),
+                more: s.body.clone(),
+                keys: "",
+                message: Message::Find(s.body.clone()),
+            };
+            add(3, c);
+        }
         v.sort_by_key(|(p, _)| std::cmp::Reverse(*p));
         let mut v: Vec<Choice> = v.into_iter().map(|(_, c)| c).collect();
         let q = query.trim();

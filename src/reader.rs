@@ -26,12 +26,15 @@ use crate::art;
 use crate::cmd::Cmd;
 use crate::dialogs::Dialog;
 use crate::post::Job;
+use crate::seek::Seek;
 use crate::style::{Look, act, alpha, color, fill, gap, icon_button, line, mix, quiet, scroll, small, tinted};
 
 /// Wider than this is hard to read.
 const LINE: f32 = 780.0;
 /// Of the conversation, the last ones are enough to begin with.
 const MOST: usize = 60;
+/// So many of the files of a message are shown as pictures.
+const SHOWN: usize = 12;
 
 pub fn page_id() -> Id {
     Id::new("page")
@@ -73,7 +76,7 @@ pub struct Letter {
     pub read: Option<Arc<Read>>,
     pub trouble: Option<String>,
     /// What is answered is shown too.
-    quoted: bool,
+    pub quoted: bool,
     details: bool,
     remote: Remote,
     fetched: HashMap<String, Picture>,
@@ -94,11 +97,13 @@ pub struct Read {
     coming: Option<calendar::Answer>,
     /// Those that came with it, by the number of their block.
     pictures: HashMap<usize, Picture>,
+    /// Files that are pictures, by the number of the file.
+    files: HashMap<usize, Picture>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Picture {
-    handle: Handle,
+    pub handle: Handle,
     width: f32,
 }
 
@@ -124,6 +129,8 @@ pub enum ReaderMessage {
     Fetched(i64, Result<Vec<(String, Picture)>, String>),
     /// Where it leads, and what it says.
     Link(String, String),
+    /// A picture, large.
+    Look(i64, usize),
     OpenFile(i64, usize),
     SaveFile(i64, usize),
     SaveAll(i64),
@@ -175,9 +182,12 @@ fn read_one(store: &Store, m: &store::Message, room: &mut usize) -> Option<Read>
             pictures.insert(i, p);
         }
     }
+    let is_picture = |a: &&Attachment| !a.inline && a.mime.starts_with("image/") && a.size < 12_000_000;
+    let shown = body.attachments.iter().filter(is_picture).take(SHOWN);
+    let files = shown.filter_map(|a| Some((a.index, decode(&message::attachment(&raw, a.index)?)?))).collect();
     let preview = message::preview(&body.page);
     let coming = body.invitation.as_ref().and_then(|i| store.replied(&i.key()).ok().flatten()).and_then(calendar::Answer::from_number);
-    Some(Read { body, notes, preview, coming, pictures })
+    Some(Read { body, notes, preview, coming, pictures, files })
 }
 
 impl App {
@@ -240,6 +250,8 @@ impl App {
             }
             c.letters.push(n);
         }
+        self.seek_again();
+        let Some(c) = &mut self.open else { return Task::none() };
         let mut tasks = vec![];
         if !unread.is_empty()
             && let Some(post) = self.post.clone()
@@ -291,6 +303,7 @@ impl App {
                 if let Some(l) = self.open.as_mut().and_then(|c| c.letter(id)) {
                     l.quoted = !l.quoted;
                 }
+                self.seek_again();
                 Task::none()
             }
             ReaderMessage::Details(id) => {
@@ -337,6 +350,13 @@ impl App {
                 }
             }
             ReaderMessage::Link(href, words) => self.follow(&href, &words),
+            ReaderMessage::Look(id, i) => {
+                let Some((_, Some(r))) = find(self, id) else { return Task::none() };
+                match (r.files.get(&i), r.body.attachments.iter().find(|a| a.index == i)) {
+                    (Some(p), Some(a)) => self.ask(Dialog::Picture(id, i, a.name.clone(), p.clone())),
+                    _ => Task::none(),
+                }
+            }
             ReaderMessage::OpenFile(id, i) => {
                 let Some((_, Some(r))) = find(self, id) else { return Task::none() };
                 let Some(a) = r.body.attachments.iter().find(|a| a.index == i).cloned() else { return Task::none() };
@@ -569,8 +589,9 @@ impl App {
         }
         let page =
             container(container(all).max_width(LINE + 80.0)).padding([4, 18, 24, 18]).align_x(Horizontal::Center).width(Length::Fill);
-        column::with_capacity(2)
+        column::with_capacity(3)
             .push(self.tools(look))
+            .push(self.seek_view(look))
             .push(scroll(page).id(page_id()).height(Length::Fill).width(Length::Fill))
             .height(Length::Fill)
             .into()
@@ -657,7 +678,7 @@ impl App {
     }
 
     fn more(&self, look: Look) -> Element<'_, Message> {
-        let mut items = vec![];
+        let mut items = vec![(Cmd::FindHere.icon(), Cmd::FindHere.title().to_string(), Message::Do(Cmd::FindHere))];
         if self.panel.installed {
             for c in [Cmd::Translate, Cmd::Check] {
                 items.push((c.icon(), c.title().to_string(), Message::Do(c)));
@@ -767,7 +788,7 @@ impl App {
                 .style(paper(look));
             c = c.push(editor).push(row::with_capacity(2).push(hint).push(done).spacing(10).align_y(Vertical::Center));
         } else {
-            c = c.push(page(look, l, r, scale));
+            c = c.push(page(look, l, r, scale, self.seek.as_ref()));
         }
         if r.body.page.quoted.is_some() && l.select.is_none() {
             let label =
@@ -793,7 +814,7 @@ impl App {
         }
         let shown: Vec<&Attachment> = r.body.attachments.iter().filter(|a| !a.inline).collect();
         if !shown.is_empty() {
-            c = c.push(attachments(look, id, &shown));
+            c = c.push(attachments(look, id, &shown, &r.files));
         }
         if last {
             c = c.push(answers(look, l, &own));
@@ -1075,7 +1096,7 @@ fn file_icon(a: &Attachment) -> &'static str {
     }
 }
 
-fn attachments<'a>(look: Look, id: i64, all: &[&'a Attachment]) -> Element<'a, Message> {
+fn attachments<'a>(look: Look, id: i64, all: &[&'a Attachment], pictures: &HashMap<usize, Picture>) -> Element<'a, Message> {
     let mut r = row::with_capacity(all.len()).spacing(8);
     for a in all {
         let names = column::with_capacity(2)
@@ -1083,7 +1104,11 @@ fn attachments<'a>(look: Look, id: i64, all: &[&'a Attachment]) -> Element<'a, M
             .push(small(size(a.size)).class(color(look.dim)).width(Length::Shrink));
         let open = row::with_capacity(2).push(art::icon(file_icon(a), 22)).push(names).spacing(10).align_y(Vertical::Center);
         let open =
-            button::custom(open).padding([8, 12]).class(look.flat(false, look.m)).on_press(say(ReaderMessage::OpenFile(id, a.index)));
+            button::custom(open).padding([8, 12]).class(look.flat(false, look.m)).on_press(say(if pictures.contains_key(&a.index) {
+                ReaderMessage::Look(id, a.index)
+            } else {
+                ReaderMessage::OpenFile(id, a.index)
+            }));
         let save = icon_button(
             look,
             "folder-download-symbolic",
@@ -1092,7 +1117,14 @@ fn attachments<'a>(look: Look, id: i64, all: &[&'a Attachment]) -> Element<'a, M
             Some(say(ReaderMessage::SaveFile(id, a.index))),
         );
         let both = row::with_capacity(2).push(open).push(save).align_y(Vertical::Center);
-        r = r.push(container(both).padding([2, 6, 2, 2]).class(look.framed(look.hover, look.m, look.line, 1.0)));
+        let mut one = column::with_capacity(2).push(both);
+        if let Some(p) = pictures.get(&a.index) {
+            let i = image(p.handle.clone()).content_fit(ContentFit::ScaleDown).width(Length::Shrink).height(Length::Shrink);
+            let i = container(container(i).max_width(300.0).max_height(170.0)).padding([6, 4, 4, 8]);
+            let i = mouse_area(i).on_press(say(ReaderMessage::Look(id, a.index)));
+            one = one.push(i.interaction(cosmic::iced::mouse::Interaction::Pointer));
+        }
+        r = r.push(container(one).padding([2, 6, 2, 2]).class(look.framed(look.hover, look.m, look.line, 1.0)));
     }
     let mut c = column::with_capacity(2).push(r.wrap()).spacing(8);
     if all.len() > 1 {
@@ -1102,7 +1134,7 @@ fn attachments<'a>(look: Look, id: i64, all: &[&'a Attachment]) -> Element<'a, M
 }
 
 /// What is written, in the desktop's own type and colours.
-fn page<'a>(look: Look, l: &'a Letter, r: &'a Read, scale: f32) -> Element<'a, Message> {
+fn page<'a>(look: Look, l: &'a Letter, r: &'a Read, scale: f32, seek: Option<&Seek>) -> Element<'a, Message> {
     let p = &r.body.page;
     let end = if l.quoted { p.blocks.len() } else { p.quoted.unwrap_or(p.blocks.len()) };
     let mut c = column::with_capacity(end).spacing(11).width(Length::Fill);
@@ -1110,14 +1142,14 @@ fn page<'a>(look: Look, l: &'a Letter, r: &'a Read, scale: f32) -> Element<'a, M
     while i < end {
         let depth = quote_of(&p.blocks[i]);
         if depth == 0 {
-            c = c.push(block(look, l, r, i, scale));
+            c = c.push(block(look, l, r, i, scale, seek));
             i += 1;
             continue;
         }
         // All that is quoted hangs together, along one line
         let mut q = column::with_capacity(4).spacing(8).width(Length::Fill);
         while i < end && (quote_of(&p.blocks[i]) > 0 || matches!(p.blocks[i], Block::Image { .. })) {
-            q = q.push(block(look, l, r, i, scale));
+            q = q.push(block(look, l, r, i, scale, seek));
             i += 1;
         }
         let bar = container(gap(3.0, 1.0)).height(Length::Fill).class(look.plate(alpha(look.accent, 0.5), 1.5));
@@ -1134,8 +1166,9 @@ fn quote_of(b: &Block) -> u8 {
 }
 
 type Link = (String, String);
+type Words<'a> = cosmic::iced::advanced::text::Span<'a, Link, Font>;
 
-fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32) -> Element<'a, Message> {
+fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32, seek: Option<&Seek>) -> Element<'a, Message> {
     match &r.body.page.blocks[i] {
         Block::Rule => container(gap(1.0, 1.0)).width(Length::Fill).class(look.plate(look.line, 0.0)).into(),
         Block::Image { source, alt, link, width } => {
@@ -1176,14 +1209,37 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32) -> El
                 _ => (15.0, false),
             };
             let size = size * scale;
-            let made: Vec<_> = (0..spans.len()).map(|i| piece(look, spans, i, heavy, *kind == Kind::Pre)).collect();
+            let hits: Vec<_> = seek.map(|s| s.in_block(l.m.id, i).collect()).unwrap_or_default();
+            let here = hits.iter().any(|h| h.1);
+            let mut made = Vec::with_capacity(spans.len());
+            let mut before = 0;
+            for i in 0..spans.len() {
+                let (from, to) = (before, before + spans[i].text.len());
+                before = to;
+                let whole = piece(look, spans, i, heavy, *kind == Kind::Pre);
+                let mut at = from;
+                for (h, now) in hits.iter().filter(|(h, _)| h.start < to && h.end > from) {
+                    let (a, b) = (h.start.max(from), h.end.min(to));
+                    if a > at {
+                        made.push(part_of(&whole, &spans[i].text[at - from..a - from]));
+                    }
+                    let mark = if *now { look.warn } else { look.accent };
+                    made.push(part_of(&whole, &spans[i].text[a - from..b - from]).background(alpha(mark, if *now { 0.55 } else { 0.3 })));
+                    at = b;
+                }
+                if at == from {
+                    made.push(whole);
+                } else if at < to {
+                    made.push(part_of(&whole, &spans[i].text[at - from..]));
+                }
+            }
             let t = rich_text(made)
                 .size(size)
                 .line_height(1.5)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill)
                 .on_link_click(|(u, w): Link| say(ReaderMessage::Link(u, w)));
-            match kind {
+            let e: Element<'a, Message> = match kind {
                 Kind::Item(mark, deep) => {
                     let mark = text::body(mark.as_str()).size(size).line_height(1.5).class(color(look.dim));
                     let left = 6.0 + 20.0 * f32::from((*deep).min(6).saturating_sub(1));
@@ -1192,12 +1248,20 @@ fn block<'a>(look: Look, l: &'a Letter, r: &'a Read, i: usize, scale: f32) -> El
                 }
                 Kind::Pre => container(t).padding([10, 12]).width(Length::Fill).class(look.plate(look.hover, look.m)).into(),
                 _ => t.into(),
-            }
+            };
+            if here { container(e).id(crate::seek::hit_id()).into() } else { e }
         }
     }
 }
 
-fn piece(look: Look, all: &[Span], i: usize, heavy: bool, pre: bool) -> cosmic::iced::advanced::text::Span<'_, Link, Font> {
+/// The same with fewer words.
+fn part_of<'a>(s: &Words<'a>, words: &'a str) -> Words<'a> {
+    let mut p = s.clone();
+    p.text = words.into();
+    p
+}
+
+fn piece(look: Look, all: &[Span], i: usize, heavy: bool, pre: bool) -> Words<'_> {
     let s = &all[i];
     let mut f = if pre || s.code { cosmic::font::mono() } else { cosmic::font::default() };
     if s.bold || heavy {

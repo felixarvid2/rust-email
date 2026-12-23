@@ -33,9 +33,38 @@ fn from(q: &[char], t: &[char], original: &[char], start: usize) -> Option<i32> 
     Some(points - (t.len() as i32) / 8)
 }
 
+/// Where some words are in a text, whatever the case of the letters is.
+pub fn places(text: &str, words: &str) -> Vec<std::ops::Range<usize>> {
+    let want: Vec<char> = words.chars().flat_map(char::to_lowercase).collect();
+    if want.is_empty() {
+        return vec![];
+    }
+    // One letter can be two when it is made small
+    let all: Vec<(char, usize, usize)> =
+        text.char_indices().flat_map(|(i, c)| c.to_lowercase().map(move |l| (l, i, i + c.len_utf8()))).collect();
+    let (mut v, mut i) = (vec![], 0);
+    while i + want.len() <= all.len() {
+        if all[i..].iter().zip(&want).all(|(a, w)| a.0 == *w) {
+            v.push(all[i].1..all[i + want.len() - 1].2);
+            i += want.len();
+        } else {
+            i += 1;
+        }
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_words_are() {
+        assert_eq!(places("Åre är åre", "ÅRE"), [0..4, 9..13]);
+        assert_eq!(places("aaaa", "aa"), [0..2, 2..4]);
+        assert!(places("abc", "").is_empty() && places("ab", "abc").is_empty());
+        assert_eq!(places("xİy", "i"), [1..3]);
+    }
 
     #[test]
     fn ranks_sensibly() {

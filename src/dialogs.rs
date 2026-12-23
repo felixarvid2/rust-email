@@ -41,6 +41,10 @@ pub enum Dialog {
     Lists(Option<Vec<List>>),
     /// What a template is to be called.
     Template(String),
+    /// What the search that is written in the field is to be called.
+    Search(String),
+    /// A file that is a picture: of which message, and in which place.
+    Picture(i64, usize, String, crate::reader::Picture),
 }
 
 /// Whether all that comes from the sender is to go to the same folder.
@@ -126,7 +130,7 @@ impl Dialog {
 
     pub fn start(&self) -> Task {
         match self {
-            Self::Folders(..) | Self::Template(_) => text_input::focus(field()),
+            Self::Folders(..) | Self::Template(_) | Self::Search(_) => text_input::focus(field()),
             _ => crate::app::unfocus(),
         }
     }
@@ -193,7 +197,7 @@ impl App {
             }
             DialogMessage::Submit => self.submit(),
             DialogMessage::Input(s) => {
-                if let Some(Dialog::Folders(q, _) | Dialog::Template(q)) = self.dialog() {
+                if let Some(Dialog::Folders(q, _) | Dialog::Template(q) | Dialog::Search(q)) = self.dialog() {
                     *q = s;
                 }
                 Task::none()
@@ -464,6 +468,12 @@ impl App {
             }
             return first.map_or_else(Task::none, |id| crate::app::message(Message::MoveInto(id)));
         }
+        if let Some(Dialog::Search(name)) = self.dialog() {
+            let name = name.trim().to_string();
+            let Some(text) = self.find.as_ref().map(|f| f.text.clone()).filter(|_| !name.is_empty()) else { return Task::none() };
+            self.overlay = None;
+            return self.keep_search(&name, &text);
+        }
         if let Some(Dialog::Template(name)) = self.dialog() {
             let name = name.trim().to_string();
             if name.is_empty() {
@@ -730,7 +740,22 @@ impl App {
                     .spacing(8);
                 (c.push(r).into(), 460.0)
             }
-            Dialog::Template(name) => {
+            Dialog::Picture(id, i, name, p) => {
+                let e = cosmic::iced::widget::image(p.handle.clone()).content_fit(cosmic::iced::ContentFit::ScaleDown);
+                // The words below it are to be seen too
+                let e = container(container(e).max_height(520.0)).center_x(Length::Fill);
+                let m = |m: ReaderMessage| Some(Message::Reader(m));
+                let r = row::with_capacity(4)
+                    .push(line(name.as_str()).width(Length::Fill))
+                    .push(act(look, None, tr("Öppna i bildvisaren", "Open in the viewer"), false, m(ReaderMessage::OpenFile(*id, *i))))
+                    .push(act(look, None, tr("Spara", "Save"), false, m(ReaderMessage::SaveFile(*id, *i))))
+                    .push(act(look, None, tr("Stäng", "Close"), true, Some(say(DialogMessage::Close))))
+                    .spacing(8)
+                    .align_y(Vertical::Center);
+                (column::with_capacity(2).push(e).push(r).spacing(14).into(), 860.0)
+            }
+            Dialog::Template(name) | Dialog::Search(name) => {
+                let search = matches!(d, Dialog::Search(_));
                 let f = text_input::text_input(tr("Namn", "Name"), name.as_str())
                     .id(field())
                     .on_input(|s| say(DialogMessage::Input(s)))
@@ -743,13 +768,21 @@ impl App {
                     .push(act(look, None, tr("Spara", "Save"), true, ok))
                     .spacing(8);
                 let c = column::with_capacity(4)
-                    .push(title(tr("Spara som mall", "Save as a template")))
+                    .push(title(if search {
+                        tr("Spara sökningen", "Keep the search")
+                    } else {
+                        tr("Spara som mall", "Save as a template")
+                    }))
                     .push(quiet(
                         look,
-                        tr(
-                            "Orden i mejlet sparas, utan signatur. En mall med samma namn byts ut.",
-                            "The words of the message are kept, without the signature. A template with the same name is replaced.",
-                        ),
+                        if search {
+                            tr("Den läggs i sidlisten, ovanför kontona.", "It is put in the sidebar, above the accounts.")
+                        } else {
+                            tr(
+                                "Orden i mejlet sparas, utan signatur. En mall med samma namn byts ut.",
+                                "The words of the message are kept, without the signature. A template with the same name is replaced.",
+                            )
+                        },
                     ))
                     .push(f)
                     .push(r)

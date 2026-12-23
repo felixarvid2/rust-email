@@ -30,6 +30,7 @@ pub enum Cmd {
     Choose,
     ChooseAll,
     Find,
+    FindHere,
     Palette,
     Agent,
     Summary,
@@ -63,7 +64,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 54] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -87,6 +88,7 @@ impl Cmd {
         Self::Choose,
         Self::ChooseAll,
         Self::Find,
+        Self::FindHere,
         Self::Palette,
         Self::Agent,
         Self::Summary,
@@ -143,6 +145,7 @@ impl Cmd {
             Self::Back => tr("Tillbaka", "Back"),
             Self::Choose => tr("Markera", "Select"),
             Self::ChooseAll => tr("Markera alla", "Select all"),
+            Self::FindHere => tr("Sök i samtalet", "Search in the conversation"),
             Self::Find => tr("Sök", "Search"),
             Self::Palette => tr("Allt i ett fält", "Everything in one field"),
             Self::Agent => tr("AI-agenten", "The AI agent"),
@@ -215,7 +218,7 @@ impl Cmd {
             Self::Open | Self::NextTab => "go-next-symbolic",
             Self::Back => "go-previous-symbolic",
             Self::Choose | Self::ChooseAll => "object-select-symbolic",
-            Self::Find => "system-search-symbolic",
+            Self::Find | Self::FindHere => "system-search-symbolic",
             Self::Palette | Self::Keys => "input-keyboard-symbolic",
             Self::Agent | Self::Summary | Self::Replies | Self::Brief | Self::Waiting | Self::Tidy => "kuvert:agent",
             Self::Translate => "kuvert:translate",
@@ -258,7 +261,8 @@ impl Cmd {
             Self::Back => ("Esc", "u"),
             Self::Choose => ("", "x"),
             Self::ChooseAll => ("Ctrl+A", ""),
-            Self::Find => ("Ctrl+F", "/"),
+            Self::Find => ("Ctrl+L", "/"),
+            Self::FindHere => ("Ctrl+F", ""),
             Self::Palette => ("Ctrl+K", ""),
             Self::Agent => ("Ctrl+J", ""),
             Self::Sync => ("F5", ""),
@@ -314,7 +318,8 @@ impl Cmd {
             ("v", true) => Self::MoveTo,
             ("z", false) => Self::Undo,
             ("a", false) => Self::ChooseAll,
-            ("f", false) => Self::Find,
+            ("l", false) => Self::Find,
+            ("f", false) => Self::FindHere,
             ("k", false) => Self::Palette,
             ("j", false) => Self::Agent,
             // "=" is where "+" is on many keyboards
