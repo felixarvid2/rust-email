@@ -3,6 +3,8 @@
 //! forms, styles and frames have nothing to run in, and nothing is fetched
 //! from the network unless the user asks for the pictures.
 
+mod letter;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -933,7 +935,9 @@ impl Layout {
         let Some(Block::Text { spans, kind: kind @ Kind::Text, .. }) = self.page.blocks.last_mut() else { return };
         let words: String = spans.iter().map(|s| s.text.as_str()).collect();
         let Some((mark, _)) = words.split_once(char::is_whitespace).filter(|(_, rest)| !rest.trim().is_empty()) else { return };
-        let number = mark.len() < 6 && mark.ends_with(['.', ')']) && mark[..mark.len() - 1].chars().all(char::is_alphanumeric);
+        // "12.", "a)" and "iv."
+        let sign = mark.strip_suffix(['.', ')']).filter(|s| s.len() < 4 && !s.is_empty());
+        let number = sign.is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()) || s.len() == 1 || s.bytes().all(|b| b"ivx".contains(&b)));
         if mark.chars().count() != 1 && !number || spans[0].text.chars().next().is_some_and(char::is_whitespace) {
             return;
         }

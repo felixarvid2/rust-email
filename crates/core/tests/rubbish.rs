@@ -225,6 +225,9 @@ fn any_layout() {
             }
         }
         assert!(!p.words(true, true).contains("\n\n\n"), "{i}: {s}");
+        let again = html::from_html(&p.for_letter(|_| None).unwrap()).words(false, true);
+        let tight = |s: &str| s.replace('>', "").split_whitespace().collect::<String>();
+        assert_eq!(tight(&again), tight(&p.words(false, true)), "{i}: {s}");
         let paper = html::printed("x", &[html::Sheet { page: p, quoted: true, ..Default::default() }]);
         for t in ["span", "div", "p", "b", "blockquote"] {
             let (open, close) = (

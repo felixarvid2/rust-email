@@ -453,26 +453,43 @@ impl App {
         let (head, account, own) = (l.m.head.clone(), l.m.account, self.own());
         // What is marked in it is what the answer is about
         let marked = l.marked().filter(|_| kind != Kind::Forward);
-        let mut d = Draft::answer(kind, &head, &marked.unwrap_or_else(|| r.body.page.words(false, true)), &own);
+        let page = r.body.page.clone();
+        // In an answer the pictures are only in the way
+        let html = if kind == Kind::Forward || marked.is_some() { None } else { page.for_letter(|_| None) };
+        let mut d = Draft::answer(kind, &head, &marked.unwrap_or_else(|| page.words(false, true)), &own);
+        d.quote_html = html.unwrap_or_default();
         d.body = self.signature(account);
         // From the address that it was sent to
         d.from = self.account_of(account).map(|a| a.reached(&head)).unwrap_or_default();
         // Also those that stood in the text, as that is written anew
         let all = r.body.attachments.clone();
-        let Some(post) = self.post.clone().filter(|_| kind == Kind::Forward && !all.is_empty()) else {
+        if kind != Kind::Forward {
             return self.edit(account, d, None);
-        };
+        }
+        let (Some(post), pictures) = (self.post.clone(), r.body.pictures.clone()) else { return Task::none() };
         // The files go along, by way of a place that only the user can read
         blocking(
             move || {
                 let raw = post.store.body(id).ok().flatten().unwrap_or_default();
                 d.source = post.store.name_of(id).unwrap_or_default();
+                let mut seen: Vec<(String, usize)> = vec![];
                 for a in all {
-                    if let Some(p) = kuvert_core::message::attachment(&raw, a.index).and_then(|b| files::temporary(&a.name, &b).ok()) {
-                        d.carried.push((p.clone(), id, a.index));
-                        d.files.push(p);
+                    let Some(b) = kuvert_core::message::attachment(&raw, a.index) else { continue };
+                    let Ok(p) = files::temporary(&a.name, &b) else { continue };
+                    if a.inline
+                        && let Some((name, _)) = pictures.iter().find(|(n, x)| *x == b && !seen.iter().any(|s| s.0 == *n))
+                    {
+                        seen.push((name.clone(), a.index));
                     }
+                    d.carried.push((p.clone(), id, a.index));
+                    d.files.push(p);
                 }
+                let place = |s: &Source| match s {
+                    Source::Cid(c) => seen.iter().find(|s| s.0 == *c).map(|s| format!("cid:{}", compose::picture(s.1))),
+                    Source::Remote(u) => Some(u.clone()),
+                    Source::Data(_) => None,
+                };
+                d.quote_html = page.for_letter(place).unwrap_or_default();
                 (d, account)
             },
             |(d, a)| say(WriteMessage::Ready(Box::new(d), a)),
@@ -881,6 +898,7 @@ impl App {
             }
             WriteMessage::NoQuote => {
                 w.draft.quote.clear();
+                w.draft.quote_html.clear();
                 w.draft.quote_head.clear();
                 self.changed()
             }

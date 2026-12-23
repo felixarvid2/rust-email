@@ -581,6 +581,7 @@ impl Store {
         if let Some(d) = path.parent() {
             crate::config::private_dir(d).map_err(|e| e.to_string())?;
         }
+        mend::settle(path)?;
         let opened = if !path.exists() || Self::fits(path, key) {
             let s = if mend::is_marked(path) { None } else { Some(Self::connect(path, key)) };
             match s {
@@ -596,6 +597,7 @@ impl Store {
                 p.push(end);
                 let _ = std::fs::remove_file(p);
             }
+            mend::clear_mark(path);
             (Self::connect(path, key)?, Opened::Locked)
         };
         mend::watch(path);
@@ -604,6 +606,8 @@ impl Store {
 
     fn unlock(path: &Path, key: &str) -> rusqlite::Result<Connection> {
         let c = Connection::open(path)?;
+        // The program that was there before may not be quite done with it
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
         // 64 hexadecimal digits: the key itself, not a password to make one from
         debug_assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
         c.execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))?;
@@ -710,7 +714,10 @@ impl Store {
             params![provider.word(), email, name],
         )
         .map_err(e)?;
-        Ok(c.last_insert_rowid())
+        let id = c.last_insert_rowid();
+        // Those that were saved when the account was not
+        c.execute("UPDATE drafts SET account = ?1 WHERE account NOT IN (SELECT id FROM accounts)", [id]).map_err(e)?;
+        Ok(id)
     }
 
     pub fn change_account(&self, a: &Account) -> R<()> {
@@ -733,6 +740,9 @@ impl Store {
         t.execute("DELETE FROM senders WHERE NOT EXISTS(SELECT 1 FROM accounts) OR (written = 0 AND blocked = 0 AND dear = 0 AND only_last = 0 AND email NOT IN (SELECT from_email FROM messages))", [])
             .map_err(e)?;
         t.commit().map_err(e)?;
+        if let Some(p) = c.path() {
+            mend::forget(Path::new(p));
+        }
         c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;").map_err(e)
     }
 
@@ -3123,6 +3133,120 @@ mod tests {
             s.save_group("Nya", &[]).ok();
         }
         assert!(mended > 0);
+    }
+
+    /// As when `mended_when_it_is_damaged`, with an account, a draft, what
+    /// waits to be sent and a group; and the first page of each table.
+    fn to_damage(p: &Path, key: &str) -> std::collections::HashMap<String, usize> {
+        let (s, _) = Store::open(p, key).unwrap();
+        let a = s.add_account(Provider::Google, "jag@exempel.se", "Jag").unwrap();
+        s.save_draft(None, a, &Draft { body: "Mitt utkast".into(), ..Draft::default() }).unwrap();
+        let waits = Draft { to: "bo@b.se".into(), body: "skickas".into(), ..Draft::default() };
+        s.send(a, &waits, &waits.build(&Address::new("", "jag@exempel.se")).unwrap(), when::now() + 99_999).unwrap();
+        s.save_group("Familjen", &[Address::new("Bo", "bo@b.se")]).unwrap();
+        s.c().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let c = s.c();
+        let mut q = c.prepare("SELECT name, rootpage FROM sqlite_master WHERE type = 'table' AND rootpage > 0").unwrap();
+        let v = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize))).unwrap();
+        v.map(Result::unwrap).collect()
+    }
+
+    fn damage(p: &Path, page: usize) {
+        let mut b = std::fs::read(p).unwrap();
+        b[(page - 1) * 4096 + 100..(page - 1) * 4096 + 120].fill(0x55);
+        std::fs::write(p, b).unwrap();
+        std::fs::write(p.with_extension("damaged-mark"), "").unwrap();
+    }
+
+    fn has(s: &Store) -> [i64; 4] {
+        ["accounts", "drafts", "outbox", "groups"]
+            .map(|t| s.c().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap())
+    }
+
+    fn beside(d: &Path) -> Vec<String> {
+        let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn only_what_is_damaged_is_lost() {
+        let key = "ab".repeat(32);
+        for table in ["accounts", "folders", "senders", "searches", "numbers", "drafts", "outbox", "groups", "bodies", "messages", "ops"] {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("mail.db");
+            let page = to_damage(&p, &key)[table];
+            damage(&p, page);
+            // It has not been used for long, and is kept from now on
+            let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(long_ago).unwrap();
+            let (s, how) = Store::open(&p, &key).unwrap();
+            let want = match table {
+                // What waits is a draft, until there is an account
+                "accounts" => [0, 2, 0, 1],
+                "drafts" => [1, 0, 1, 1],
+                "outbox" => [1, 1, 0, 1],
+                "groups" => [1, 1, 1, 0],
+                _ => [1, 1, 1, 1],
+            };
+            assert_eq!((how, has(&s)), (Opened::Mended, want), "{table}");
+            let left = beside(d.path());
+            let kept = ["accounts", "folders", "senders", "searches", "numbers", "drafts", "outbox", "groups", "bodies"].contains(&table);
+            assert_eq!(left.iter().filter(|f| f.starts_with("mail.damaged-")).count(), usize::from(kept), "{table}: {left:?}");
+            if table == "accounts" {
+                let a = s.add_account(Provider::Google, "jag@exempel.se", "Jag").unwrap();
+                assert_eq!(s.drafts().unwrap().len(), 2);
+                s.remove_account(a).unwrap();
+                assert!(!beside(d.path()).iter().any(|f| f.starts_with("mail.damaged")), "gone with the account");
+            }
+        }
+    }
+
+    #[test]
+    fn mended_whenever_it_is_stopped() {
+        let key = "ab".repeat(32);
+        // How far it had come: the old one is moved; also what belongs to it;
+        // and the new one has taken its place
+        for step in 1..=3 {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("mail.db");
+            to_damage(&p, &key);
+            std::fs::copy(&p, p.with_extension("mended")).unwrap();
+            let old = p.with_extension(format!("damaged-{}", when::now()));
+            std::fs::rename(&p, &old).unwrap();
+            std::fs::write(p.with_extension("damaged-mark"), "").unwrap();
+            std::fs::write(d.path().join(if step == 1 { "mail.db-wal".into() } else { beside(d.path())[0].clone() + "-wal" }), "gammalt")
+                .unwrap();
+            if step == 3 {
+                std::fs::rename(p.with_extension("mended"), &p).unwrap();
+            }
+            for _ in 0..2 {
+                let (s, _) = Store::open(&p, &key).unwrap();
+                assert_eq!(has(&s), [1, 1, 1, 1], "{step}");
+            }
+            assert!(old.exists() && !p.with_extension("mended").exists() && !p.with_extension("damaged-mark").exists(), "{step}");
+        }
+        // Another program that has the file is waited for, and then said
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("mail.db");
+        to_damage(&p, &key);
+        std::fs::write(p.with_extension("damaged-mark"), "").unwrap();
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA key = \"x'{key}'\"; PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; CREATE TABLE zz(a); COMMIT;"
+        ))
+        .unwrap();
+        assert!(Store::open(&p, &key).is_err());
+        assert!(!beside(d.path()).iter().any(|f| f.starts_with("mail.damaged-1")));
+        drop(c);
+        assert_eq!(has(&Store::open(&p, &key).unwrap().0), [1, 1, 1, 1]);
+        // Only the last few are kept
+        for n in 1..6 {
+            std::fs::write(p.with_extension(format!("damaged-{}", when::now() + n)), "").unwrap();
+        }
+        std::fs::write(p.with_extension("damaged-5"), "").unwrap();
+        drop(Store::open(&p, &key).unwrap());
+        assert_eq!(beside(d.path()).iter().filter(|f| f.starts_with("mail.damaged-")).count(), 3);
     }
 
     #[test]

@@ -52,6 +52,9 @@ pub struct Draft {
     /// Who wrote what is answered, and when.
     pub quote_head: String,
     pub quote: String,
+    /// The same with its tables, links and pictures, for those that can show
+    /// it. The pictures are among the files.
+    pub quote_html: String,
     pub files: Vec<PathBuf>,
     /// The message that is answered: its id, and those before it.
     pub answers: String,
@@ -348,7 +351,8 @@ impl Draft {
             words = words.singlepart(SinglePart::builder().header(kind).body(self.calendar.clone()));
         }
         let mut size = 0;
-        let mut attached = vec![];
+        let (mut attached, mut within) = (vec![], vec![]);
+        let seen = self.seen();
         for p in &self.files {
             let shown = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let explain = |e: std::io::Error| format!("{shown}: {e}");
@@ -366,6 +370,11 @@ impl Draft {
                 });
             }
             let data = std::fs::read(p).map_err(explain)?;
+            if let Some((name, _)) = seen.iter().find(|(_, s)| *s == p) {
+                let kind = ContentType::parse(files::mime(&shown)).map_err(|e| e.to_string())?;
+                within.push(Attachment::new_inline_with_name(name.clone(), files::safe_name(&shown)).body(data, kind));
+                continue;
+            }
             // A message in a message may only be sent as it is
             let whole = |l: &[u8]| l.len() < 990 && l.ends_with(b"\r\n") && !l[..l.len() - 2].iter().any(|b| b"\r\0".contains(b));
             let plain = || data.is_ascii() && data.split_inclusive(|b| *b == b'\n').all(whole);
@@ -377,12 +386,21 @@ impl Draft {
                 a.body(data, ContentType::parse(files::mime(&shown)).map_err(|e| e.to_string())?)
             });
         }
+        if !within.is_empty() {
+            words = within.into_iter().fold(MultiPart::related().multipart(words), MultiPart::singlepart);
+        }
         let message = if attached.is_empty() {
             m.multipart(words)
         } else {
             m.multipart(attached.into_iter().fold(MultiPart::mixed().multipart(words), MultiPart::singlepart))
         };
         Ok(Built { raw: message.map_err(|e| e.to_string())?.formatted(), message_id, recipients })
+    }
+
+    /// The file that a picture in what is sent on is in, as long as it is there.
+    fn seen(&self) -> Vec<(String, &PathBuf)> {
+        let all = self.carried.iter().filter(|(p, ..)| self.files.contains(p));
+        all.map(|(p, _, i)| (picture(*i), p)).filter(|(name, _)| self.quote_html.contains(&format!("\"cid:{name}\""))).collect()
     }
 
     fn plain(&self) -> String {
@@ -420,11 +438,24 @@ impl Draft {
             } else {
                 "margin:8px 0 0;border-left:2px solid #c0c0c0;padding-left:12px;color:#555"
             };
-            s.push_str(&format!("<blockquote class=\"gmail_quote\" style=\"{style}\">{}</blockquote></div>", lines(&self.quote)));
+            static PICTURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<img src="cid:([^"]*)"[^>]*>"#).expect("a rule"));
+            let there = self.seen();
+            // Without those that the user has taken away
+            let seen = |c: &regex::Captures| if there.iter().any(|(n, _)| *n == c[1]) { c[0].to_string() } else { String::new() };
+            let quote =
+                if self.quote_html.is_empty() { lines(&self.quote) } else { PICTURE.replace_all(&self.quote_html, seen).into_owned() };
+            // What is sent on is as it was, and not somebody's quote
+            let what = if self.kind == Kind::Forward { "div" } else { "blockquote" };
+            s.push_str(&format!("<{what} class=\"gmail_quote\" style=\"{style}\">{quote}</{what}></div>"));
         }
         s.push_str("</body></html>");
         s
     }
+}
+
+/// What a picture that is sent on is called within the message.
+pub fn picture(index: usize) -> String {
+    format!("p{index}@kuvert")
 }
 
 pub fn envelope(from: &str, to: &[String]) -> Result<lettre::address::Envelope, String> {
@@ -697,6 +728,35 @@ mod tests {
         assert_eq!((d.to.as_str(), d.subject.as_str(), d.cc.as_str()), ("svar@b.se", "SV: Möte", ""));
         let d = Draft::answer(Kind::Forward, &h, "text", &own);
         assert!(d.to.is_empty() && d.subject == "Fwd: SV: Möte" && d.quote_head.contains("anna@b.se") && d.answers.is_empty());
+    }
+
+    #[test]
+    fn sent_on_with_its_tables_and_pictures() {
+        let dir = std::env::temp_dir().join(format!("kuvert-on-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [hus, pdf] = ["hus.png", "avtal.pdf"].map(|n| dir.join(n));
+        std::fs::write(&hus, b"\x89PNG").unwrap();
+        std::fs::write(&pdf, "x").unwrap();
+        let page = html::from_html(
+            "<table><tr><td>Kaffe</td><td>45 kr</td></tr></table><p><a href='https://a.example/x'>Mer</a></p><img src='cid:q'>",
+        );
+        let mut d = Draft::answer(Kind::Forward, &head(), &page.words(false, true), &[]);
+        (d.to, d.body) = ("bo@b.se".into(), "Se här".into());
+        d.quote_html = page.for_letter(|_| Some(format!("cid:{}", picture(3)))).unwrap();
+        d.files = vec![pdf.clone(), hus.clone()];
+        d.carried = vec![(hus, 7, 3), (pdf, 7, 1)];
+        let got = |d: &Draft| message::body(&d.build(&me()).unwrap().raw);
+        let b = got(&d);
+        assert_eq!(b.pictures, [("p3@kuvert".to_string(), b"\x89PNG".to_vec())]);
+        let files: Vec<_> = b.attachments.iter().map(|a| (a.name.as_str(), a.inline)).collect();
+        assert_eq!(files, [("hus.png", true), ("avtal.pdf", false)]);
+        assert!(b.page.links().iter().any(|l| l.0 == "https://a.example/x"));
+        assert!(b.page.blocks.iter().any(|b| matches!(b, html::Block::Text { kind: html::Kind::Row(_), quote: 0, .. })), "{:?}", b.page);
+        // A picture that is taken away is in neither place
+        d.files.pop();
+        let b = got(&d);
+        assert!(b.pictures.is_empty() && b.attachments.len() == 1 && !d.html().contains("<img"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -994,8 +994,8 @@ impl App {
                         "The mail on disk could not be read with the key in the keyring. It has been put aside and is fetched again.",
                     ),
                     Opened::Mended => tr(
-                        "Mejlen på disken var skadade och hämtas på nytt. Konton, utkast, mallar och grupper är kvar så långt de gick att läsa. Det du har snoozat ligger i inkorgen igen.",
-                        "The mail on disk was damaged and is fetched again. Accounts, drafts, templates and groups are kept as far as they could be read. What you snoozed is in the inbox again.",
+                        "Mejlen på disken var skadade och hämtas på nytt. Konton, utkast, mallar och grupper är kvar så långt de gick att läsa. Det du har snoozat ligger i inkorgen igen, och tystade samtal hörs igen. Flyttar som inte hade nått servern får göras om.",
+                        "The mail on disk was damaged and is fetched again. Accounts, drafts, templates and groups are kept as far as they could be read. What you snoozed is in the inbox again, and muted conversations are heard again. Moves that had not reached the server have to be made again.",
                     ),
                 };
                 Task::batch([t, self.toast(words.into(), None, 30)])
