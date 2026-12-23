@@ -205,7 +205,9 @@ impl Draft {
         let mut refs = h.refs;
         let answers = refs.pop().unwrap_or_default();
         let [to, cc, bcc] = crate::message::addressed(raw);
-        let (words, escaped) = written(&body.page, body.has_html);
+        let mut page = body.page;
+        let (quote_head, quoted) = take_quote(&mut page).unwrap_or_default();
+        let (words, escaped) = written(&page, body.has_html);
         Ok(Self {
             kind: if answers.is_empty() { Kind::New } else { Kind::Reply },
             to,
@@ -214,6 +216,9 @@ impl Draft {
             subject: h.subject,
             body: words,
             escaped,
+            quote_head,
+            quote: quoted.words(false, true),
+            quote_html: if body.has_html { quoted.for_letter(|_| None).unwrap_or_default() } else { String::new() },
             answers,
             refs,
             copy: copy.into(),
@@ -470,6 +475,23 @@ pub fn envelope(from: &str, to: &[String]) -> Result<lettre::address::Envelope, 
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// What is answered, if it is all that stands last: it is not written on, and
+/// keeps its tables and links. First who wrote it.
+fn take_quote(p: &mut html::Page) -> Option<(String, html::Page)> {
+    let from = p.quoted?;
+    let mut rest = p.blocks.get(from + 1..).filter(|r| !r.is_empty())?.to_vec();
+    for b in &mut rest {
+        if let html::Block::Text { quote, .. } = b {
+            *quote = quote.checked_sub(1)?;
+        }
+    }
+    let head = html::Page { blocks: vec![p.blocks[from].clone()], ..html::Page::default() };
+    let html::Block::Text { quote: 0, kind: html::Kind::Text, .. } = head.blocks[0] else { return None };
+    p.blocks.truncate(from);
+    p.quoted = None;
+    Some((head.words(false, true), html::Page { blocks: rest, ..html::Page::default() }))
 }
 
 /// The words of a page to write on, and whether some are escaped: with no
@@ -859,6 +881,27 @@ mod tests {
             }
             assert_eq!(sent.contains("href=\"https://a.se/x\""), page.contains("href"), "{sent}");
         }
+        // What is answered is not among what is written, and stays as it is
+        let old =
+            "<table><tr><td>Kaffe</td><td>45 kr</td></tr></table><p><a href='https://a.se/x'>Mer</a></p><hr><blockquote>Förr</blockquote>";
+        let answer = format!(
+            "<div>Hej <b>du</b></div><br><div class=gmail_quote><div class=gmail_attr>Den 1 jan skrev Eva &lt;eva@b.se&gt;:<br></div><blockquote class=gmail_quote style='margin:0'>{old}</blockquote></div>"
+        );
+        let raw = |h: &str| format!("Subject: Re: x\r\nIn-Reply-To: <1@b.se>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{h}");
+        let d = Draft::from_server(raw(&answer).as_bytes(), "x").unwrap();
+        assert_eq!((d.body.as_str(), d.quote_head.as_str(), d.kind), ("Hej **du**", "Den 1 jan skrev Eva <eva@b.se>:", Kind::Reply));
+        assert!(
+            d.quote.starts_with("Kaffe  ·  45 kr") && d.quote_html.contains("<table") && d.quote_html.contains("https://a.se/x"),
+            "{d:?}"
+        );
+        // And again, from what is sent
+        let e = Draft::from_server(raw(&d.html()).as_bytes(), "x").unwrap();
+        assert_eq!((&e.body, &e.quote_head, &e.quote), (&d.body, &d.quote_head, &d.quote));
+        let d = Draft::from_server("Subject: Re: x\r\n\r\nHej\r\n\r\nOn 1 Jan Eva wrote:\r\n> Ett\r\n> två\r\n".as_bytes(), "x").unwrap();
+        assert!(d.body == "Hej" && d.quote == "Ett\ntvå" && d.quote_html.is_empty() && d.plain().ends_with("> Ett\n> två\n"), "{d:?}");
+        // Written after it, or between: all of it is written on
+        let d = Draft::from_server(raw(&format!("{answer}<p>Efteråt</p>")).as_bytes(), "x").unwrap();
+        assert!(d.quote.is_empty() && d.body.contains("Efteråt") && d.body.contains("Kaffe"), "{d:?}");
         // The links stay, also when it does not come out quite the same
         let nested = "<ol><li>ett<ol><li><a href=\"https://a.se/x\">två</a></li></ol></li><li>tre</li></ol>";
         let d = Draft::from_server(format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{nested}").as_bytes(), "x").unwrap();
