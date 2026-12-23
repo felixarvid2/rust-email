@@ -465,10 +465,86 @@ fn markdown(s: &str, escaped: bool) -> String {
     if escaped { out } else { out.replace(SLASH, "\\") }
 }
 
+/// How a letter in what is written will look: bits, for each byte of a line.
+pub mod shape {
+    pub const BOLD: u8 = 1;
+    pub const ITALIC: u8 = 2;
+    pub const LINK: u8 = 4;
+    /// A sign that says how to write the others, and is not seen itself.
+    pub const SIGN: u8 = 8;
+    pub const WRONG: u8 = 16;
+}
+
+pub fn shapes(line: &str, escaped: bool) -> Vec<u8> {
+    let mut v = vec![0; line.len()];
+    if !line.contains(['*', '_', '#', '[', '~']) {
+        return v;
+    }
+    // As in markdown() above, but each letter stays where it is
+    let plain = if escaped { line.to_string() } else { line.replace('\\', "\u{1}") };
+    let mut set = |r: std::ops::Range<usize>, bit: u8| v[r].iter_mut().for_each(|b| *b |= bit);
+    for (e, r) in Parser::new_ext(&plain, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
+        let Event::Start(tag) = e else { continue };
+        let (bit, first, last) = match tag {
+            Tag::Strong => (shape::BOLD, 2, 2),
+            Tag::Emphasis => (shape::ITALIC, 1, 1),
+            Tag::Strikethrough => {
+                (0, if plain[r.clone()].starts_with("~~") { 2 } else { 1 }, if plain[r.clone()].ends_with("~~") { 2 } else { 1 })
+            }
+            Tag::Heading { .. } => {
+                let signs = plain[r.clone()].bytes().take_while(|b| *b == b'#').count();
+                (shape::BOLD, signs, 0)
+            }
+            Tag::Link { ref dest_url, .. } if links::allowed(dest_url).is_some() => {
+                let Some(end) = plain[r.clone()].rfind("](") else { continue };
+                (shape::LINK, 1, r.len() - end)
+            }
+            _ => continue,
+        };
+        if first + last > r.len() {
+            continue;
+        }
+        set(r.start + first..r.end - last, bit);
+        set(r.start..r.start + first, shape::SIGN);
+        set(r.end - last..r.end, shape::SIGN);
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::message;
+
+    /// Each letter as what it is: b, i, l, s for a sign, and . for the rest.
+    fn shaped(line: &str) -> String {
+        let letter = |b: u8| match b {
+            0 => '.',
+            _ if b & shape::SIGN != 0 => 's',
+            _ if b & shape::LINK != 0 => 'l',
+            3 => 'x',
+            shape::BOLD => 'b',
+            shape::ITALIC => 'i',
+            _ => '?',
+        };
+        shapes(line, false).into_iter().map(letter).collect()
+    }
+
+    #[test]
+    fn how_letters_look() {
+        assert_eq!(shaped("a **bc** d"), "..ssbbss..");
+        assert_eq!(shaped("*a **b** c*"), "siissxssiis");
+        assert_eq!(shaped("- _a_ 2*3*4"), "..sis..sis.");
+        assert_eq!(shaped("# Ett"), "sbbbb");
+        assert_eq!(shaped("[a](https://b.se)"), "sl".to_string() + &"s".repeat(15));
+        assert_eq!(shaped("[a](javascript:b)"), ".".repeat(17));
+        // A backslash is only that
+        assert_eq!(shaped("a\\*b* * c"), "..sis....");
+        for s in ["å*ö*", "**", "****", "*", "[](", "[](http://a)", "~a~~", "~~å~~", "#", "**å", "\\", "* * *"] {
+            assert_eq!(shapes(s, false).len(), s.len());
+            shapes(s, true);
+        }
+    }
 
     fn me() -> Address {
         Address::new("Felix Öberg", "jag@exempel.se")

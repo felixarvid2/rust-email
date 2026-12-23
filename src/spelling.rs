@@ -1,5 +1,6 @@
-//! The words that are spelled wrong in what is written: they are shown in
-//! another colour, and the one that is pressed can be put right.
+//! What is written looks as it will be read: bold is bold. And the words that
+//! are spelled wrong are shown in another colour, and the one that is pressed
+//! can be put right.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -13,8 +14,9 @@ use cosmic::iced::advanced::{Layout, Renderer as _, layout, mouse, renderer};
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::text_editor::{Cursor, Position};
-use cosmic::iced::{Length, Rectangle, Size};
+use cosmic::iced::{Font, Length, Rectangle, Size, font};
 use cosmic::widget::{container, row, text_editor};
+use kuvert_core::compose::{self, shape};
 use kuvert_core::spell::{self, Speller};
 use kuvert_core::{sv, tr};
 
@@ -58,13 +60,18 @@ pub struct Spelling {
 pub struct Rules {
     speller: Option<Arc<Speller>>,
     also: Arc<HashSet<String>>,
+    /// A backslash is a sign too.
+    escaped: bool,
     /// Where something is being written.
     not_at: Option<(usize, usize)>,
 }
 
 impl PartialEq for Rules {
     fn eq(&self, o: &Self) -> bool {
-        self.speller.is_some() == o.speller.is_some() && Arc::ptr_eq(&self.also, &o.also) && self.not_at == o.not_at
+        self.speller.is_some() == o.speller.is_some()
+            && Arc::ptr_eq(&self.also, &o.also)
+            && self.escaped == o.escaped
+            && self.not_at == o.not_at
     }
 }
 
@@ -76,8 +83,9 @@ pub struct Marker {
 
 impl Highlighter for Marker {
     type Settings = Rules;
-    type Highlight = ();
-    type Iterator<'a> = std::vec::IntoIter<(Range<usize>, ())>;
+    /// Of compose::shape.
+    type Highlight = u8;
+    type Iterator<'a> = std::vec::IntoIter<(Range<usize>, u8)>;
 
     fn new(rules: &Rules) -> Self {
         Self { rules: rules.clone(), line: 0 }
@@ -95,12 +103,21 @@ impl Highlighter for Marker {
     fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
         let n = self.line;
         self.line += 1;
-        let Some(s) = &self.rules.speller else { return vec![].into_iter() };
-        let mut v = s.wrong(line, &self.rules.also);
-        if let Some((_, at)) = self.rules.not_at.filter(|p| p.0 == n) {
-            v.retain(|w| w.end != at);
+        let mut shapes = compose::shapes(line, self.rules.escaped);
+        let wrong = self.rules.speller.as_ref().map(|s| s.wrong(line, &self.rules.also)).unwrap_or_default();
+        let here = self.rules.not_at.filter(|p| p.0 == n).map(|p| p.1);
+        for w in wrong.into_iter().filter(|w| Some(w.end) != here) {
+            shapes[w].iter_mut().for_each(|b| *b |= shape::WRONG);
         }
-        v.into_iter().map(|w| (w, ())).collect::<Vec<_>>().into_iter()
+        let mut v = vec![];
+        let mut at = 0;
+        for run in shapes.chunk_by(|a, b| a == b) {
+            if run[0] != 0 {
+                v.push((at..at + run.len(), run[0]));
+            }
+            at += run.len();
+        }
+        v.into_iter()
     }
 
     fn current_line(&self) -> usize {
@@ -111,7 +128,12 @@ impl Highlighter for Marker {
 impl Writing {
     pub fn rules(&self, speller: Option<&Arc<Speller>>) -> Rules {
         let p = self.body.cursor().position;
-        Rules { speller: speller.cloned(), also: self.spelling.also.clone(), not_at: self.spelling.typing.then_some((p.line, p.column)) }
+        Rules {
+            speller: speller.cloned(),
+            also: self.spelling.also.clone(),
+            escaped: self.draft.escaped,
+            not_at: self.spelling.typing.then_some((p.line, p.column)),
+        }
     }
 }
 
@@ -241,6 +263,24 @@ pub fn strip(look: Look, w: &Writing) -> Element<'_, Message> {
     container(r).padding([0, 18]).height(36).into()
 }
 
+fn format(s: u8) -> Format<Font> {
+    let look = Look::now();
+    let color = match s {
+        _ if s & shape::SIGN != 0 => Some(look.faint),
+        _ if s & shape::WRONG != 0 => Some(look.danger),
+        _ if s & shape::LINK != 0 => Some(look.accent_text),
+        _ => None,
+    };
+    let mut f = cosmic::font::default();
+    if s & shape::BOLD != 0 {
+        f.weight = font::Weight::Semibold;
+    }
+    if s & shape::ITALIC != 0 {
+        f.style = font::Style::Italic;
+    }
+    Format { color, font: Some(f) }
+}
+
 /// Marks the wrong words in what an editor shows. The editor of libcosmic has
 /// the menu that is wanted, but takes no highlighter; the one below it does.
 /// So this is that one, with the same content and size: it colours the words
@@ -258,7 +298,7 @@ pub fn marked<'a>(
         .size(size)
         .height(Length::Fill)
         .padding(padding)
-        .highlight_with::<Marker>(rules, |(), _| Format { color: Some(Look::now().danger), font: None });
+        .highlight_with::<Marker>(rules, |shape, _| format(*shape));
     cosmic::iced::widget::stack![Element::new(Marks(below.into())), editor].into()
 }
 
