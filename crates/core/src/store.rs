@@ -322,6 +322,8 @@ pub struct Subscription {
     /// In the last half year, and those of them that nobody has read.
     pub count: i64,
     pub unread: i64,
+    /// When one comes, those before it go to the trash.
+    pub only_last: bool,
 }
 
 /// What a message that was sent is called afterwards.
@@ -437,6 +439,7 @@ ALTER TABLE drafts ADD COLUMN due INTEGER;
 ALTER TABLE drafts ADD COLUMN trying TEXT NOT NULL DEFAULT '';
 ALTER TABLE drafts ADD COLUMN there INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE senders ADD COLUMN dear INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE senders ADD COLUMN only_last INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL UNIQUE);
 CREATE TABLE attachments(hash TEXT NOT NULL, place INTEGER NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(hash, place)) WITHOUT ROWID;
 CREATE TABLE unnamed AS SELECT DISTINCT hash FROM messages WHERE files = 1 AND worded = 1;
@@ -656,7 +659,7 @@ impl Store {
         t.execute("DELETE FROM accounts WHERE id = ?1", [id]).map_err(e)?;
         t.execute(ORPHANS, []).map_err(e)?;
         // Those that only this account knew
-        t.execute("DELETE FROM senders WHERE NOT EXISTS(SELECT 1 FROM accounts) OR (written = 0 AND blocked = 0 AND dear = 0 AND email NOT IN (SELECT from_email FROM messages))", [])
+        t.execute("DELETE FROM senders WHERE NOT EXISTS(SELECT 1 FROM accounts) OR (written = 0 AND blocked = 0 AND dear = 0 AND only_last = 0 AND email NOT IN (SELECT from_email FROM messages))", [])
             .map_err(e)?;
         t.commit().map_err(e)?;
         c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;").map_err(e)
@@ -778,7 +781,7 @@ impl Store {
             t.query_row("SELECT account, role FROM folders WHERE id = ?1", [folder], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
         let role = Role::from_number(role);
         let mut new = vec![];
-        let (mut away, mut sorted) = (vec![], vec![]);
+        let (mut away, mut sorted, mut last) = (vec![], vec![], HashSet::new());
         for a in all.iter().filter(|a| !leaving.contains(&a.uid)) {
             // The first lines have the server's own marks in them, so nobody
             // can make another message that is taken for this one
@@ -893,6 +896,12 @@ impl Store {
                     sorted.push((id, to));
                 } else if is("SELECT 1 FROM muted WHERE account = ?1 AND thread = ?2", &[&account, &thread])? {
                     away.push((id, Role::Archive));
+                } else if first
+                    && head.category == Category::News
+                    && head.auth != message::Auth::Fail
+                    && is("SELECT 1 FROM senders WHERE email = ?1 AND only_last = 1", &[&head.from.email])?
+                {
+                    last.insert(head.from.email.clone());
                 }
             }
             if first {
@@ -907,6 +916,10 @@ impl Store {
         for (id, to) in sorted {
             let _ = self.move_to_folder(&[id], to, 0);
             new.retain(|n| *n != id);
+        }
+        for email in last {
+            let gone = self.throw_older(account, &email, 0).unwrap_or_default();
+            new.retain(|n| !gone.iter().any(|(_, op)| matches!(op, Op::Move { message, .. } if message == n)));
         }
         for (id, to) in away {
             // Without such a folder it stays, but is not told of
@@ -2092,11 +2105,42 @@ impl Store {
         let mut all = vec![];
         for [id, count, unread] in v {
             if let Some(newest) = self.message(id)?.filter(|m| m.head.unsubscribe.any()) {
-                all.push(Subscription { newest, count, unread });
+                let only_last = self.only_last(&newest.head.from.email)?;
+                all.push(Subscription { newest, count, unread, only_last });
             }
         }
         all.sort_by_key(|s| std::cmp::Reverse((s.unread, s.count, s.newest.head.date)));
         Ok(all)
+    }
+
+    fn only_last(&self, email: &str) -> R<bool> {
+        let sql = "SELECT 1 FROM senders WHERE email = ?1 AND only_last = 1";
+        self.r().query_row(sql, [email.to_lowercase()], |_| Ok(())).optional().map(|r| r.is_some()).map_err(e)
+    }
+
+    pub fn keep_only_last(&self, email: &str, on: bool) -> R<()> {
+        let sql = "INSERT INTO senders(email, only_last) VALUES(?1, ?2) ON CONFLICT(email) DO UPDATE SET only_last = excluded.only_last";
+        self.c().execute(sql, params![email.to_lowercase(), on]).map(|_| ()).map_err(e)
+    }
+
+    /// The newsletters from there in the inbox, except for the last, go to the
+    /// trash. One that somebody else has sent is not counted, and those with a
+    /// star are kept.
+    pub fn throw_older(&self, account: i64, email: &str, patience: i64) -> R<Vec<(i64, Op)>> {
+        let ids: Vec<i64> = {
+            let c = self.r();
+            let mut q = c
+                .prepare("SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder WHERE m.account = ?1 AND m.from_email = ?2 AND m.category = ?3 AND f.role = 0 ORDER BY m.date DESC, m.id DESC")
+                .map_err(e)?;
+            let v = q.query_map(params![account, email.to_lowercase(), Category::News.number()], |r| r.get(0));
+            v.map_err(e)?.collect::<Result<_, _>>().map_err(e)?
+        };
+        let mut old = vec![];
+        for id in ids {
+            old.extend(self.message(id)?.filter(|m| m.head.auth != message::Auth::Fail));
+        }
+        let old: Vec<i64> = old.iter().skip(1).filter(|m| !m.flags.starred).map(|m| m.id).collect();
+        if old.is_empty() { Ok(vec![]) } else { self.move_to(&old, Role::Trash, patience) }
     }
 
     /// The newsletters from there that `subscriptions` counted.
@@ -2711,6 +2755,40 @@ mod tests {
         assert_eq!(s.subscriptions().unwrap()[0].count, 1);
         s.undo(&undo).unwrap();
         assert_eq!((here(inb), here(all), here(trash)), (4, 4, 0));
+    }
+
+    #[test]
+    fn only_the_last_newsletter() {
+        let (s, a, [inb, .., trash]) = store();
+        let get = |uid: u32, more: &str| {
+            let list = "List-Unsubscribe: <https://b.se/x>\r\nList-ID: <x.b.se>\r\n";
+            let mut x = arrived(uid, "Rea <Rea@B.se>", &format!("nr {uid}"), &uid.to_string(), "", &format!("{list}{more}"));
+            x.header = String::from_utf8(x.header).unwrap().replace(" 2026 ", &format!(" {} ", 2000 + uid)).into_bytes();
+            x
+        };
+        let there = |f: i64| -> Vec<u32> {
+            let c = s.c();
+            let mut q = c.prepare("SELECT head FROM messages WHERE folder = ?1 ORDER BY date").unwrap();
+            let v = q.query_map([f], |r| r.get::<_, String>(0)).unwrap();
+            v.map(|h| h.unwrap().split("nr ").nth(1).unwrap().split('"').next().unwrap().parse().unwrap()).collect()
+        };
+        let ids = s.arrived(inb, &[get(1, ""), get(2, ""), get(3, "")]).unwrap();
+        s.mark(&ids[..1], true, true).unwrap();
+        s.keep_only_last("Rea@B.se", true).unwrap();
+        assert!(s.subscriptions().unwrap().iter().all(|x| x.only_last));
+        let undo = s.throw_older(a, "rea@b.se", 6).unwrap();
+        assert_eq!((there(inb), there(trash)), (vec![1, 3], vec![2]));
+        s.undo(&undo).unwrap();
+        assert_eq!(there(inb), [1, 2, 3]);
+        // One in its name does nothing, and an older one that comes late is
+        // not the last
+        s.arrived(inb, &[get(9, "Authentication-Results: mx.google.com; dmarc=fail header.from=b.se\r\n")]).unwrap();
+        assert_eq!(there(inb), [1, 2, 3, 9]);
+        s.arrived(inb, &[get(5, ""), get(4, "")]).unwrap();
+        assert_eq!((there(inb), there(trash)), (vec![1, 5, 9], vec![2, 3, 4]));
+        s.keep_only_last("rea@b.se", false).unwrap();
+        s.arrived(inb, &[get(6, "")]).unwrap();
+        assert_eq!(there(inb), [1, 5, 6, 9]);
     }
 
     #[test]

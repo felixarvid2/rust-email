@@ -28,6 +28,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Första mejlet från en ny avsändare märks ut | HEY | |
 | Avanmälan med ett tryck | Gmail, Apple Mail | |
 | Alla prenumerationer på ett ställe, de du läser minst först | Gmail, Outlook | |
+| Behåll bara det senaste brevet från en avsändare, så slängs de äldre av sig själva | Outlook | |
 | Sök med `från:anna har:bilaga -utkast större:5M i:skickat`, eller tryck på förslagen under fältet | Gmail | Ctrl+L |
 | Spara en sökning, så ligger den i sidofältet | Thunderbird, Apple Mail, Outlook | |
 | Sök i samtalet som är öppet, och gå från träff till träff | Gmail, Apple Mail | Ctrl+F |

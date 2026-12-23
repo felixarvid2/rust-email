@@ -104,6 +104,9 @@ pub enum DialogMessage {
     Leave(i64),
     HasLeft(i64, Result<(), String>),
     ThrowAll(i64),
+    /// Only the last one is kept from now on, or no more.
+    OnlyLast(i64),
+    Said(String),
     Thrown(i64, String, Result<Vec<(i64, store::Op)>, String>),
     /// The one that is shown is a favourite from now on, or no more.
     Dear(bool),
@@ -359,14 +362,17 @@ impl App {
                 }
                 self.handle(Message::Moved { words, result })
             }
+            DialogMessage::Said(s) => self.say(s),
             DialogMessage::Unblock(s) => {
                 let r = self.post.as_ref().map_or(Ok(()), |p| p.store.block(&s, false));
                 self.look_up();
                 r.map_or_else(|e| self.say(e), |()| Task::none())
             }
-            m @ (DialogMessage::Lists(_) | DialogMessage::Leave(_) | DialogMessage::HasLeft(..) | DialogMessage::ThrowAll(_)) => {
-                self.lists_update(m)
-            }
+            m @ (DialogMessage::Lists(_)
+            | DialogMessage::Leave(_)
+            | DialogMessage::HasLeft(..)
+            | DialogMessage::ThrowAll(_)
+            | DialogMessage::OnlyLast(_)) => self.lists_update(m),
             DialogMessage::DropTemplate(id) => {
                 let r = self.post.as_ref().map_or(Ok(()), |p| p.store.drop_template(id));
                 self.look_up();
@@ -395,7 +401,7 @@ impl App {
                 return Task::none();
             }
             DialogMessage::Lists(Err(e)) => return self.say(e),
-            DialogMessage::Leave(id) | DialogMessage::HasLeft(id, _) | DialogMessage::ThrowAll(id) => id,
+            DialogMessage::Leave(id) | DialogMessage::HasLeft(id, _) | DialogMessage::ThrowAll(id) | DialogMessage::OnlyLast(id) => id,
             _ => return Task::none(),
         };
         let Some(l) = all.iter_mut().flatten().find(|l| l.of.newest.id == id) else { return Task::none() };
@@ -417,6 +423,31 @@ impl App {
             DialogMessage::HasLeft(_, r) => {
                 (l.asked, l.left) = (false, r.is_ok());
                 r.map_or_else(|e| self.say(e), |()| Task::none())
+            }
+            DialogMessage::OnlyLast(_) => {
+                l.of.only_last = !l.of.only_last;
+                let (m, on) = (l.of.newest.clone(), l.of.only_last);
+                let Some(post) = self.post.clone() else { return Task::none() };
+                let from = m.head.from.short();
+                let words = match (on, sv()) {
+                    (true, true) => format!("Bara det senaste från {from} behålls"),
+                    (true, false) => format!("Only the last from {from} is kept"),
+                    (false, true) => format!("Alla mejl från {from} behålls"),
+                    (false, false) => format!("All mail from {from} is kept"),
+                };
+                blocking(
+                    move || {
+                        post.store.keep_only_last(&m.head.from.email, on)?;
+                        let r = if on { post.store.throw_older(m.account, &m.head.from.email, crate::app::PATIENCE) } else { Ok(vec![]) };
+                        post.work([m.account]);
+                        r
+                    },
+                    move |r| match r {
+                        // There was nothing to throw away
+                        Ok(v) if v.is_empty() => say(DialogMessage::Said(words)),
+                        result => Message::Moved { words, result },
+                    },
+                )
             }
             _ => {
                 let m = l.of.newest.clone();
@@ -549,11 +580,27 @@ impl App {
                 act(look, None, tr("Avanmäl", "Unsubscribe"), false, Some(say(DialogMessage::Leave(m.id))))
             };
             let bin = l.thrown.is_none().then(|| say(DialogMessage::ThrowAll(m.id)));
+            let last = icon_button(
+                look,
+                "kuvert:last",
+                if s.only_last {
+                    tr(
+                        "Bara det senaste behålls i inkorgen. Tryck för att behålla alla.",
+                        "Only the last is kept in the inbox. Press to keep all.",
+                    )
+                } else {
+                    tr("Behåll bara det senaste i inkorgen, nu och framöver", "Keep only the last in the inbox, now and from now on")
+                }
+                .into(),
+                s.only_last,
+                Some(say(DialogMessage::OnlyLast(m.id))),
+            );
             let throw = tr("Kasta alla från avsändaren", "Throw away all from the sender");
-            let r = row::with_capacity(4)
+            let r = row::with_capacity(5)
                 .push(art::face(look, &from.name, &from.email, 34.0))
                 .push(names)
                 .push(leave)
+                .push(last)
                 .push(icon_button(look, Cmd::Delete.icon(), throw.into(), false, bin))
                 .spacing(12)
                 .align_y(Vertical::Center);
