@@ -899,6 +899,7 @@ mod tests {
             thread,
             account: 1,
             messages: vec![],
+            hit: None,
             date,
             from: kuvert_core::address::Address::default(),
             people: String::new(),

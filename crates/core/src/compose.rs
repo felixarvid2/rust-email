@@ -487,11 +487,28 @@ fn take_quote(p: &mut html::Page) -> Option<(String, html::Page)> {
             *quote = quote.checked_sub(1)?;
         }
     }
-    let head = html::Page { blocks: vec![p.blocks[from].clone()], ..html::Page::default() };
-    let html::Block::Text { quote: 0, kind: html::Kind::Text, .. } = head.blocks[0] else { return None };
+    let html::Block::Text { quote: 0, kind: html::Kind::Text, spans } = &p.blocks[from] else { return None };
+    let words: String = spans.iter().map(|s| s.text.as_str()).collect();
+    // What stands above it in the same paragraph is the user's own
+    let mut own = html::who_wrote(&words)?;
+    let head = words[own..].trim().to_string();
+    let mut above = vec![];
+    for s in spans {
+        let n = own.min(s.text.len());
+        own -= n;
+        above.push(html::Span { text: s.text[..n].into(), ..s.clone() });
+    }
+    above.retain(|s| !s.text.is_empty());
     p.blocks.truncate(from);
+    if above.iter().any(|s| !s.text.trim().is_empty()) {
+        if let Some(l) = above.last_mut() {
+            l.text = l.text.trim_end().into();
+        }
+        above.retain(|s| !s.text.is_empty());
+        p.blocks.push(html::Block::Text { spans: above, kind: html::Kind::Text, quote: 0 });
+    }
     p.quoted = None;
-    Some((head.words(false, true), html::Page { blocks: rest, ..html::Page::default() }))
+    Some((head, html::Page { blocks: rest, ..html::Page::default() }))
 }
 
 /// The words of a page to write on, and whether some are escaped: with no
@@ -899,6 +916,31 @@ mod tests {
         assert_eq!((&e.body, &e.quote_head, &e.quote), (&d.body, &d.quote_head, &d.quote));
         let d = Draft::from_server("Subject: Re: x\r\n\r\nHej\r\n\r\nOn 1 Jan Eva wrote:\r\n> Ett\r\n> två\r\n".as_bytes(), "x").unwrap();
         assert!(d.body == "Hej" && d.quote == "Ett\ntvå" && d.quote_html.is_empty() && d.plain().ends_with("> Ett\n> två\n"), "{d:?}");
+        // The user's own words just above
+        let d = Draft::from_server(
+            "Subject: Re: x\r\n\r\nHej Anna!\r\n\r\nJag kommer.\r\nDen 1 maj 2026 skrev Anna:\r\n> Kommer du?".as_bytes(),
+            "x",
+        )
+        .unwrap();
+        assert_eq!(
+            (d.body.as_str(), d.quote_head.as_str(), d.quote.as_str()),
+            ("Hej Anna!\n\nJag kommer.", "Den 1 maj 2026 skrev Anna:", "Kommer du?")
+        );
+        let d = Draft::from_server(
+            raw("<p>Hej!</p><div>Jag <b>kommer</b>.<br>Den 1 maj 2026 skrev Anna:</div><blockquote>Kommer du?</blockquote>").as_bytes(),
+            "x",
+        )
+        .unwrap();
+        assert_eq!(
+            (d.body.as_str(), d.quote_head.as_str(), d.quote.as_str()),
+            ("Hej!\n\nJag **kommer**.", "Den 1 maj 2026 skrev Anna:", "Kommer du?")
+        );
+        let d = Draft::from_server(
+            raw("<p>Hej</p><div class=gmail_quote>Mina ord utan rubrik<blockquote>Kommer du?</blockquote></div>").as_bytes(),
+            "x",
+        )
+        .unwrap();
+        assert!(d.quote.is_empty() && d.body.contains("Mina ord"), "{d:?}");
         // Written after it, or between: all of it is written on
         let d = Draft::from_server(raw(&format!("{answer}<p>Efteråt</p>")).as_bytes(), "x").unwrap();
         assert!(d.quote.is_empty() && d.body.contains("Efteråt") && d.body.contains("Kaffe"), "{d:?}");

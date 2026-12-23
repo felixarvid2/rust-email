@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::address::{Address, clean};
 use crate::calendar::{self, Invitation};
 use crate::html::{self, Block, Page, Source};
+use crate::safely::safely;
 use crate::{links, tr};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -135,6 +136,10 @@ pub fn addressed(raw: &[u8]) -> [String; 3] {
 
 /// From the first lines, or all, of a message.
 pub fn head(raw: &[u8]) -> Head {
+    safely(|| read_head(raw)).unwrap_or_default()
+}
+
+fn read_head(raw: &[u8]) -> Head {
     let Some(m) = MessageParser::default().parse_headers(raw) else { return Head::default() };
     let raw_headers: Vec<(String, String)> =
         m.headers_raw().map(|(k, v)| (k.to_ascii_lowercase(), v.replace(['\r', '\n', '\t'], " ").trim().to_string())).collect();
@@ -349,6 +354,13 @@ pub struct Body {
 }
 
 pub fn body(raw: &[u8]) -> Body {
+    safely(|| read_body(raw)).unwrap_or_else(|| Body {
+        page: html::from_text(tr("Kuvert klarar inte att läsa det här mejlet.", "Kuvert is not able to read this message.")),
+        ..Body::default()
+    })
+}
+
+fn read_body(raw: &[u8]) -> Body {
     let Some(m) = MessageParser::default().parse(raw) else { return Body::default() };
     let mut b = Body::default();
     let end = Instant::now() + MAX_TIME;

@@ -45,13 +45,27 @@ pub fn page_id() -> Id {
 pub struct Conversation {
     pub thread: i64,
     pub letters: Vec<Letter>,
+    /// So many before them are not here.
+    pub earlier: usize,
+    /// So many are to be here, if there are.
+    most: usize,
     /// One that is to be shown, though it is not the last.
     at: Option<i64>,
 }
 
+/// What is told above a conversation, also on paper.
+fn how_many(n: usize, earlier: usize) -> String {
+    match (earlier, sv()) {
+        (0, true) => format!("{n} mejl i samtalet"),
+        (0, false) => format!("{n} messages in the conversation"),
+        (e, true) => format!("De {n} senaste av {} mejl i samtalet", n + e),
+        (e, false) => format!("The last {n} of {} messages in the conversation", n + e),
+    }
+}
+
 impl Conversation {
     pub fn new(thread: i64) -> Self {
-        Self { thread, letters: vec![], at: None }
+        Self { thread, letters: vec![], earlier: 0, most: MOST, at: None }
     }
 
     /// To the next letter, or the one before. False when there is none.
@@ -97,7 +111,7 @@ pub struct Letter {
     pub quoted: bool,
     details: bool,
     remote: Remote,
-    fetched: HashMap<String, Picture>,
+    pub fetched: HashMap<String, Picture>,
     /// What the user has just answered to the invitation in it.
     coming: Option<calendar::Answer>,
     /// Its words, to mark and copy.
@@ -183,6 +197,8 @@ pub enum ReaderMessage {
     SaveFile(i64, usize),
     /// Shows the words in it here, without another program.
     Words(i64, usize),
+    /// More of the conversation.
+    Earlier,
     WordsRead(i64, usize, String, Result<String, String>),
     SaveAll(i64),
     Saved(Result<String, String>),
@@ -303,6 +319,8 @@ impl App {
             }
             what.push((head, l.read.clone(), l.fetched.clone(), first == Some(l.m.id) || l.quoted || compose::is_forward(&h.subject)));
         }
+        let earlier = self.open.as_ref().map_or(0, |c| c.earlier);
+        let note = if only.is_none() && earlier > 0 { how_many(letters.len(), earlier) } else { String::new() };
         let work = move || {
             let sheets: Vec<Sheet> = what
                 .into_iter()
@@ -326,7 +344,7 @@ impl App {
                     Sheet { head, page: read.body.page.clone(), pictures, quoted }
                 })
                 .collect();
-            launch(files::temporary("mejl.html", html::printed(&title, &sheets).as_bytes())?).map(|()| String::new())
+            launch(files::temporary("mejl.html", html::printed(&title, &note, &sheets).as_bytes())?).map(|()| String::new())
         };
         blocking(work, |r| say(ReaderMessage::Saved(r)))
     }
@@ -335,13 +353,17 @@ impl App {
     pub fn read(&self, thread: i64) -> Task {
         let Some(post) = self.post.clone() else { return Task::none() };
         let here = self.open.as_ref().filter(|c| c.thread == thread);
+        let (most, at) = here.map_or((MOST, None), |c| (c.most, c.at));
         let have: Vec<i64> = here.iter().flat_map(|c| &c.letters).filter(|l| l.read.is_some()).map(|l| l.m.id).collect();
         // Those that the server has said no to are asked for when the
         // conversation is opened again
         let failed: Vec<i64> = here.iter().flat_map(|c| &c.letters).filter(|l| l.trouble.is_some()).map(|l| l.m.id).collect();
         let work = move || {
             let mut all = post.store.thread(thread)?;
-            all.drain(..all.len().saturating_sub(MOST));
+            // One that was searched for is always among them
+            let place = at.and_then(|id| all.iter().position(|m| m.id == id)).unwrap_or(all.len());
+            let earlier = all.len().saturating_sub(most).min(place);
+            all.drain(..earlier);
             let mut v = Vec::with_capacity(all.len());
             let mut room = remote::MAX_ALL;
             // The newest first, if there is not room for all
@@ -353,17 +375,18 @@ impl App {
                 v.push(ReadLetter { m, read });
             }
             v.reverse();
-            Ok(v)
+            Ok((earlier, v))
         };
         blocking(work, move |r| Message::Read(thread, r))
     }
 
-    pub fn conversation_read(&mut self, thread: i64, r: Result<Vec<ReadLetter>, String>) -> Task {
-        let all = match r {
+    pub fn conversation_read(&mut self, thread: i64, r: Result<(usize, Vec<ReadLetter>), String>) -> Task {
+        let (earlier, all) = match r {
             Ok(v) => v,
             Err(e) => return self.say(e),
         };
         let Some(c) = self.open.as_mut().filter(|c| c.thread == thread) else { return Task::none() };
+        c.earlier = earlier;
         let first = c.letters.is_empty();
         let at = c.at;
         let mut old: HashMap<i64, Letter> = std::mem::take(&mut c.letters).into_iter().map(|l| (l.m.id, l)).collect();
@@ -523,6 +546,12 @@ impl App {
                     move || words::apart(&file_of(&post.store, raw.as_deref(), id, i)?),
                     move |r| say(ReaderMessage::WordsRead(id, i, a.name.clone(), r)),
                 )
+            }
+            ReaderMessage::Earlier => {
+                let Some(c) = &mut self.open else { return Task::none() };
+                c.most = c.letters.len() + MOST;
+                let thread = c.thread;
+                self.read(thread)
             }
             ReaderMessage::WordsRead(id, i, name, Ok(mut words)) => {
                 if words.is_empty() {
@@ -748,10 +777,12 @@ impl App {
         let mut top = column::with_capacity(2).push(head).spacing(6);
         if c.letters.len() > 1 {
             let n = c.letters.len();
-            top = top.push(
-                small(if sv() { format!("{n} mejl i samtalet") } else { format!("{n} messages in the conversation") })
-                    .class(color(look.dim)),
-            );
+            let mut line =
+                row::with_capacity(2).push(small(how_many(n, c.earlier)).class(color(look.dim))).spacing(12).align_y(Vertical::Center);
+            if c.earlier > 0 {
+                line = line.push(act(look, None, tr("Visa fler", "Show more"), false, Some(say(ReaderMessage::Earlier))));
+            }
+            top = top.push(line);
         }
         let mut all = column::with_capacity(c.letters.len() + 1).push(container(top).padding([8, 6, 4, 6])).spacing(10).width(Length::Fill);
         for (i, l) in c.letters.iter().enumerate() {

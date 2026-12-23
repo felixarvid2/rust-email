@@ -23,6 +23,7 @@ pub mod paper;
 pub mod provider;
 pub mod query;
 pub mod remote;
+pub mod safely;
 pub mod secrets;
 pub mod spell;
 pub mod standard;

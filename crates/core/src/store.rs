@@ -214,6 +214,8 @@ pub struct Row {
     pub account: i64,
     /// Those of its messages that are in the view.
     pub messages: Vec<i64>,
+    /// What was searched for, if it is not in the last of the conversation.
+    pub hit: Option<i64>,
     pub date: i64,
     pub from: Address,
     /// Those who take part, or to whom it was sent.
@@ -1528,6 +1530,7 @@ impl Store {
                 thread,
                 account: *account,
                 messages: ids.split(',').filter_map(|i| i.parse().ok()).collect(),
+                hit: (!f.query.is_empty() && all.last().is_some_and(|l| l.0.date > date)).then_some(newest),
                 date,
                 people: if sent { to_whom(head) } else { taking_part(&all) },
                 from,
@@ -3375,6 +3378,13 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(find("räksmör"), ["Räksmörgås"]);
+        // In a conversation it is told where, unless it is in the last of it
+        let more = [arrived(3, "Eva <e@b.se>", "Resan", "3", "", ""), arrived(4, "Bo <bo@b.se>", "Re: Resan", "4", "<3>", "")];
+        let more = s.arrived(inb, &more).unwrap();
+        let hit = |q: &str| s.list(&Filter { query: Query::parse(q), ..Filter::new(View::Everywhere) }).unwrap()[0].hit;
+        let whole = s.list(&Filter::new(View::Everywhere)).unwrap();
+        assert!(whole.len() == 3 && whole.iter().all(|r| r.hit.is_none()), "{whole:?}");
+        assert_eq!((hit("från:eva"), hit("resan från:bo")), (Some(more[0]), None));
         assert!(find("raksmorgas").is_empty() && find("***").is_empty());
         assert_eq!(find("STATION"), ["Annat"]);
         assert_eq!(find("från:anna"), ["Räksmörgås"]);
@@ -3383,7 +3393,7 @@ mod tests {
         assert_eq!(find("räksmörgås -från:bo i:inkorgen"), ["Räksmörgås"]);
         assert!(find("från:bo räksmörgås").is_empty() && find("har:bilaga").is_empty());
         assert_eq!(find("\"stationen klockan\" efter:2026-01-01"), ["Annat"]);
-        assert_eq!(inbox(&s)[0].preview, "Vi ses på stationen klockan tre.");
+        assert_eq!(inbox(&s)[1].preview, "Vi ses på stationen klockan tre.");
         s.gone(inb, &[2]).unwrap();
         assert!(find("station").is_empty() && s.body(ids[1]).unwrap().is_none());
     }

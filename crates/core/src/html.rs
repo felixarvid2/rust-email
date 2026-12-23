@@ -265,6 +265,16 @@ static WROTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)^\s*(?:(?:den|on|am|le|el|il)\s.{4,200}?(?:skrev|wrote|schrieb|a écrit|escribió)\b.{0,200}:?\s*|.{1,200}\b(?:skrev|wrote)\s.{0,80}:\s*|-{2,}\s*(?:ursprungligt meddelande|original message|vidarebefordrat meddelande|forwarded message).*)$")
         .expect("a rule")
 });
+/// Where in this the line, or the lines, begin that tell who wrote what comes
+/// after it. What stands before is something else.
+pub(crate) fn who_wrote(text: &str) -> Option<usize> {
+    let end = text.trim_end().len();
+    let starts = text[..end].rmatch_indices('\n').map(|(i, _)| i + 1).chain([0]).take(4);
+    // Somebody or some day is named in it
+    let names = |s: &str| s.trim_start().starts_with("--") || s.contains(|c: char| c.is_ascii_digit() || c == '@');
+    starts.into_iter().find(|i| WROTE.is_match(&text[*i..end]) && names(&text[*i..end]))
+}
+
 static FROM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:från|from|von|de)\s?:\s*\S").expect("a rule"));
 static SENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|\n)\s*(?:skickat|sent|datum|date|gesendet)\s?:").expect("a rule"));
 
@@ -434,6 +444,10 @@ struct Layout {
     tables: Vec<Vec<usize>>,
     /// Rows that are made without a table, after each other.
     loose: Vec<usize>,
+    /// Within a cell of a row, where all that comes is lines in it.
+    in_cell: bool,
+    /// How often what was written has been put away.
+    flushes: usize,
 }
 
 pub fn from_html(html: &str) -> Page {
@@ -459,6 +473,8 @@ pub fn from_html_until(html: &str, end: Instant) -> Page {
         known: None,
         tables: vec![],
         loose: vec![],
+        in_cell: false,
+        flushes: 0,
     };
     l.styles(&dom.document, 0);
     l.walk(&dom.document, &Style::default(), 0);
@@ -532,13 +548,26 @@ impl Faint {
         });
         Self {
             small: css(&style, "font-size").or(short).and_then(is_small),
-            clear: css(&style, "color").map(|c| c == "transparent" || c.replace(' ', "").ends_with(",0)") && c.starts_with("rgba")),
+            clear: css(&style, "color").filter(|c| !matches!(*c, "inherit" | "unset")).map(is_clear),
         }
     }
 
     fn or(self, other: Self) -> Self {
         Self { small: self.small.or(other.small), clear: self.clear.or(other.clear) }
     }
+}
+
+/// A colour that nothing is seen of: "transparent", "#0000", "rgb(0 0 0 / 0%)".
+fn is_clear(color: &str) -> bool {
+    if let Some(hex) = color.strip_prefix('#') {
+        return hex.is_ascii() && (hex.len() == 4 && hex.ends_with('0') || hex.len() == 8 && hex.ends_with("00"));
+    }
+    let Some((_, parts)) = color.split_once('(') else { return color == "transparent" };
+    let share = parts.trim_end_matches(')').split([',', '/', ' ']).filter(|p| !p.is_empty()).nth(3);
+    share.is_some_and(|s| match s.strip_suffix('%') {
+        Some(n) => n.parse::<f32>().is_ok_and(|n| n <= 5.0),
+        None => s.parse::<f32>().is_ok_and(|n| n <= 0.05),
+    })
 }
 
 /// None if it goes by what it is within.
@@ -551,7 +580,9 @@ fn is_small(size: &str) -> Option<bool> {
         "em" => (n <= 0.1).then_some(true),
         "%" => (n <= 10.0).then_some(true),
         "rem" => Some(n <= 0.1),
-        _ => Some(n <= 2.0),
+        "" | "px" | "pt" => Some(n <= 2.0),
+        // Parts of the window, centimetres and so on
+        _ => Some(n == 0.0),
     }
 }
 
@@ -617,6 +648,10 @@ impl Layout {
     }
 
     fn flush(&mut self, st: &Style) {
+        if self.in_cell {
+            return self.new_line();
+        }
+        self.flushes += 1;
         let mut spans = std::mem::take(&mut self.spans);
         if !st.pre {
             // Spaces at the ends of the lines are not seen
@@ -691,6 +726,9 @@ impl Layout {
         if self.spans.is_empty() {
             return;
         }
+        if self.in_cell {
+            return self.new_line();
+        }
         // Two in a row begin a new paragraph
         if self.spans.last().is_some_and(|s| s.text.ends_with('\n')) && !st.pre {
             self.flush(st);
@@ -713,6 +751,30 @@ impl Layout {
         self.flush(st);
     }
 
+    /// What the letters in it look like.
+    fn within(&self, h: &Handle, st: &Style) -> Style {
+        let mut new = st.clone();
+        let NodeData::Element { name, .. } = &h.data else { return new };
+        let low = |k: &str| attr(h, k).unwrap_or_default().to_lowercase();
+        let style = attr(h, "style").unwrap_or_default();
+        new.faint = self.faint(&name.local, &style, &low("class"), &low("id")).or(st.faint);
+        if &*name.local == "font" && attr(h, "size").is_some() {
+            new.faint.small = Some(false);
+        }
+        match css(&style, "font-weight").map(str::to_lowercase).as_deref() {
+            Some("bold" | "bolder" | "600" | "700" | "800" | "900") => new.span.bold = true,
+            Some("normal" | "400" | "300") => new.span.bold = false,
+            _ => {}
+        }
+        if let Some(w) = css(&style, "white-space").map(str::to_lowercase) {
+            new.lines = matches!(w.as_str(), "pre" | "pre-wrap" | "pre-line" | "break-spaces");
+        }
+        if css(&style, "font-style").is_some_and(|v| v.eq_ignore_ascii_case("italic")) {
+            new.span.italic = true;
+        }
+        new
+    }
+
     fn walk(&mut self, h: &Handle, st: &Style, depth: usize) {
         if depth > MAX_DEPTH || self.page.blocks.len() >= MAX_BLOCKS {
             return;
@@ -733,22 +795,7 @@ impl Layout {
         if hidden {
             return;
         }
-        let mut new = st.clone();
-        new.faint = self.faint(&name, &style, &class, &id).or(st.faint);
-        if name == "font" && attr(h, "size").is_some() {
-            new.faint.small = Some(false);
-        }
-        match css(&style, "font-weight").map(str::to_lowercase).as_deref() {
-            Some("bold" | "bolder" | "600" | "700" | "800" | "900") => new.span.bold = true,
-            Some("normal" | "400" | "300") => new.span.bold = false,
-            _ => {}
-        }
-        if let Some(w) = css(&style, "white-space").map(str::to_lowercase) {
-            new.lines = matches!(w.as_str(), "pre" | "pre-wrap" | "pre-line" | "break-spaces");
-        }
-        if css(&style, "font-style").is_some_and(|v| v.eq_ignore_ascii_case("italic")) {
-            new.span.italic = true;
-        }
+        let mut new = self.within(h, st);
         if class.contains("gmail_quote")
             || id == "appendonsend"
             || id == "divrplyfwdmsg"
@@ -759,9 +806,7 @@ impl Layout {
             self.known.get_or_insert(self.page.blocks.len());
         }
         match name.as_str() {
-            "script" | "style" | "head" | "title" | "meta" | "link" | "template" | "noscript" | "iframe" | "object" | "embed"
-            | "applet" | "svg" | "math" | "canvas" | "video" | "audio" | "select" | "textarea" | "input" | "datalist" | "frame"
-            | "frameset" => {}
+            n if NOT_SEEN.contains(&n) => {}
             "br" => self.line_ends(st),
             "hr" => {
                 self.flush(st);
@@ -878,18 +923,24 @@ impl Layout {
                 Some("block" | "table" | "flex" | "grid" | "list-item" | "table-row") => self.block(h, st, &new, depth),
                 // They stand apart, unless each is only a letter or a figure
                 Some("inline-block" | "table-cell") if self.spans.last().is_some_and(|s| !s.text.ends_with(char::is_whitespace)) => {
-                    let (last, from) = (self.spans.len(), self.spans.iter().map(|s| s.text.len()).sum::<usize>());
+                    let (flushes, last) = (self.flushes, self.spans.len() - 1);
+                    let from = self.spans[last].text.len();
                     self.children(h, &new, depth);
-                    let long = self.spans.iter().map(|s| s.text.len()).sum::<usize>() > from + 4;
-                    if long && last <= self.spans.len() {
-                        let mut left = from;
-                        for s in &mut self.spans {
-                            if left < s.text.len() {
-                                s.text.insert(left, ' ');
-                                break;
-                            }
-                            left -= s.text.len();
-                        }
+                    if flushes != self.flushes {
+                        return;
+                    }
+                    let mut long = 0;
+                    let long = self.spans[last..].iter().any(|s| {
+                        long += s.text.len();
+                        long > from + 4
+                    });
+                    // Where it begins: in the same span, or in the next
+                    let (i, at) = if self.spans[last].text.len() > from { (last, from) } else { (last + 1, 0) };
+                    if long
+                        && let Some(s) = self.spans.get_mut(i)
+                        && s.text.get(at..).is_some_and(|t| !t.starts_with(char::is_whitespace))
+                    {
+                        s.text.insert(at, ' ');
                     }
                 }
                 _ => self.children(h, &new, depth),
@@ -916,7 +967,7 @@ impl Layout {
     /// False if they are more than words and figures.
     fn row_of(&mut self, cells: &[Handle], st: &Style, depth: usize) -> bool {
         let short = cells.len() > 1 && cells.iter().all(|c| simple(c, 0).is_some_and(|n| n < 60) && !has_button(c, 0));
-        if !short || self.page.blocks.len() >= MAX_BLOCKS {
+        if !short || self.in_cell || self.page.blocks.len() >= MAX_BLOCKS {
             return false;
         }
         let mut spans: Vec<Span> = vec![];
@@ -925,12 +976,14 @@ impl Layout {
         for c in cells {
             let mut st = st.clone();
             st.span.bold |= matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "th");
+            self.in_cell = true;
             match &c.data {
                 NodeData::Element { name, .. } if matches!(&*name.local, "a" | "b" | "strong" | "i" | "em" | "span" | "font" | "small") => {
                     self.walk(c, &st, depth + 1);
                 }
-                _ => self.inline(c, &st, depth + 1),
+                _ => self.inline(c, &self.within(c, &st), depth + 1),
             }
+            self.in_cell = false;
             let mut cell = std::mem::take(&mut self.spans);
             while cell.last().is_some_and(|s| s.text.trim().is_empty()) {
                 cell.pop();
@@ -944,7 +997,7 @@ impl Layout {
             let over = attr(c, "colspan").and_then(|n| n.trim().parse().ok()).unwrap_or(1).clamp(1, MAX_COLUMNS);
             let columns = column..(column + over).min(MAX_COLUMNS);
             column = columns.end;
-            if cell.iter().all(|s| s.text.trim().is_empty()) || columns.is_empty() {
+            if cell.iter().all(|s| s.text.trim().is_empty()) {
                 continue;
             }
             if !spans.is_empty() {
@@ -952,6 +1005,14 @@ impl Layout {
             }
             let from = spans.len();
             spans.extend(cell);
+            // Those that there is no room for stand in the last one
+            if columns.is_empty() {
+                match row.last_mut() {
+                    Some(Cell { spans: s, .. }) => s.end = spans.len(),
+                    None => row.push(Cell { spans: from..spans.len(), columns: MAX_COLUMNS - 1..MAX_COLUMNS, right: false }),
+                }
+                continue;
+            }
             row.push(Cell { spans: from..spans.len(), columns, right: to_the_right(c, 0) });
         }
         if row.is_empty() {
@@ -1008,11 +1069,13 @@ impl Layout {
     /// after each other are as one.
     fn beside(&mut self, h: &Handle, st: &Style, depth: usize) {
         let parts: Vec<Handle> = h.children.borrow().iter().filter(|c| matches!(&c.data, NodeData::Element { .. })).cloned().collect();
-        let seen: Vec<Handle> = parts.into_iter().filter(|c| !self.unseen(c)).collect();
+        let named = |c: &Handle, all: &[&str]| matches!(&c.data, NodeData::Element { name, .. } if all.contains(&&*name.local));
+        let seen: Vec<Handle> = parts.into_iter().filter(|c| !self.unseen(c) && !named(c, &NOT_SEEN)).collect();
+        let more = seen.iter().any(|c| named(c, &["img", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "blockquote", "pre"]));
         let words = |c: &Handle| matches!(&c.data, NodeData::Text { contents } if !contents.borrow().trim().is_empty());
         let from = self.page.blocks.len();
         self.tables.push(vec![]);
-        let done = !h.children.borrow().iter().any(words) && self.row_of(&seen, st, depth);
+        let done = !more && !h.children.borrow().iter().any(words) && self.row_of(&seen, st, depth);
         let row = self.tables.pop().unwrap_or_default();
         if !done {
             for c in h.children.borrow().iter() {
@@ -1040,7 +1103,9 @@ impl Layout {
         // "12.", "a)" and "iv."
         let sign = mark.strip_suffix(['.', ')']).filter(|s| s.len() < 4 && !s.is_empty());
         let number = sign.is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()) || s.len() == 1 || s.bytes().all(|b| b"ivx".contains(&b)));
-        if mark.chars().count() != 1 && !number || spans[0].text.chars().next().is_some_and(char::is_whitespace) {
+        // A word can be a single letter too. Word has "o" for some of its marks
+        let one = mark.chars().count() == 1 && (!mark.chars().all(char::is_alphanumeric) || mark == "o" && style.contains("mso-list"));
+        if !one && !number || spans[0].text.chars().next().is_some_and(char::is_whitespace) {
             return;
         }
         let deep = style.split("level").nth(1).and_then(|l| l.chars().next()?.to_digit(10)).unwrap_or(1);
@@ -1090,18 +1155,19 @@ impl Layout {
                 self.walk(c, st, depth + 1);
                 continue;
             };
+            let inner = self.within(c, st);
             match &*name.local {
                 "p" | "div" | "center" | "table" | "tbody" | "thead" | "tfoot" | "tr" => {
                     if !self.unseen(c) {
                         self.new_line();
-                        self.inline(c, st, depth + 1);
+                        self.inline(c, &inner, depth + 1);
                         self.new_line();
                     }
                 }
                 "td" | "th" => {
                     if !self.unseen(c) {
                         self.write(" ", st);
-                        self.inline(c, st, depth + 1);
+                        self.inline(c, &inner, depth + 1);
                     }
                 }
                 "br" => self.new_line(),
@@ -1122,7 +1188,8 @@ impl Layout {
         let side = |k: &str| css(&low, k).and_then(number).or_else(|| attr(h, k).as_deref().and_then(number));
         let (w, height) = (side("width"), side("height"));
         let remote = links::allowed(&src).filter(|u| u.scheme() != "mailto");
-        let tiny = [w, height].iter().flatten().any(|n| *n <= 3.0);
+        let most = ["max-width", "max-height"].map(|k| css(&low, k).filter(|v| !v.ends_with('%')).and_then(number));
+        let tiny = [w, height].iter().chain(&most).flatten().any(|n| *n <= 3.0);
         if hidden || tiny || remote.as_ref().is_some_and(|u| is_beacon(u.as_str())) {
             if let Some(host) = remote.as_ref().and_then(|u| u.host_str()) {
                 let who = links::owner(host);
@@ -1232,6 +1299,12 @@ fn has_button(h: &Handle, depth: usize) -> bool {
     let link = matches!(&h.data, NodeData::Element { name, .. } if &*name.local == "a");
     painted(h) && (link || has_link(h, depth)) || depth < 12 && h.children.borrow().iter().any(|c| has_button(c, depth + 1))
 }
+
+/// What is in these is not for the reader, or cannot be shown.
+const NOT_SEEN: [&str; 23] = [
+    "script", "style", "head", "title", "meta", "link", "template", "noscript", "iframe", "object", "embed", "applet", "svg", "math",
+    "canvas", "video", "audio", "select", "textarea", "input", "datalist", "frame", "frameset",
+];
 
 /// How many letters a cell has, if it has only words.
 fn simple(h: &Handle, depth: usize) -> Option<usize> {
@@ -1351,13 +1424,16 @@ pub struct Sheet {
 const PRINT: &str = "addEventListener('load',()=>setTimeout(()=>print()))";
 
 /// Letters for paper. The browser is the one that prints, or makes a PDF.
-pub fn printed(title: &str, sheets: &[Sheet]) -> String {
+pub fn printed(title: &str, note: &str, sheets: &[Sheet]) -> String {
     use base64::Engine as _;
     use sha2::Digest as _;
     let mut out = format!(
         "<style>body{{font:11pt/1.5 sans-serif;max-width:46em;margin:2em auto;padding:0 1em;overflow-wrap:anywhere;color:#000;background:#fff}}h1{{font-size:16pt;margin:0 0 .6em}}h2,h3,h4{{font-size:13pt;margin:1em 0 .4em;break-after:avoid}}h3,h4{{font-size:11pt}}table{{border-bottom:1px solid #999;padding-bottom:.8em;margin-bottom:1.2em;width:100%;break-after:avoid;break-inside:avoid}}article+article{{margin-top:2em;border-top:2px solid #000;padding-top:1em}}td:first-child{{color:#666;padding-right:1.2em;vertical-align:top;white-space:nowrap}}td:last-child{{width:100%}}p{{margin:0 0 .8em;white-space:pre-wrap}}p.i{{display:flex;gap:.6em;margin:0 0 .2em}}p.i+p:not(.i){{margin-top:.8em}}div.r{{display:flex;gap:1.5em;border-bottom:1px solid #ddd;padding:.25em 0;white-space:pre-wrap;break-inside:avoid}}div.r span{{min-width:0}}div.r+p{{margin-top:.8em}}pre{{font:9.5pt/1.4 monospace;white-space:pre-wrap}}blockquote{{margin:0 0 .8em;padding-left:1em;border-left:3px solid #bbb;color:#444}}img{{max-width:100%;max-height:22cm;break-inside:avoid}}small{{color:#666}}hr{{border:0;border-top:1px solid #bbb}}@media print{{body{{margin:0;max-width:none;padding:0}}}}</style><h1>{}</h1>",
         escaped(title)
     );
+    if !note.is_empty() {
+        let _ = write!(out, "<p><small>{}</small></p>", escaped(note));
+    }
     for s in sheets {
         out.push_str("<article><table>");
         for (what, value) in s.head.iter().filter(|(_, v)| !v.is_empty()) {
@@ -1612,6 +1688,64 @@ mod tests {
     }
 
     #[test]
+    fn cells_and_what_is_in_them() {
+        let all = |h: &str| from_html(h).words(false, true);
+        let sent = |h: &str| from_html(h).for_letter(|_| None).unwrap();
+        // Hidden in a cell, and in what is like one
+        for h in [
+            "<table><tr><td>Kaffe</td><td>45 kr</td><td style='font-size:0'>dold</td></tr></table>",
+            "<table><tr><td>Kaffe</td><td>45 kr<div style='color:transparent'>dold</div></td></tr></table>",
+            "<table><tr><td>Kaffe</td><td>45 kr<p style='color:rgb(0 0 0 / 0)'>dold</p></td></tr></table>",
+            "<style>.x{font-size:0}</style><table><tr><td>Kaffe</td><td>45 kr</td><td class=x>dold</td></tr></table>",
+            "<div style='display:flex'><div>Kaffe</div><div>45 kr</div><div style='font-size:0'>dold</div></div>",
+            "<div style='display:flex'><style>.dold{color:red}</style><div>Kaffe</div><div>45 kr</div><script>dold()</script></div>",
+        ] {
+            assert_eq!(all(h), "Kaffe  ·  45 kr", "{h}");
+            assert!(!sent(h).contains("dold"), "{h}");
+        }
+        // Seen, in what has no size itself
+        for h in [
+            "<table style='font-size:0'><tr><td style='font-size:14px'>Kaffe</td><td style='font-size:14px'>45 kr</td></tr></table>",
+            "<style>td{font-size:14px} table{font-size:0}</style><table><tr><td>Kaffe</td><td>45 kr</td></tr></table>",
+            "<table style='font-size:0'><tr><td><p style='font-size:14px'>Kaffe</p></td><td><div style='font-size:14px'>45 kr</div></td></tr></table>",
+        ] {
+            assert_eq!(all(h), "Kaffe  ·  45 kr", "{h}");
+        }
+        for c in ["#0000", "#11223300", "rgba(0,0,0,0.0)", "hsla(0,0%,0%,0)", "rgb(0 0 0 / 0%)", "transparent"] {
+            assert_eq!(all(&format!("<p>Hej</p><p style='color:{c}'>dold</p>")), "Hej", "{c}");
+        }
+        for s in ["color:#000", "color:#1234", "color:rgba(0,0,0,.8)", "color:rgb(0,0,0)", "font-size:2vw", "font-size:0.5cm"] {
+            assert_eq!(all(&format!("<p style='{s}'>Hej</p>")), "Hej", "{s}");
+        }
+        // More columns than there is room for
+        assert_eq!(all("<table><tr><td colspan=20>a</td><td>b</td><td>c</td></tr></table>"), "a  ·  b  ·  c");
+        let days: String = (1..=31).map(|d| format!("<td>{d}</td>")).collect();
+        assert!(all(&format!("<table><tr>{days}</tr></table>")).ends_with("30  ·  31"));
+        // Lines in a cell stay in it
+        let h = "<table><tr><td>Namn</td><td><span>Eva<br><br>Storgatan 1</span></td></tr></table>";
+        assert_eq!((from_html(h).blocks.len(), all(h)), (1, "Namn  ·  Eva Storgatan 1".into()));
+        // More than words beside each other
+        let p = from_html("<div style='display:flex'><img src='https://a.example/b.png' width=600 alt='Bild'><div>Hej du</div></div>");
+        assert!(matches!(p.blocks[..], [Block::Image { .. }, Block::Text { .. }]), "{p:?}");
+        let p = from_html("<div style='display:flex'><blockquote>Förr</blockquote><div>Nu</div></div>");
+        assert!(matches!(p.blocks[..], [Block::Text { quote: 1, .. }, Block::Text { quote: 0, .. }]), "{p:?}");
+        // Boxes in the line, with whatever in them
+        let ib = |s: &str| all(&format!("<div>x<span style='display:inline-block'>{s}</span></div>"));
+        assert_eq!(ib("<p>a</p>åäöåäö"), "x\n\na\n\nåäöåäö");
+        assert_eq!(ib("Kaffe<br><br>åäöåäö"), "x Kaffe\n\nåäöåäö".replace("x K", "xK"));
+        assert_eq!(
+            (ib("Kaffe").as_str(), ib("<b>Kaffe</b>").as_str(), ib(" Kaffe").as_str(), ib("å").as_str()),
+            ("x Kaffe", "x Kaffe", "x Kaffe", "xå")
+        );
+        // Word's paragraphs that only are further in
+        for s in ["I maj åker vi till Rom", "5 personer kommer", "Å andra sidan är det bra"] {
+            assert_eq!(all(&format!("<p class=MsoListParagraph>{s}</p>")), s);
+        }
+        let p = from_html("<p>Hej</p><img src='https://a.example/x.png?u=sam' style='max-width:1px'>");
+        assert_eq!((p.blocks.len(), p.trackers.len()), (1, 1));
+    }
+
+    #[test]
     fn buttons() {
         let is = |html: &str| -> Vec<bool> {
             let p = from_html(html);
@@ -1715,7 +1849,7 @@ mod tests {
         let head = vec![("Från", "Eva <eva@a.example>".to_string()), ("Kopia", String::new())];
         let one =
             |quoted| Sheet { head: head.clone(), page: page.clone(), pictures: [(at, "data:image/png;base64,AA==".into())].into(), quoted };
-        let s = printed("<b>Ämne</b>", &[one(true), one(false)]);
+        let s = printed("<b>Ämne</b>", "", &[one(true), one(false)]);
         for has in [
             "<h1>&lt;b&gt;Ämne&lt;/b&gt;</h1>",
             "Eva &lt;eva@a.example&gt;",

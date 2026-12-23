@@ -32,6 +32,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Sök med `från:anna har:bilaga -utkast äldre:6m större:5M i:skickat`, eller tryck på förslagen under fältet | Gmail | Ctrl+L |
 | Sök efter det som står inuti bilagor: PDF, Word, Excel, PowerPoint och LibreOffice | Gmail, Outlook | |
 | Spara en sökning, så ligger den i sidofältet | Thunderbird, Apple Mail, Outlook | |
+| En sökträff i ett långt samtal öppnas direkt, även om den ligger långt upp | Gmail | |
 | Sök i samtalet som är öppet, och gå från träff till träff | Gmail, Apple Mail | Ctrl+F |
 | Gör någon till favorit: mejlen är alltid viktiga, och du kan få aviseringar bara från favoriter | Apple Mail, Outlook | |
 | Alla bilagor i en lista, med små bilder | Yahoo Mail, Spark | Ctrl+7 |
@@ -47,7 +48,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Mallar för det du ofta skriver | Gmail, Outlook, Spark | |
 | Grupper: spara mottagarna som *Familjen*, och skriv sedan bara namnet | Gmail, Outlook, Apple Mail | |
 | Skicka ett gammalt mejl igen med ändringar, eller vidarebefordra ett som bilaga | Thunderbird, Outlook | |
-| Vidarebefordrade mejl behåller tabeller, länkar och bilder | Gmail, Outlook | |
+| Vidarebefordrade mejl behåller tabeller, länkar och bilder. Bilder på nätet följer bara med om du har visat dem | Gmail, Outlook | |
 | Tabeller och knappar ser ut som tabeller och knappar, i skrivbordets färger | Alla stora klienter | |
 | Svara på bara det du har markerat i mejlet | Thunderbird, Apple Mail | |
 | Skriv från fler av dina adresser, och svara från den mejlet kom till | Gmail, Outlook, Thunderbird | |

@@ -32,6 +32,7 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).is_some_and(|a| a == paper::APART) {
         return paper::be_apart();
     }
+    kuvert_core::safely::else_stop();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

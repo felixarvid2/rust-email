@@ -453,8 +453,12 @@ impl App {
         let (head, account, own) = (l.m.head.clone(), l.m.account, self.own());
         // What is marked in it is what the answer is about
         let marked = l.marked().filter(|_| kind != Kind::Forward);
-        let page = r.body.page.clone();
+        let mut page = r.body.page.clone();
         // In an answer the pictures are only in the way
+        if kind != Kind::Forward {
+            page.blocks.retain(|b| !matches!(b, Block::Image { .. }));
+            page.quoted = None;
+        }
         let html = if kind == Kind::Forward || marked.is_some() { None } else { page.for_letter(|_| None) };
         let mut d = Draft::answer(kind, &head, &marked.unwrap_or_else(|| page.words(false, true)), &own);
         d.quote_html = html.unwrap_or_default();
@@ -463,6 +467,7 @@ impl App {
         d.from = self.account_of(account).map(|a| a.reached(&head)).unwrap_or_default();
         // Also those that stood in the text, as that is written anew
         let all = r.body.attachments.clone();
+        let fetched: std::collections::HashSet<String> = l.fetched.keys().cloned().collect();
         if kind != Kind::Forward {
             return self.edit(account, d, None);
         }
@@ -486,7 +491,8 @@ impl App {
                 }
                 let place = |s: &Source| match s {
                     Source::Cid(c) => seen.iter().find(|s| s.0 == *c).map(|s| format!("cid:{}", compose::picture(s.1))),
-                    Source::Remote(u) => Some(u.clone()),
+                    // Those that were not fetched may tell the sender who reads it
+                    Source::Remote(u) => fetched.contains(u).then(|| u.clone()),
                     Source::Data(_) => None,
                 };
                 d.quote_html = page.for_letter(place).unwrap_or_default();

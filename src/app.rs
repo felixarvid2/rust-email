@@ -101,7 +101,7 @@ pub enum Message {
     Added(Result<i64, String>),
     Removed(Result<(), String>),
     Fresh(Result<Arc<Fresh>, String>),
-    Read(i64, Result<Vec<ReadLetter>, String>),
+    Read(i64, Result<(usize, Vec<ReadLetter>), String>),
     Do(Cmd),
     /// For one line in the list, whatever is chosen.
     DoTo(Cmd, i64),
@@ -896,26 +896,41 @@ impl App {
 
     /// A conversation, and in it one letter.
     pub fn open_letter(&mut self, thread: i64, letter: i64) -> Task {
-        let t = self.open_thread(thread);
-        if let Some(c) = &mut self.open {
-            c.look_at(letter);
-        }
-        Task::batch([t, crate::seek::to_hit()])
+        Task::batch([self.open_at(thread, Some(letter)), crate::seek::to_hit()])
     }
 
     pub fn open_thread(&mut self, thread: i64) -> Task {
+        self.open_at(thread, None)
+    }
+
+    /// As it stands in the list: at what was searched for.
+    fn open_row(&mut self, thread: i64) -> Task {
+        let hit = self.rows.iter().find(|r| r.thread == thread).and_then(|r| r.hit);
+        let t = self.open_at(thread, hit);
+        if hit.is_some() { Task::batch([t, crate::seek::to_hit()]) } else { t }
+    }
+
+    fn open_at(&mut self, thread: i64, letter: Option<i64>) -> Task {
         self.peek = false;
         self.menu = None;
         if self.open.as_ref().is_some_and(|c| c.thread == thread) && self.writing.is_none() {
             self.cursor = Some(thread);
-            return Task::none();
+            let Some((c, letter)) = self.open.as_mut().zip(letter) else { return Task::none() };
+            c.look_at(letter);
+            // It may be older than those that are here
+            let here = c.earlier == 0 || c.letters.iter().any(|l| l.m.id == letter);
+            return if here { Task::none() } else { self.read(thread) };
         }
         let saved = match self.leave() {
             Ok(t) => t,
             Err(t) => return t,
         };
         self.cursor = Some(thread);
-        self.open = Some(Conversation::new(thread));
+        let mut c = Conversation::new(thread);
+        if let Some(letter) = letter {
+            c.look_at(letter);
+        }
+        self.open = Some(c);
         self.seek = None;
         self.panel.moved_on();
         let top = cosmic::iced::widget::operation::scroll_to(crate::reader::page_id(), AbsoluteOffset { x: 0.0, y: 0.0 });
@@ -949,7 +964,7 @@ impl App {
         };
         let Some(t) = self.rows.get(to).map(|r| r.thread) else { return Task::none() };
         if self.open.is_some() && self.writing.is_none() && Some(to) != at {
-            return self.open_thread(t);
+            return self.open_row(t);
         }
         self.cursor = Some(t);
         self.show_cursor()
@@ -1085,7 +1100,7 @@ impl App {
                 Task::none()
             }
             Message::Open(t) if self.held.control() => self.handle(Message::Choose(t)),
-            Message::Open(t) => self.open_thread(t),
+            Message::Open(t) => self.open_row(t),
             Message::Drag(t) => {
                 self.menu = None;
                 self.dragged = if self.chosen.contains(&t) { self.target() } else { vec![t] };
@@ -2085,7 +2100,7 @@ impl App {
             }
             Cmd::NextLetter | Cmd::LastLetter => Task::none(),
             Cmd::Open => match self.cursor.or(self.rows.first().map(|r| r.thread)) {
-                Some(t) => self.open_thread(t),
+                Some(t) => self.open_row(t),
                 None => Task::none(),
             },
             Cmd::Back => self.escape(),
