@@ -8,11 +8,12 @@ use std::process::{Command, Stdio};
 
 use crate::{address, tr};
 
+mod pdf;
+
 /// What the program is started with to be that process.
 pub const APART: &str = "--words-of-a-file";
 /// Larger files are not read.
 pub const LARGEST: u64 = 25_000_000;
-const MOST_PAGES: usize = 200;
 /// Letters that are taken from one file.
 const MOST: usize = 120_000;
 /// Bytes that one part of a file may become when it is unpacked.
@@ -69,7 +70,7 @@ pub fn be_apart() -> std::process::ExitCode {
 /// The words in it, or nothing if it is of no kind that is known here.
 fn words(file: &[u8]) -> Option<String> {
     let s = if file.get(..1024.min(file.len()))?.windows(5).any(|w| w == b"%PDF-") {
-        pdf(file)?
+        pdf::words(file)?
     } else if file.starts_with(b"PK") {
         office(file)?
     } else if file.contains(&0) {
@@ -104,22 +105,6 @@ fn tidy(s: &str) -> String {
         }
     }
     out.trim_end().to_string()
-}
-
-fn pdf(file: &[u8]) -> Option<String> {
-    let doc = lopdf::Document::load_mem(file).ok()?;
-    let mut s = String::new();
-    for n in doc.get_pages().into_keys().take(MOST_PAGES) {
-        // One page can be odd though the others are not
-        if let Ok(p) = doc.extract_text(&[n]) {
-            s.push_str(&p);
-            s.push('\n');
-        }
-        if s.len() > MOST * 4 {
-            break;
-        }
-    }
-    Some(s)
 }
 
 /// The files of today are XML in a zip file.
@@ -418,28 +403,6 @@ mod tests {
         assert_eq!(words(b"PK\x03\x04 and nothing"), None);
         assert_eq!(words(b"%PDF-1.7 and nothing"), None);
         assert_eq!(words(b"sm\xf6r;9,50\r\n\r\n\r\n\r\nbr\xf6d;30\r\n").unwrap(), "smör;9,50\n\nbröd;30");
-    }
-
-    #[test]
-    fn a_pdf() {
-        let text = b"BT /F 12 Tf 60 780 Td 18 TL (Att betala: 412 kr) Tj T* (senast 30 december, \xe5ret ut) Tj ET";
-        let mut doc = lopdf::Document::with_version("1.4");
-        let pages = doc.new_object_id();
-        let font = doc.add_object(lopdf::dictionary! {
-            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding"
-        });
-        let content = doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), text.to_vec()));
-        let page = doc.add_object(lopdf::dictionary! {
-            "Type" => "Page", "Parent" => pages, "Contents" => content,
-            "Resources" => lopdf::dictionary! { "Font" => lopdf::dictionary! { "F" => font } }
-        });
-        let all = lopdf::dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
-        doc.objects.insert(pages, lopdf::Object::Dictionary(all));
-        let root = doc.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => pages });
-        doc.trailer.set("Root", root);
-        let mut file = vec![];
-        doc.save_to(&mut file).unwrap();
-        assert_eq!(words(&file).unwrap(), "Att betala: 412 kr\nsenast 30 december, året ut");
     }
 
     #[test]

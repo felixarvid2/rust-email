@@ -83,6 +83,8 @@ pub enum Event {
     NoSmtp(i64),
     /// The server has looked; how many it found that were not here.
     Searched(i64, Result<usize, String>),
+    /// All that is in a folder has come, or as much as could be got.
+    Whole(i64),
     /// Something that the server would not do.
     Refused(String),
 }
@@ -97,6 +99,8 @@ pub enum Command {
     /// A folder is looked at.
     Folder(i64),
     Older(i64),
+    /// All that is in a folder, as it is to be emptied.
+    Whole(i64),
     Search(Box<Query>),
     NewFolder(String),
 }
@@ -494,6 +498,11 @@ impl Reader {
                 }
             },
             Command::Older(id) => self.older(c, id).await.or_else(lost),
+            Command::Whole(id) => {
+                let r = self.whole(c, id, 100).await;
+                self.say(Event::Whole(id));
+                r.or_else(lost)
+            }
             Command::Search(q) => {
                 let r = self.search(c, &q).await;
                 self.say(Event::Searched(self.account, r.as_ref().map(|n| *n).map_err(|f| f.words().to_string())));
@@ -564,12 +573,7 @@ impl Reader {
         }
         if role == Role::Drafts {
             // All of them, as one that is not known of may have been sent
-            for _ in 0..20 {
-                if self.store.floor(folder)? <= 1 {
-                    break;
-                }
-                self.older(c, folder).await?;
-            }
+            self.whole(c, folder, 20).await?;
         }
         // What was moved here should have been among those
         for (id, message_id) in self.store.unsettled(folder)? {
@@ -686,6 +690,17 @@ impl Reader {
             self.say(Event::Changed);
         }
         got.map(|_| ())
+    }
+
+    /// `most`: so many times more is asked for.
+    async fn whole(&mut self, c: &mut Conn, folder: i64, most: usize) -> Result<(), Fail> {
+        for _ in 0..most {
+            if self.store.floor(folder)? <= 1 {
+                break;
+            }
+            self.older(c, folder).await?;
+        }
+        Ok(())
     }
 
     async fn older(&mut self, c: &mut Conn, folder: i64) -> Result<(), Fail> {

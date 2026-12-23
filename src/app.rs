@@ -118,7 +118,9 @@ pub enum Message {
     ChooseNone,
     /// All in the trash, or among the spam, is to be deleted.
     Empty,
-    Emptying(Result<(Vec<i64>, Vec<i64>), String>),
+    /// All of it has come from the server, or that takes too long.
+    EmptyNow,
+    Emptying(Result<(Vec<i64>, Vec<i64>, bool), String>),
     /// A line in the list is dragged, to one of the places in the sidebar.
     Drag(i64),
     DragOver(Spot, bool),
@@ -304,6 +306,8 @@ pub struct App {
     pub chosen: HashSet<i64>,
     /// Until those that were not in the list are there too.
     choosing_all: bool,
+    /// The place that is to be emptied, and the folders that are still coming.
+    emptying: Option<(Place, Vec<i64>)>,
     dragged: Vec<i64>,
     pub over: Option<Spot>,
     /// The keys that are held down when something is pressed.
@@ -442,6 +446,7 @@ impl Application for App {
             speller: None,
             chosen: HashSet::new(),
             choosing_all: false,
+            emptying: None,
             held: keyboard::Modifiers::empty(),
             dragged: vec![],
             over: None,
@@ -1104,16 +1109,39 @@ impl App {
             }
             Message::Empty => {
                 let Some(post) = self.post.clone() else { return Task::none() };
+                let more: Vec<_> = self.folders_here().into_iter().filter(|(_, f)| post.store.floor(*f).is_ok_and(|n| n > 1)).collect();
+                self.emptying = Some((self.place, more.iter().map(|(_, f)| *f).collect()));
+                if more.is_empty() {
+                    return self.handle(Message::EmptyNow);
+                }
+                for (a, f) in more {
+                    post.job(Job::Tell(a, Command::Whole(f)));
+                }
+                let long = future(async {
+                    tokio::time::sleep(Duration::from_secs(45)).await;
+                    Message::EmptyNow
+                });
+                let words = tr("Hämtar resten av mappen …", "Fetching the rest of the folder …");
+                Task::batch([self.toast(words.into(), None, 45), long])
+            }
+            Message::EmptyNow => {
+                let (Some((place, _)), Some(post)) = (self.emptying.take(), self.post.clone()) else { return Task::none() };
+                self.toast = None;
+                if place != self.place || self.find.is_some() || self.overlay.is_some() {
+                    return Task::none();
+                }
                 // Also those that are not in the list yet, or not shown
                 let filter = Filter { unread: false, limit: MANY, ..self.filter() };
+                let folders = self.folders_here();
                 let find = move || {
                     let rows = post.store.list(&filter)?;
-                    Ok((rows.iter().map(|r| r.thread).collect(), rows.into_iter().flat_map(|r| r.messages).collect()))
+                    let more = rows.len() == MANY || folders.iter().any(|(_, f)| post.store.floor(*f).is_ok_and(|n| n > 1));
+                    Ok((rows.iter().map(|r| r.thread).collect(), rows.into_iter().flat_map(|r| r.messages).collect(), more))
                 };
                 blocking(find, Message::Emptying)
             }
-            Message::Emptying(Ok((threads, _))) if threads.is_empty() => Task::none(),
-            Message::Emptying(Ok((threads, ids))) => self.ask(Dialog::DeleteForever(threads, ids)),
+            Message::Emptying(Ok((threads, ..))) if threads.is_empty() => Task::none(),
+            Message::Emptying(Ok((threads, ids, more))) => self.ask(Dialog::DeleteForever(threads, ids, more)),
             Message::Emptying(Err(e)) => self.say(e),
             Message::ChooseNone => {
                 self.choose_none();
@@ -1525,6 +1553,11 @@ impl App {
                 let words = tr("Mejlet skickades inte och ligger i utkorgen.", "The message was not sent, and is in the outbox.");
                 Task::batch([t, self.toast(format!("{words} {e}"), None, 12)])
             }
+            Event::Whole(folder) => {
+                let Some((_, left)) = &mut self.emptying else { return Task::none() };
+                left.retain(|f| *f != folder);
+                if left.is_empty() { self.handle(Message::EmptyNow) } else { Task::none() }
+            }
             Event::Searched(_, r) => {
                 if let Some(f) = &mut self.find {
                     f.busy = f.busy.saturating_sub(1);
@@ -1730,17 +1763,21 @@ impl App {
         }
     }
 
-    fn fetch_older(&mut self) {
-        let Some(post) = &self.post else { return };
-        let ids: Vec<(i64, i64)> = match self.place {
+    /// The accounts and the folders of what is shown.
+    fn folders_here(&self) -> Vec<(i64, i64)> {
+        match self.place {
             Place::Mail(View::Role(r)) => {
                 let mine = |f: &&Folder| f.role == r && self.account.is_none_or(|a| a == f.account);
                 self.folders.iter().filter(mine).map(|f| (f.account, f.id)).collect()
             }
             Place::Mail(View::Folder(id)) => self.folders.iter().filter(|f| f.id == id).map(|f| (f.account, f.id)).collect(),
             _ => vec![],
-        };
-        for (a, f) in ids {
+        }
+    }
+
+    fn fetch_older(&mut self) {
+        let Some(post) = &self.post else { return };
+        for (a, f) in self.folders_here() {
             post.job(Job::Tell(a, Command::Older(f)));
         }
     }
@@ -2185,7 +2222,7 @@ impl App {
             }
             Cmd::Delete if here == Some(Role::Trash) => {
                 let ids = self.messages_of(target);
-                self.ask(Dialog::DeleteForever(target.to_vec(), ids))
+                self.ask(Dialog::DeleteForever(target.to_vec(), ids, false))
             }
             Cmd::Delete => self.move_to(target, Role::Trash),
             Cmd::Spam if here == Some(Role::Junk) => self.move_to(target, Role::Inbox),

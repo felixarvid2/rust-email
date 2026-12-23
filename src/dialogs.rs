@@ -34,7 +34,8 @@ pub enum Dialog {
     /// Where a link leads, what is odd about it, and whether the message is.
     Link(String, Vec<Doubt>, bool),
     RiskyFile(i64, usize, String),
-    DeleteForever(Vec<i64>, Vec<i64>),
+    /// Conversations and messages, and whether there are more on the server.
+    DeleteForever(Vec<i64>, Vec<i64>, bool),
     Unsubscribe(Box<store::Message>),
     SendAnyway(Vec<String>, Option<i64>),
     LogOut(Account),
@@ -52,6 +53,8 @@ pub enum Dialog {
     Loose,
     /// A file that is a picture: of which message, and in which place.
     Picture(i64, usize, String, crate::reader::Picture),
+    /// The words in one, in the same way.
+    Words(i64, usize, String, String),
 }
 
 /// Whether all that comes from the sender is to go to the same folder.
@@ -682,7 +685,7 @@ impl App {
             return Task::none();
         };
         match *d {
-            Dialog::DeleteForever(threads, ids) => self.delete_forever(&threads, ids),
+            Dialog::DeleteForever(threads, ids, _) => self.delete_forever(&threads, ids),
             Dialog::Unsubscribe(m) => self.unsubscribe(&m),
             Dialog::RiskyFile(id, i, _) => self.reader_update(ReaderMessage::SaveFile(id, i)),
             Dialog::LogOut(a) => {
@@ -885,12 +888,21 @@ impl App {
                     480.0,
                 )
             }
-            Dialog::DeleteForever(t, _) => {
+            Dialog::DeleteForever(t, _, more) => {
                 let n = t.len();
                 let words = if sv() {
                     format!("{n} samtal tas bort för alltid, här och på servern. Det går inte att ångra.")
                 } else {
                     format!("{n} conversations are deleted for good, here and on the server. This cannot be undone.")
+                };
+                let words = if *more {
+                    let rest = tr(
+                        "Äldre mejl som inte har hämtats ligger kvar på servern.",
+                        "Older messages that have not been fetched stay on the server.",
+                    );
+                    format!("{words} {rest}")
+                } else {
+                    words
                 };
                 (question(look, tr("Ta bort för alltid?", "Delete for good?"), words, tr("Ta bort", "Delete"), true), 460.0)
             }
@@ -949,6 +961,25 @@ impl App {
                     .spacing(8)
                     .align_y(Vertical::Center);
                 (column::with_capacity(2).push(e).push(r).spacing(14).into(), 860.0)
+            }
+            Dialog::Words(id, i, name, words) => {
+                let all = container(text::body(words.as_str()).wrapping(Wrapping::WordOrGlyph)).padding([0, 14, 0, 0]);
+                let note = tr("Bara texten. Bilder och utseende visas inte.", "Only the text. Pictures and looks are not shown.");
+                let m = |m: ReaderMessage| Some(Message::Reader(m));
+                let r = row::with_capacity(5)
+                    .push(act(look, None, tr("Öppna filen", "Open the file"), false, m(ReaderMessage::OpenFile(*id, *i))))
+                    .push(act(look, None, tr("Spara", "Save"), false, m(ReaderMessage::SaveFile(*id, *i))))
+                    .push(act(look, None, tr("Kopiera", "Copy"), false, Some(say(DialogMessage::Copy(words.clone())))))
+                    .push(fill())
+                    .push(act(look, None, tr("Stäng", "Close"), true, Some(say(DialogMessage::Close))))
+                    .spacing(8);
+                let c = column::with_capacity(4)
+                    .push(title(name))
+                    .push(quiet(look, note))
+                    .push(container(scroll(all)).max_height(480.0))
+                    .push(r)
+                    .spacing(12);
+                (c.into(), 720.0)
             }
             Dialog::Template(name) | Dialog::Search(name) | Dialog::Group(name, _) => {
                 let (head, about) = match d {

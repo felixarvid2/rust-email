@@ -129,7 +129,7 @@ fn unanswered(
         let to_others = || m.head.to.iter().chain(&m.head.cc).any(|a| !own.iter().any(|o| a.is(o)));
         // Nobody has to answer the same day
         let left_out = if mine { !is_own || !to_others() || m.head.date > when::now() - 86_400 } else { is_own || m.flags.answered };
-        if m.head.auto || left_out {
+        if m.head.auto || left_out || (mine && store.answered(&m)?) {
             continue;
         }
         // Those with large files take long to get
@@ -579,6 +579,7 @@ impl App {
         };
         let style = self.style_for(&task, place);
         let post = self.post.clone();
+        let with_files = self.config.agent_files && reads_files(&task);
         if place == For::Panel {
             let wide = matches!(task, Ask::Mailbox(..) | Ask::Waiting | Ask::Silent | Ask::Brief | Ask::Sort);
             if self.panel.wide && !wide {
@@ -621,7 +622,8 @@ impl App {
                     format!(" Up to {most} that you have written go along, for the tone.")
                 });
             }
-            if self.config.agent_files && reads_files(&task) && (wide || self.open_files() > 0) {
+            let any = |p: &Post| letters.0.iter().any(|l| p.store.files_with(l.message).is_ok_and(|v| v.iter().any(readable)));
+            if with_files && (matches!(task, Ask::Mailbox(..)) || post.as_ref().is_some_and(any)) {
                 words.push_str(tr(" Bilagor läses också.", " Files are read too."));
             }
             self.panel.said.push(Said::Note(words));
@@ -629,7 +631,6 @@ impl App {
         if let Some(w) = self.writing.as_mut().filter(|_| place == For::Draft) {
             w.busy = true;
         }
-        let with_files = self.config.agent_files && reads_files(&task);
         self.panel.turn += 1;
         let turn = self.panel.turn;
         let (stop, stopped) = oneshot::channel();

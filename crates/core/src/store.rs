@@ -784,6 +784,30 @@ impl Store {
 
     /// From this number and up, all that is in the folder is known. Below it
     /// only what has been searched for. 0: nothing has been fetched yet.
+    pub fn answered(&self, m: &Message) -> R<bool> {
+        answered(&self.r(), m.thread, &m.head)
+    }
+
+    /// The files of a message that has been fetched, but for those in its text.
+    pub fn files_with(&self, message: i64) -> R<Vec<Attachment>> {
+        let c = self.r();
+        let mut q = c
+            .prepare(
+                "SELECT place, name, mime, size FROM attachments WHERE hash = (SELECT hash FROM messages WHERE id = ?1) ORDER BY place",
+            )
+            .map_err(e)?;
+        let v = q.query_map([message], |r| {
+            Ok(Attachment {
+                index: usize::try_from(r.get::<_, i64>(0)?).unwrap_or_default(),
+                name: r.get(1)?,
+                mime: r.get(2)?,
+                size: r.get::<_, i64>(3)?.unsigned_abs(),
+                inline: false,
+            })
+        });
+        v.map_err(e)?.collect::<Result<_, _>>().map_err(e)
+    }
+
     pub fn floor(&self, folder: i64) -> R<u32> {
         self.r().query_row("SELECT floor FROM folders WHERE id = ?1", [folder], |r| r.get(0)).map_err(e)
     }
@@ -903,13 +927,7 @@ impl Store {
                     .optional()
                     .map_err(e)?;
                 // It may have been answered before the copy of it came
-                let answered = "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder WHERE m.thread = ?1 AND m.date >= ?2 AND f.role NOT IN (1, 5) AND m.from_email != ?3 AND NOT COALESCE(json_extract(m.head, '$.auto'), 0) LIMIT 1";
-                if at.is_some()
-                    && t.query_row(answered, params![thread, head.date, head.from.email.to_lowercase()], |_| Ok(()))
-                        .optional()
-                        .map_err(e)?
-                        .is_none()
-                {
+                if at.is_some() && !answered(&t, thread, &head)? {
                     t.execute("UPDATE messages SET snoozed = ?2 WHERE id = ?1", params![id, at]).map_err(e)?;
                 }
             } else if role != Role::Drafts && !head.auto {
@@ -1431,7 +1449,8 @@ impl Store {
             ))
         });
         let rows: Vec<_> = rows.map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
-        let mut of = c.prepare_cached("SELECT m.head, m.preview, m.account, m.answered, f.role FROM messages m JOIN folders f ON f.id = m.folder WHERE m.thread = ?1 AND (f.role NOT IN (3, 4, 5) OR m.id = ?2) GROUP BY m.hash ORDER BY m.date, m.id").map_err(e)?;
+        let mut of = c.prepare_cached("SELECT m.head, m.preview, m.account, m.answered, MIN(f.role), MAX(f.role = 1) FROM messages m JOIN folders f ON f.id = m.folder WHERE m.thread = ?1 AND (f.role NOT IN (3, 4, 5) OR m.id = ?2) GROUP BY m.hash ORDER BY m.date, m.id").map_err(e)?;
+        let of_sent = f.view == View::Role(Role::Sent);
         let mut out = Vec::with_capacity(rows.len());
         for (thread, date, ids, seen, starred, files, kind, snoozed, newest, unanswered, muted) in rows {
             let all = of.query_map([thread, newest], |r| {
@@ -1440,7 +1459,12 @@ impl Store {
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, bool>(3)?,
-                    Role::from_number(r.get(4)?),
+                    // At Gmail what is sent is among all the mail too. One to
+                    // oneself is in the inbox, and is a letter there
+                    match (r.get(4)?, r.get(5)?) {
+                        (role, true) if role != 0 || of_sent => Role::Sent,
+                        (role, _) => Role::from_number(role),
+                    },
                 ))
             });
             let all: Vec<(Head, String, i64, bool, Role)> = all
@@ -1449,11 +1473,11 @@ impl Store {
                 .collect::<Result<_, _>>()
                 .map_err(e)?;
             // Among what is sent, it is about what the user wrote and to whom
-            let own = all.iter().rev().find(|(.., r)| *r == Role::Sent).filter(|_| matches!(f.view, View::Role(Role::Sent)));
+            let own = all.iter().rev().find(|(.., r)| *r == Role::Sent).filter(|_| of_sent);
             let Some((head, preview, account, ..)) = own.or(all.last()) else { continue };
             // The face is that of the last one who wrote and is not the user
             let other = all.iter().rev().find(|(.., r)| *r != Role::Sent).unwrap_or(all.last().expect("not empty"));
-            let sent = matches!(f.view, View::Role(Role::Sent)) || other.4 == Role::Sent;
+            let sent = of_sent || other.4 == Role::Sent;
             let from = if sent { head.to.first().unwrap_or(&head.from).clone() } else { other.0.from.clone() };
             out.push(Row {
                 thread,
@@ -2589,6 +2613,13 @@ fn words_of(t: &Connection, hash: &str, body: &message::Body) -> R<String> {
     Ok(s)
 }
 
+/// Whether somebody else has written in the conversation since. Also what has
+/// been thrown away is an answer.
+fn answered(c: &Connection, thread: i64, h: &Head) -> R<bool> {
+    let any = "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder WHERE m.thread = ?1 AND m.date >= ?2 AND f.role NOT IN (1, 5) AND m.from_email != ?3 AND NOT COALESCE(json_extract(m.head, '$.auto'), 0) LIMIT 1";
+    c.query_row(any, params![thread, h.date, h.from.email.to_lowercase()], |_| Ok(())).optional().map(|o| o.is_some()).map_err(e)
+}
+
 /// All that are the same message, in different folders.
 fn index_all(t: &Connection, hash: &str, body: &message::Body) -> R<()> {
     let words = words_of(t, hash, body)?;
@@ -3033,13 +3064,22 @@ mod tests {
         s.arrived(inb, &[arrived(9, "Bo <bo@b.se>", "Re: Möte", "4", "<1> <2>", "")]).unwrap();
         assert_eq!((inbox(&s).len(), inbox(&s)[0].count), (1, 4));
         // Among what is sent it is told what the user wrote, though it has been
-        // answered
+        // answered. At Gmail it may be seen among all the mail first
+        s.arrived(all, &[arrived(6, "jag@exempel.se", "Re: Möte", "5", "<1>", "")]).unwrap();
+        s.arrived(sent, &[arrived(6, "jag@exempel.se", "Re: Möte", "5", "<1>", "")]).unwrap();
         for m in s.thread(m.thread).unwrap() {
             s.set_body(m.id, format!("From: a@b.se\r\n\r\nsagt i {:?}", m.role).as_bytes()).unwrap();
         }
         let v = s.list(&Filter::new(View::Role(Role::Sent))).unwrap();
-        assert_eq!((v.len(), v[0].preview.as_str(), v[0].count), (1, "sagt i Sent", 4));
-        assert_eq!(inbox(&s)[0].preview, "sagt i Inbox");
+        assert_eq!((v.len(), v[0].preview.as_str(), v[0].count), (1, "sagt i Sent", 5));
+        let v = inbox(&s);
+        assert_eq!((v[0].preview.as_str(), v[0].people.as_str()), ("sagt i Inbox", tr("Anna, Bo, jag", "Anna, Bo, me")));
+        // An answer that is thrown away is an answer
+        let v = s.thread(m.thread).unwrap();
+        let of = |id: &str| v.iter().find(|m| m.head.message_id == id).unwrap();
+        assert!(s.answered(of("5")).unwrap());
+        s.move_to(&[of("4").id], Role::Trash, 0).unwrap();
+        assert!(s.answered(of("5")).unwrap() && !s.answered(&Message { thread: 999, ..of("5").clone() }).unwrap());
     }
 
     #[test]

@@ -35,6 +35,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Sök i samtalet som är öppet, och gå från träff till träff | Gmail, Apple Mail | Ctrl+F |
 | Gör någon till favorit: mejlen är alltid viktiga, och du kan få aviseringar bara från favoriter | Apple Mail, Outlook | |
 | Alla bilagor i en lista, med små bilder | Yahoo Mail, Spark | Ctrl+7 |
+| Läs texten i en PDF eller ett Word-dokument här, utan att öppna filen | Gmail, Outlook | |
 | Bilder visas direkt i mejlet, och stora i fönstret | Gmail, Apple Mail | |
 | Tryck på en avsändare: era senaste samtal, filer och hur länge ni har skrivit | Outlook, Spark | |
 | Ett mejl som ligger bifogat, eller en `.eml`-fil, öppnas här | Thunderbird, Outlook | |
@@ -151,8 +152,7 @@ kuvert --quit
   som går någon annanstans och namn som ser ut som en annan adress.
 - **Länkar** visas med sin riktiga adress innan de öppnas, om något är konstigt.
   Spårningsdelar i länken tas bort.
-- **Bilagor som agenten läser** öppnas i en egen process, som bara får själva
-  filen och inte mer än 1 GB minne och tio sekunder.
+- **Texten i bilagor** läses av en egen process, som bara får själva filen och inte mer än 1 GB minne och tio sekunder.
 - **Farliga bilagor** (program och skript) öppnas inte, bara sparas.
 - Mejlen du skickar avslöjar varken datorns namn eller vilket program du har.
 

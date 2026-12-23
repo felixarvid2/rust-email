@@ -19,7 +19,7 @@ use kuvert_core::html::{self, Block, Kind, Source, Span};
 use kuvert_core::message::{self, Attachment, Auth, Body, Category};
 use kuvert_core::store::{self, Role, Store};
 use kuvert_core::trust::{Level, Note};
-use kuvert_core::{calendar, codes, files, links, remote, size, sv, tr, trust, when};
+use kuvert_core::{calendar, codes, files, links, paper as words, remote, size, sv, tr, trust, when};
 
 use crate::app::{App, Menu, Message, Place, Task, blocking, future, launch, message};
 use crate::art;
@@ -33,6 +33,8 @@ use crate::style::{Look, act, alpha, color, fill, gap, icon_button, line, mix, q
 const LINE: f32 = 780.0;
 /// Of the conversation, the last ones are enough to begin with.
 const MOST: usize = 60;
+/// Bytes of the words in a file that are shown.
+const MOST_WORDS: usize = 40_000;
 /// So many of the files of a message are shown as pictures.
 const SHOWN: usize = 12;
 
@@ -179,6 +181,9 @@ pub enum ReaderMessage {
     Looked(i64, usize, String, Option<Picture>),
     OpenFile(i64, usize),
     SaveFile(i64, usize),
+    /// Shows the words in it here, without another program.
+    Words(i64, usize),
+    WordsRead(i64, usize, String, Result<String, String>),
     SaveAll(i64),
     Saved(Result<String, String>),
     Original(i64),
@@ -451,6 +456,27 @@ impl App {
                     |r| say(ReaderMessage::Saved(r)),
                 )
             }
+            ReaderMessage::Words(id, i) => {
+                let Some(a) = self.file(id, i) else { return Task::none() };
+                blocking(
+                    move || words::apart(&file_of(&post.store, raw.as_deref(), id, i)?),
+                    move |r| say(ReaderMessage::WordsRead(id, i, a.name.clone(), r)),
+                )
+            }
+            ReaderMessage::WordsRead(id, i, name, Ok(mut words)) => {
+                if words.is_empty() {
+                    return self.say(tr(
+                        "Det finns ingen text i filen. Den kan vara en bild.",
+                        "There is no text in the file. It may be a picture.",
+                    ));
+                }
+                if words.len() > MOST_WORDS {
+                    words.truncate(words.floor_char_boundary(MOST_WORDS));
+                    words.push_str(" […]");
+                }
+                self.ask(Dialog::Words(id, i, name, words))
+            }
+            ReaderMessage::WordsRead(.., Err(e)) => self.say(e),
             ReaderMessage::SaveFile(id, i) => self.save_files(id, self.file(id, i).into_iter().collect()),
             ReaderMessage::SaveAll(id) => {
                 let Some((_, Some(r))) = find(self, id) else { return Task::none() };
@@ -1288,7 +1314,12 @@ fn attachments(look: Look, id: i64, r: &Read) -> Option<Element<'_, Message>> {
             false,
             Some(say(ReaderMessage::SaveFile(id, a.index))),
         );
-        let both = row::with_capacity(2).push(open).push(save).align_y(Vertical::Center);
+        let mut both = row::with_capacity(3).push(open).align_y(Vertical::Center);
+        if a.size <= words::LARGEST && words::readable(&a.name, &a.mime) {
+            let tip = tr("Läs texten här, utan att öppna filen", "Read the text here, without opening the file");
+            both = both.push(icon_button(look, "image-red-eye-symbolic", tip.into(), false, Some(say(ReaderMessage::Words(id, a.index)))));
+        }
+        let both = both.push(save);
         let mut one = column::with_capacity(2).push(both);
         if let Some(p) = pictures.get(&a.index) {
             let i = image(p.handle.clone()).content_fit(ContentFit::ScaleDown).width(Length::Shrink).height(Length::Shrink);
