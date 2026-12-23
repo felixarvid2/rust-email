@@ -42,6 +42,7 @@ pub enum Cmd {
     Events,
     Brief,
     Waiting,
+    Silent,
     Tidy,
     Sync,
     Lists,
@@ -67,7 +68,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 58] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -103,6 +104,7 @@ impl Cmd {
         Self::Events,
         Self::Brief,
         Self::Waiting,
+        Self::Silent,
         Self::Tidy,
         Self::Sync,
         Self::Lists,
@@ -164,6 +166,7 @@ impl Cmd {
             Self::Events => tr("Till kalendern", "To the calendar"),
             Self::Brief => tr("Dagens post i korthet", "The day's mail in short"),
             Self::Waiting => tr("Vem väntar på svar?", "Who waits for an answer?"),
+            Self::Silent => tr("Vem har inte svarat mig?", "Who has not answered me?"),
             Self::Tidy => tr("Städa inkorgen", "Tidy the inbox"),
             Self::Sync => tr("Hämta mejl", "Get mail"),
             Self::OnlyUnread => tr("Visa bara olästa", "Show only unread"),
@@ -200,6 +203,7 @@ impl Cmd {
                 | Self::Events
                 | Self::Brief
                 | Self::Waiting
+                | Self::Silent
                 | Self::Tidy
         )
     }
@@ -231,7 +235,7 @@ impl Cmd {
             Self::Choose | Self::ChooseAll => "object-select-symbolic",
             Self::Find | Self::FindHere => "system-search-symbolic",
             Self::Palette | Self::Keys => "input-keyboard-symbolic",
-            Self::Agent | Self::Summary | Self::Replies | Self::Brief | Self::Waiting | Self::Tidy => "kuvert:agent",
+            Self::Agent | Self::Summary | Self::Replies | Self::Brief | Self::Waiting | Self::Silent | Self::Tidy => "kuvert:agent",
             Self::Translate => "kuvert:translate",
             Self::Check => "kuvert:shield",
             Self::Events => "kuvert:calendar",

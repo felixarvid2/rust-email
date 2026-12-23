@@ -84,7 +84,8 @@ Finns agenten från LFS-bygget (`/etc/ai/agent.toml`) på datorn kan den:
 - **översätta** ett mejl
 - bedöma om ett mejl **är äkta**
 - berätta om **dagens post** i korthet
-- ta reda på **vem som väntar på svar**, det mest brådskande först
+- ta reda på **vem som väntar på svar**, det mest brådskande först, och **vem som
+  inte har svarat dig**
 - **hitta datum och tider** i ett mejl och göra dem till händelser, som du
   lägger i Google Kalender eller Outlook med ett tryck, eller sparar som fil
 - **städa inkorgen**: förslag för varje mejl, som du bockar av

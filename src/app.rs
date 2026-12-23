@@ -2020,9 +2020,15 @@ impl App {
             Cmd::Find | Cmd::FindHere => text_input::focus(find_id()),
             Cmd::Palette => self.open_palette(),
             Cmd::Agent => self.toggle_panel(),
-            Cmd::Summary | Cmd::Replies | Cmd::Translate | Cmd::Check | Cmd::Events | Cmd::Brief | Cmd::Waiting | Cmd::Tidy => {
-                self.ask_for(c)
-            }
+            Cmd::Summary
+            | Cmd::Replies
+            | Cmd::Translate
+            | Cmd::Check
+            | Cmd::Events
+            | Cmd::Brief
+            | Cmd::Waiting
+            | Cmd::Silent
+            | Cmd::Tidy => self.ask_for(c),
             Cmd::Sync => {
                 if let Some(p) = &self.post {
                     p.job(Job::All(Command::Sync));

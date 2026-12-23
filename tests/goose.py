@@ -89,6 +89,9 @@ def answer(text):
             if "Lina" in l:
                 v.insert(0, {"id": i, "why": "Vill ha ditt besked om testet senast i morgon"})
         return json.dumps(v, ensure_ascii=False)
+    if "that nobody has answered" in task:
+        asked = enumerate(re.findall(r"--- Letter \d+[^\n]*---\nFrom: .*\nTo: (.*)\nDate: .*\nSubject: (.*)", text), 1)
+        return json.dumps([{"id": i, "why": "Om bilen går att låna den 28:e"} for i, (_, s) in asked if "Bilen" in s], ensure_ascii=False)
     if "user's calendar" in task:
         return json.dumps(EVENTS, ensure_ascii=False)
     if "three different replies" in task:

@@ -108,16 +108,26 @@ impl Style {
 }
 
 /// What people have written in the last month, that the user has not
-/// answered: the last letter of each conversation.
+/// answered: the last letter of each conversation. Or, if they are `mine`,
+/// what the user has written that nobody has.
 #[allow(clippy::type_complexity)]
-fn unanswered(store: &store::Store, account: Option<i64>, own: &[String]) -> Result<(Vec<Letter>, Vec<(i64, String, String)>), String> {
-    let mut f = store::Filter::new(View::Role(Role::Inbox));
-    (f.account, f.category, f.limit) = (account, Some(kuvert_core::message::Category::Main), 150);
+fn unanswered(
+    store: &store::Store,
+    account: Option<i64>,
+    own: &[String],
+    mine: bool,
+) -> Result<(Vec<Letter>, Vec<(i64, String, String)>), String> {
+    let mut f = store::Filter::new(View::Role(if mine { Role::Sent } else { Role::Inbox }));
+    (f.account, f.category, f.limit) = (account, (!mine).then_some(kuvert_core::message::Category::Main), 150);
     let since = when::now() - 30 * 86_400;
     let (mut letters, mut rows) = (vec![], vec![]);
     for r in store.list(&f)?.into_iter().filter(|r| r.date > since) {
-        let Some(m) = store.thread(r.thread)?.pop() else { continue };
-        if m.head.auto || m.flags.answered || own.iter().any(|o| m.head.from.is(o)) {
+        let Some(m) = store.thread(r.thread)?.into_iter().rfind(|m| !mine || m.role != Role::Drafts) else { continue };
+        let is_own = own.iter().any(|o| m.head.from.is(o));
+        let to_others = || m.head.to.iter().chain(&m.head.cc).any(|a| !own.iter().any(|o| a.is(o)));
+        // Nobody has to answer the same day
+        let left_out = if mine { !is_own || !to_others() || m.head.date > when::now() - 86_400 } else { is_own || m.flags.answered };
+        if m.head.auto || left_out {
             continue;
         }
         // Those with large files take long to get
@@ -125,9 +135,11 @@ fn unanswered(store: &store::Store, account: Option<i64>, own: &[String]) -> Res
         let text = raw.map_or(r.preview, |raw| kuvert_core::message::body(&raw).page.words_for_agent(false));
         letters.push(Letter {
             from: m.head.from.full(),
+            to: kuvert_core::address::write_list(&m.head.to),
             date: when::full(m.head.date),
             subject: r.subject.clone(),
             text,
+            mine,
             ..Letter::default()
         });
         rows.push((r.thread, r.people, r.subject));
@@ -136,7 +148,11 @@ fn unanswered(store: &store::Store, account: Option<i64>, own: &[String]) -> Res
         }
     }
     if rows.is_empty() {
-        return Err(tr("Allt är besvarat.", "Everything is answered.").into());
+        return Err(match mine {
+            true => tr("Allt du har skickat är besvarat.", "All that you have sent is answered."),
+            false => tr("Allt är besvarat.", "Everything is answered."),
+        }
+        .into());
     }
     // The newest last: if it is too much, it is the oldest that is left out
     letters.reverse();
@@ -313,10 +329,11 @@ impl App {
             Cmd::Events => Ask::Events,
             Cmd::Brief => Ask::Brief,
             Cmd::Waiting => Ask::Waiting,
+            Cmd::Silent => Ask::Silent,
             _ => Ask::Sort,
         };
         // One in the list is opened first, so that it is seen what it is about
-        let about_one = !matches!(task, Ask::Brief | Ask::Sort | Ask::Waiting);
+        let about_one = !matches!(task, Ask::Brief | Ask::Sort | Ask::Waiting | Ask::Silent);
         if about_one && self.open.is_none() {
             let Some(t) = self.cursor else { return self.say(tr("Välj ett mejl först.", "Choose a message first.")) };
             let open = self.open_thread(t);
@@ -369,7 +386,7 @@ impl App {
                 if let Some(r) = self.panel.running.as_mut().filter(|r| r.turn == turn) {
                     r.text.push_str(&s);
                     // Lists for the program are shown when they are whole
-                    if r.place == For::Panel && !matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events | Ask::Waiting) {
+                    if r.place == For::Panel && !matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events | Ask::Waiting | Ask::Silent) {
                         let page = markdown::Content::parse(&r.text);
                         match self.panel.said.last_mut() {
                             Some(Said::Answer(t, p)) => (*t, *p) = (r.text.clone(), page),
@@ -516,7 +533,7 @@ impl App {
         let style = self.style_for(&task, place);
         let post = self.post.clone();
         if place == For::Panel {
-            let wide = matches!(task, Ask::Mailbox(..) | Ask::Waiting | Ask::Brief | Ask::Sort);
+            let wide = matches!(task, Ask::Mailbox(..) | Ask::Waiting | Ask::Silent | Ask::Brief | Ask::Sort);
             if self.panel.wide && !wide {
                 // What was said is about something else than the conversation
                 self.panel.said.clear();
@@ -536,6 +553,8 @@ impl App {
                 }
                 _ if task == Ask::Waiting && sv() => format!("Obesvarade mejl från den senaste månaden läses av {to}."),
                 _ if task == Ask::Waiting => format!("Unanswered messages from the last month are read by {to}."),
+                _ if task == Ask::Silent && sv() => format!("Det du har skickat den senaste månaden utan att få svar läses av {to}."),
+                _ if task == Ask::Silent => format!("What you have sent in the last month without an answer is read by {to}."),
                 _ if matches!(task, Ask::Mailbox(..)) && sv() => {
                     format!("Frågan går till {to}, som säger vad Kuvert ska söka efter och sedan läser det som hittas.")
                 }
@@ -580,8 +599,8 @@ impl App {
                     }
                     let url = setup.url;
                     let made = tokio::task::spawn_blocking(move || {
-                        if let (Ask::Waiting, Some(p)) = (&task, &post) {
-                            (letters, rows) = unanswered(&p.store, account, &own)?;
+                        if let (Ask::Waiting | Ask::Silent, Some(p)) = (&task, &post) {
+                            (letters, rows) = unanswered(&p.store, account, &own, task == Ask::Silent)?;
                         }
                         let style = post.zip(style).map(|(p, s)| s.letters(&p.store)).unwrap_or_default();
                         ask::prompt(&task, &letters, &style, &redactor).map(|p| (p, rows))
@@ -648,7 +667,7 @@ impl App {
             };
             return Ok((vec![l], vec![]));
         }
-        if matches!(task, Ask::Waiting | Ask::Mailbox(..)) {
+        if matches!(task, Ask::Waiting | Ask::Silent | Ask::Mailbox(..)) {
             // They are looked for later: it takes a while
             return none;
         }
@@ -756,9 +775,13 @@ impl App {
                 }
                 None => self.trouble(For::Panel, odd()),
             },
-            (For::Panel, Ask::Waiting) => match ask::waiting(&answer, run.rows.len()) {
+            (For::Panel, Ask::Waiting | Ask::Silent) => match ask::waiting(&answer, run.rows.len()) {
                 Some(v) if v.is_empty() => {
-                    self.panel.said.push(Said::Note(tr("Ingen väntar på svar.", "Nobody waits for an answer.").into()));
+                    self.panel.said.push(Said::Note(if run.task == Ask::Waiting {
+                        tr("Ingen väntar på svar.", "Nobody waits for an answer.").into()
+                    } else {
+                        tr("Du väntar inte på svar från någon.", "You are not waiting for an answer from anybody.").into()
+                    }));
                     Task::none()
                 }
                 Some(v) => {
@@ -875,7 +898,8 @@ impl App {
             c = c.push(consent(look, reader));
         }
         if p.running.as_ref().is_some_and(|r| {
-            r.place == For::Panel && (r.text.is_empty() || matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events | Ask::Waiting))
+            r.place == For::Panel
+                && (r.text.is_empty() || matches!(r.task, Ask::Replies | Ask::Sort | Ask::Events | Ask::Waiting | Ask::Silent))
         }) {
             c = c.push(quiet(look, tr("Agenten tänker …", "The agent is thinking …")));
         }
@@ -911,7 +935,7 @@ impl App {
             let all: &[Cmd] = if self.open.is_some() {
                 &[Cmd::Summary, Cmd::Replies, Cmd::Events, Cmd::Translate, Cmd::Check]
             } else {
-                &[Cmd::Brief, Cmd::Waiting, Cmd::Tidy]
+                &[Cmd::Brief, Cmd::Waiting, Cmd::Silent, Cmd::Tidy]
             };
             for c in all {
                 more = more.push(choice(look, c.title(), false, Message::Do(*c)));
@@ -963,6 +987,10 @@ impl App {
                         "Obesvarade mejl från den senaste månaden, det mest brådskande först.",
                         "Unanswered messages from the last month, the most pressing first.",
                     ),
+                ),
+                (
+                    Cmd::Silent,
+                    tr("Det du har frågat om eller bett om, och inte fått svar på.", "What you have asked for, and got no answer to."),
                 ),
                 (
                     Cmd::Tidy,
