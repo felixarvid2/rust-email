@@ -416,6 +416,9 @@ struct Style {
     lists: u8,
     heading: u8,
     pre: bool,
+    /// The lines are as they are written, though it is not `pre`.
+    lines: bool,
+    faint: Faint,
 }
 
 struct Layout {
@@ -423,6 +426,8 @@ struct Layout {
     spans: Vec<Span>,
     marker: Option<String>,
     hidden: HashSet<String>,
+    /// What a <style> says of ".class", "#id" and "tag".
+    faint: HashMap<String, Faint>,
     /// Quotes of the known mail programs, by the block they begin at.
     known: Option<usize>,
     /// The tables that this is within, with the blocks that are their rows.
@@ -450,6 +455,7 @@ pub fn from_html_until(html: &str, end: Instant) -> Page {
         spans: vec![],
         marker: None,
         hidden: HashSet::new(),
+        faint: HashMap::new(),
         known: None,
         tables: vec![],
         loose: vec![],
@@ -499,17 +505,54 @@ fn hides(style: &str) -> bool {
     let tiny = |k: &str, below: f32| css(&style, k).and_then(number).is_some_and(|n| n <= below);
     let away = |k: &str| css(&style, k).and_then(|v| v.strip_prefix('-')).and_then(number).is_some_and(|n| n >= 500.0);
     is("display", "none")
-        || is("color", "transparent")
-        || css(&style, "font")
-            .is_some_and(|f| f.split_whitespace().any(|w| w.starts_with("0/") || matches!(w, "0" | "0px" | "0pt" | "0em")))
         || away("text-indent")
         || (matches!(css(&style, "position"), Some("absolute" | "fixed")) && (away("left") || away("top")))
         || matches!(css(&style, "visibility"), Some("hidden" | "collapse"))
-        || is("mso-hide", "all") && tiny("font-size", 2.0)
-        || tiny("font-size", 2.0)
         || tiny("opacity", 0.05)
         || (tiny("max-height", 1.0) && css(&style, "overflow") == Some("hidden"))
         || (tiny("height", 0.0) && css(&style, "overflow") == Some("hidden"))
+}
+
+/// Whether the letters are too small to be seen, or have no colour, if it says
+/// anything of that. What is within goes by it until it says something else:
+/// many letters have a box without size around all that is to be read.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Faint {
+    small: Option<bool>,
+    clear: Option<bool>,
+}
+
+impl Faint {
+    fn of(style: &str) -> Self {
+        let style = style.to_lowercase();
+        // The size is the first in it that is one: "bold 14px/1.5 Arial"
+        let short = css(&style, "font").and_then(|f| {
+            let mut all = f.split_whitespace().map(|w| w.split('/').next().unwrap_or(w));
+            all.find(|w| *w == "0" || w.starts_with(|c: char| c.is_ascii_digit() || c == '.') && w.ends_with(|c: char| !c.is_ascii_digit()))
+        });
+        Self {
+            small: css(&style, "font-size").or(short).and_then(is_small),
+            clear: css(&style, "color").map(|c| c == "transparent" || c.replace(' ', "").ends_with(",0)") && c.starts_with("rgba")),
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self { small: self.small.or(other.small), clear: self.clear.or(other.clear) }
+    }
+}
+
+/// None if it goes by what it is within.
+fn is_small(size: &str) -> Option<bool> {
+    let end = size.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(size.len());
+    let Ok(n) = size[..end].parse::<f32>() else {
+        return matches!(size, "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "initial").then_some(false);
+    };
+    match size[end..].trim() {
+        "em" => (n <= 0.1).then_some(true),
+        "%" => (n <= 10.0).then_some(true),
+        "rem" => Some(n <= 0.1),
+        _ => Some(n <= 2.0),
+    }
 }
 
 impl Layout {
@@ -529,6 +572,14 @@ impl Layout {
                 }
             }
             for r in RULE.captures_iter(&without_at_rules(&sheet)) {
+                let faint = Faint::of(&r[2]);
+                if faint != Faint::default() && self.faint.len() < 5_000 {
+                    for s in r[1].split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.contains([' ', ':', '>', '[', '+', '~'])) {
+                        let place = if s.contains('.') { s.find('.').unwrap_or(0) } else { 0 };
+                        let old = self.faint.get(&s[place..]).copied().unwrap_or_default();
+                        self.faint.insert(s[place..].into(), faint.or(old));
+                    }
+                }
                 if hides(&r[2]) {
                     for s in r[1].split(',').map(str::trim).filter(|s| !s.contains([' ', ':', '>', '[', '+', '~'])) {
                         // .a, p.a and #a, but not .a.b, which is only some of them
@@ -553,6 +604,16 @@ impl Layout {
             || attr(h, "hidden").is_some()
             || attr(h, "class").is_some_and(|c| c.to_lowercase().split_whitespace().any(|c| self.hidden.contains(c)))
             || attr(h, "id").is_some_and(|i| self.hidden.contains(&format!("#{}", i.to_lowercase())))
+    }
+
+    fn faint(&self, name: &str, style: &str, class: &str, id: &str) -> Faint {
+        let said = |s: String| self.faint.get(&s).copied().unwrap_or_default();
+        let mut f = Faint::of(style);
+        if !self.faint.is_empty() {
+            f = f.or(said(format!("#{id}")));
+            f = class.split_whitespace().fold(f, |f, c| f.or(said(format!(".{c}")))).or(said(name.into()));
+        }
+        f
     }
 
     fn flush(&mut self, st: &Style) {
@@ -580,6 +641,19 @@ impl Layout {
     }
 
     fn write(&mut self, text: &str, st: &Style) {
+        if st.faint.small == Some(true) || st.faint.clear == Some(true) {
+            return;
+        }
+        if st.lines && !st.pre && text.contains('\n') {
+            let st = Style { lines: false, ..st.clone() };
+            for (i, line) in text.split('\n').enumerate() {
+                if i > 0 {
+                    self.line_ends(&st);
+                }
+                self.write(line, &st);
+            }
+            return;
+        }
         let text = visible(text);
         let mut s = String::with_capacity(text.len());
         if st.pre {
@@ -610,6 +684,19 @@ impl Layout {
                 }
                 _ => self.spans.push(n),
             }
+        }
+    }
+
+    fn line_ends(&mut self, st: &Style) {
+        if self.spans.is_empty() {
+            return;
+        }
+        // Two in a row begin a new paragraph
+        if self.spans.last().is_some_and(|s| s.text.ends_with('\n')) && !st.pre {
+            self.flush(st);
+        } else {
+            let s = Span { text: "\n".into(), link: None, ..st.span.clone() };
+            self.spans.push(s);
         }
     }
 
@@ -647,10 +734,17 @@ impl Layout {
             return;
         }
         let mut new = st.clone();
+        new.faint = self.faint(&name, &style, &class, &id).or(st.faint);
+        if name == "font" && attr(h, "size").is_some() {
+            new.faint.small = Some(false);
+        }
         match css(&style, "font-weight").map(str::to_lowercase).as_deref() {
             Some("bold" | "bolder" | "600" | "700" | "800" | "900") => new.span.bold = true,
             Some("normal" | "400" | "300") => new.span.bold = false,
             _ => {}
+        }
+        if let Some(w) = css(&style, "white-space").map(str::to_lowercase) {
+            new.lines = matches!(w.as_str(), "pre" | "pre-wrap" | "pre-line" | "break-spaces");
         }
         if css(&style, "font-style").is_some_and(|v| v.eq_ignore_ascii_case("italic")) {
             new.span.italic = true;
@@ -668,18 +762,7 @@ impl Layout {
             "script" | "style" | "head" | "title" | "meta" | "link" | "template" | "noscript" | "iframe" | "object" | "embed"
             | "applet" | "svg" | "math" | "canvas" | "video" | "audio" | "select" | "textarea" | "input" | "datalist" | "frame"
             | "frameset" => {}
-            "br" => {
-                if self.spans.is_empty() {
-                    return;
-                }
-                // Two in a row begin a new paragraph
-                if self.spans.last().is_some_and(|s| s.text.ends_with('\n')) && !st.pre {
-                    self.flush(st);
-                } else {
-                    let s = Span { text: "\n".into(), link: None, ..st.span.clone() };
-                    self.spans.push(s);
-                }
-            }
+            "br" => self.line_ends(st),
             "hr" => {
                 self.flush(st);
                 if !matches!(self.page.blocks.last(), None | Some(Block::Rule)) {
@@ -791,7 +874,26 @@ impl Layout {
                 }
                 self.button(h, from);
             }
-            _ => self.children(h, &new, depth),
+            _ => match css(&style, "display").map(str::to_lowercase).as_deref() {
+                Some("block" | "table" | "flex" | "grid" | "list-item" | "table-row") => self.block(h, st, &new, depth),
+                // They stand apart, unless each is only a letter or a figure
+                Some("inline-block" | "table-cell") if self.spans.last().is_some_and(|s| !s.text.ends_with(char::is_whitespace)) => {
+                    let (last, from) = (self.spans.len(), self.spans.iter().map(|s| s.text.len()).sum::<usize>());
+                    self.children(h, &new, depth);
+                    let long = self.spans.iter().map(|s| s.text.len()).sum::<usize>() > from + 4;
+                    if long && last <= self.spans.len() {
+                        let mut left = from;
+                        for s in &mut self.spans {
+                            if left < s.text.len() {
+                                s.text.insert(left, ' ');
+                                break;
+                            }
+                            left -= s.text.len();
+                        }
+                    }
+                }
+                _ => self.children(h, &new, depth),
+            },
         }
     }
 
@@ -1382,10 +1484,35 @@ mod tests {
             "<div style='max-height:0;overflow:hidden'>X</div>",
             "<p hidden>X</p>",
             "<div style='opacity:0'>X</div>",
+            "<div style='font-size:0'><b>X</b><div style='font-size:1em'>X</div></div>",
+            "<div style='font:0/0 a'>X</div><div style='font-size:1%'>X</div>",
+            "<div style='color:transparent'><i>X</i></div><p style='color:rgba(0, 0, 0, 0)'>X</p>",
+            "<style>.z{font-size:0} .w{color:transparent}</style><p class=z>X</p><p class='a w'>X</p>",
             "<style>.pre, .y{display:none!important}</style><div class='a pre'>X</div>",
         ] {
             assert_eq!(words(&format!("{h}<p>Synligt</p>")), "Synligt", "{h}");
         }
+        // Lines and boxes that only the style makes
+        assert_eq!(words("<span style='display:block'>Ett</span><span style='display:block'>Två</span>"), "Ett\n\nTvå");
+        assert_eq!(words("<p style='white-space:pre-wrap'>Hej\n\nRad  ett\nrad två</p><p>a\nb</p>"), "Hej\n\nRad ett\nrad två\n\na b");
+        let tile = |t: &str| format!("<span style='display:inline-block;width:30px'>{t}</span>");
+        assert_eq!(words(&["4", "8", "2"].map(tile).concat()), "482");
+        assert_eq!(words(&format!("<b>Hem</b>{}{}", tile("Om <b>oss</b>"), tile("Kontakt"))), "Hem Om oss Kontakt");
+        // The size of a box is not that of what is in it
+        for h in [
+            "<td style='font-size:0px'><div style='font-size:16px'>A</div></td>",
+            "<table><tr><td style='direction:ltr;font-size:0px;padding:20px 0'><div style='display:inline-block'><table><tr><td style='font-size:0'><div style='font-size:13px'>A</div></td></tr></table></div></td></tr></table>",
+            "<div style='font:0/0 a'><p style='font:bold 14px/1.5 Arial'>A</p></div>",
+            "<style>.z{font-size:0} .y,td{font-size:14px}</style><div class=z>X<p class=y>A</p></div>",
+            "<style>.z{font-size:0} p{font-size:1rem}</style><div class=z><p>A</p></div>",
+            "<div style='color:transparent'>X<span style='color:#000'>A</span></div>",
+            "<div style='font-size:0'><font size=2>A</font></div>",
+            "<p style='color:rgba(0,0,0,0.8);font-size:small'>A</p>",
+        ] {
+            assert_eq!(words(h), "A", "{h}");
+        }
+        let p = from_html("<div style='font-size:0'><img src='https://a.example/x.png' width=300></div>");
+        assert_eq!(p.remote().len(), 1);
         // Hidden only on small screens
         assert_eq!(words("<style>@media (max-width:600px){.m{display:none}} .n{color:red}</style><p class=m>A</p>"), "A");
         assert_eq!(words("<p>a\u{200B}b\u{202E}c</p>"), "abc");
