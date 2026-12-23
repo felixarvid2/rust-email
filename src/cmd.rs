@@ -25,6 +25,8 @@ pub enum Cmd {
     Undo,
     Next,
     Previous,
+    NextLetter,
+    LastLetter,
     Open,
     Back,
     Choose,
@@ -65,7 +67,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 57] = [
         Self::Write,
         Self::Reply,
         Self::ReplyAll,
@@ -84,6 +86,8 @@ impl Cmd {
         Self::Undo,
         Self::Next,
         Self::Previous,
+        Self::NextLetter,
+        Self::LastLetter,
         Self::Open,
         Self::Back,
         Self::Choose,
@@ -143,6 +147,8 @@ impl Cmd {
             Self::Undo => tr("Ångra", "Undo"),
             Self::Next => tr("Nästa", "Next"),
             Self::Previous => tr("Föregående", "Previous"),
+            Self::NextLetter => tr("Nästa mejl i samtalet", "Next message in the conversation"),
+            Self::LastLetter => tr("Förra mejlet i samtalet", "Previous message in the conversation"),
             Self::Open => tr("Öppna", "Open"),
             Self::Back => tr("Tillbaka", "Back"),
             Self::Choose => tr("Markera", "Select"),
@@ -218,6 +224,8 @@ impl Cmd {
             Self::Undo => "edit-undo-symbolic",
             Self::Next => "pan-down-symbolic",
             Self::Previous => "pan-up-symbolic",
+            Self::NextLetter => "pan-down-symbolic",
+            Self::LastLetter => "pan-up-symbolic",
             Self::Open | Self::NextTab => "go-next-symbolic",
             Self::Back => "go-previous-symbolic",
             Self::Choose | Self::ChooseAll => "object-select-symbolic",
@@ -261,6 +269,8 @@ impl Cmd {
             Self::Undo => ("Ctrl+Z", "z"),
             Self::Next => ("↓", "j"),
             Self::Previous => ("↑", "k"),
+            Self::NextLetter => ("", "n"),
+            Self::LastLetter => ("", "p"),
             Self::Open => ("Enter", "o"),
             Self::Back => ("Esc", "u"),
             Self::Choose => ("", "x"),

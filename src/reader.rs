@@ -52,6 +52,13 @@ impl Conversation {
         Self { thread, letters: vec![], at: None }
     }
 
+    /// To the next letter, or the one before. False when there is none.
+    pub fn turn(&mut self, by: isize) -> bool {
+        let now = self.at.and_then(|id| self.letters.iter().position(|l| l.m.id == id)).unwrap_or(self.letters.len().saturating_sub(1));
+        let to = now.checked_add_signed(by).and_then(|i| self.letters.get(i)).map(|l| l.m.id);
+        to.inspect(|id| self.look_at(*id)).is_some()
+    }
+
     pub fn look_at(&mut self, letter: i64) {
         self.at = Some(letter);
         if let Some(l) = self.letter(letter) {

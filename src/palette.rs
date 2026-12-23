@@ -80,7 +80,10 @@ impl App {
                     | Cmd::Translate
                     | Cmd::Check
             );
-            if (ai && !self.panel.installed) || (needs && !target) || matches!(c, Cmd::Palette | Cmd::Next | Cmd::Previous | Cmd::Back) {
+            if (ai && !self.panel.installed)
+                || (needs && !target)
+                || matches!(c, Cmd::Palette | Cmd::Next | Cmd::Previous | Cmd::NextLetter | Cmd::LastLetter | Cmd::Back)
+            {
                 continue;
             }
             let bonus = if needs { 6 } else { 4 };

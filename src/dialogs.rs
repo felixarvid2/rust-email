@@ -1120,17 +1120,16 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
         }
         both = both.push(c);
     }
-    let send = row::with_capacity(8)
-        .push(line(tr("Skicka", "Send")).size(13.5).width(Length::Shrink))
-        .push(key("Ctrl+Enter"))
-        .push(line(tr("Skicka och arkivera", "Send and archive")).size(13.5).width(Length::Shrink))
-        .push(key("Ctrl+Shift+Enter"))
-        .push(line(tr("Ångra det skrivna", "Undo what was written")).size(13.5).width(Length::Shrink))
-        .push(key("Ctrl+Z"))
-        .push(line(tr("Fet, kursiv", "Bold, italic")).size(13.5).width(Length::Shrink))
-        .push(key("Ctrl+B, I"))
-        .spacing(10)
-        .align_y(Vertical::Center);
+    let mut send = row::with_capacity(4).spacing(16);
+    for (words, keys) in [
+        (tr("Skicka", "Send"), "Ctrl+Enter"),
+        (tr("Skicka och arkivera", "Send and archive"), "Ctrl+Shift+Enter"),
+        (tr("Ångra det skrivna", "Undo what was written"), "Ctrl+Z"),
+        (tr("Fet, kursiv", "Bold, italic"), "Ctrl+B, I"),
+    ] {
+        let one = row::with_capacity(2).push(line(words).size(13.5).width(Length::Shrink)).push(key(keys));
+        send = send.push(one.spacing(8).align_y(Vertical::Center));
+    }
     let search = tr(
         "Sök med från: till: ämne: har:bilaga är:oläst är:stjärnmärkt efter:2026-01-31 före:2026-12-31 i:skickat i:papperskorgen större:5M. Citattecken håller ihop ord, och ett minus först utesluter: -från:bo",
         "Search with from: to: subject: has:attachment is:unread is:starred after:2026-01-31 before:2026-12-31 in:sent in:trash larger:5M. Quotes keep words together, and a minus first leaves out: -from:bo",
@@ -1138,7 +1137,7 @@ fn keys_view<'a>(look: Look) -> Element<'a, Message> {
     column::with_capacity(4)
         .push(title(Cmd::Keys.title()))
         .push(container(scroll(container(both).padding([0, 14, 0, 0]))).max_height(500.0))
-        .push(send)
+        .push(send.wrap())
         .push(quiet(look, search))
         .spacing(14)
         .into()

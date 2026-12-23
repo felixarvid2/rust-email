@@ -1832,6 +1832,13 @@ impl App {
             Cmd::Undo => self.undo(),
             Cmd::Next => self.step(1),
             Cmd::Previous => self.step(-1),
+            Cmd::NextLetter | Cmd::LastLetter if self.writing.is_none() => {
+                // The words that are looked for have a place of their own
+                self.seek = None;
+                let there = self.open.as_mut().is_some_and(|o| o.turn(if c == Cmd::NextLetter { 1 } else { -1 }));
+                if there { crate::seek::to_hit() } else { Task::none() }
+            }
+            Cmd::NextLetter | Cmd::LastLetter => Task::none(),
             Cmd::Open => match self.cursor.or(self.rows.first().map(|r| r.thread)) {
                 Some(t) => self.open_thread(t),
                 None => Task::none(),
