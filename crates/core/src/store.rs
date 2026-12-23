@@ -1067,8 +1067,11 @@ impl Store {
             and.push("m.id NOT IN (SELECT rowid FROM words WHERE words MATCH ?)".into());
             args.push(w.into());
         }
+        // An answer that is only begun does not make a conversation newer
+        let newest =
+            if f.view == View::Everywhere { "COALESCE(MAX(CASE WHEN f.role != 5 THEN m.sort END), MAX(m.sort))" } else { "MAX(m.sort)" };
         let sql = format!(
-            "SELECT m.thread, MAX(m.sort), group_concat(m.id), MIN(m.seen), MAX(m.starred), MAX(m.files), MIN({KIND}), MIN(m.snoozed), m.id, MAX(m.back AND f.role = 1), EXISTS(SELECT 1 FROM muted u WHERE u.account = m.account AND u.thread = m.thread) FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN senders s ON s.email = m.from_email WHERE {} GROUP BY m.thread ORDER BY MAX(m.sort) DESC, m.thread DESC LIMIT {}",
+            "SELECT m.thread, {newest}, group_concat(m.id), MIN(m.seen), MAX(m.starred), MAX(m.files), MIN({KIND}), MIN(m.snoozed), m.id, MAX(m.back AND f.role = 1), EXISTS(SELECT 1 FROM muted u WHERE u.account = m.account AND u.thread = m.thread) FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN senders s ON s.email = m.from_email WHERE {} GROUP BY m.thread ORDER BY {newest} DESC, m.thread DESC LIMIT {}",
             and.join(" AND "),
             f.limit
         );

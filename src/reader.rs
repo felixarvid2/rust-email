@@ -589,12 +589,30 @@ impl App {
         }
         let page =
             container(container(all).max_width(LINE + 80.0)).padding([4, 18, 24, 18]).align_x(Horizontal::Center).width(Length::Fill);
-        column::with_capacity(3)
+        column::with_capacity(4)
             .push(self.tools(look))
             .push(self.seek_view(look))
             .push(scroll(page).id(page_id()).height(Length::Fill).width(Length::Fill))
+            .push(self.parked_view(look))
             .height(Length::Fill)
             .into()
+    }
+
+    /// The draft that was left to read this.
+    pub fn parked_view(&self, look: Look) -> Element<'_, Message> {
+        let Some(crate::app::Left { about, .. }) = &self.parked else { return gap(0.0, 0.0) };
+        let words = column::with_capacity(2)
+            .push(small(tr("Påbörjat utkast", "A draft you began")).class(color(look.dim)))
+            .push(line(about.as_str()))
+            .width(Length::Fill);
+        let r = row::with_capacity(4)
+            .push(tinted("edit-symbolic", 16, look.accent_text))
+            .push(words)
+            .push(act(look, None, tr("Fortsätt skriva", "Go on writing"), true, Some(Message::Resume)))
+            .push(icon_button(look, "window-close-symbolic", tr("Göm", "Hide").into(), false, Some(Message::Unpark)))
+            .spacing(10)
+            .align_y(Vertical::Center);
+        container(container(r).padding([8, 8, 8, 14]).class(look.floating(look.m))).padding([6, 14, 12, 14]).into()
     }
 
     fn nothing_open(&self, look: Look) -> Element<'_, Message> {

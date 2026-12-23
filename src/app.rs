@@ -121,7 +121,14 @@ pub enum Message {
     TakeBack(i64),
     SendNow(i64),
     Find(String),
+    /// The same, and the user goes on writing there.
+    FindWith(String),
+    /// For what was written then.
+    FindPeople(String, Vec<kuvert_core::address::Address>),
     Seek(SeekMessage),
+    /// Goes on with the draft that was left.
+    Resume,
+    Unpark,
     /// Asks what the search is to be called.
     KeepSearch,
     DropSearch(i64),
@@ -222,12 +229,23 @@ pub enum Undo {
     Search(String, String),
 }
 
+/// A draft that was put away: which, what it is about, and the line and
+/// column where the user was.
+#[derive(Clone)]
+pub struct Left {
+    pub id: i64,
+    pub about: String,
+    pub at: (usize, usize),
+}
+
 pub struct Find {
     pub text: String,
     /// Servers that are still looking.
     pub busy: usize,
     pub asked: bool,
     pub trouble: Option<String>,
+    /// Those that the last word can be the name of.
+    pub people: Vec<kuvert_core::address::Address>,
 }
 
 pub struct App {
@@ -272,6 +290,10 @@ pub struct App {
     /// A draft on the server that is being fetched, to be opened.
     pub going_on: Option<i64>,
     pub writing: Option<Writing>,
+    /// The last draft that was put away, and what it is about.
+    pub left: Option<Left>,
+    /// The same, when it was left to read something else.
+    pub parked: Option<Left>,
     pub panel: Panel,
     pub overlay: Option<Overlay>,
     pub menu: Option<Menu>,
@@ -281,6 +303,7 @@ pub struct App {
     pub no_smtp: HashSet<i64>,
     next_id: u64,
     pub width: f32,
+    height: f32,
     pub sidebar: bool,
     /// A g was pressed, and a place is to follow.
     after_g: bool,
@@ -388,6 +411,8 @@ impl Application for App {
             then: None,
             going_on: None,
             writing: None,
+            left: None,
+            parked: None,
             panel: Panel::new(),
             overlay: None,
             menu: None,
@@ -396,6 +421,7 @@ impl Application for App {
             no_smtp: HashSet::new(),
             next_id: 1,
             width: 1280.0,
+            height: 800.0,
             sidebar: true,
             after_g: false,
             focused: true,
@@ -461,9 +487,9 @@ impl Application for App {
     }
 
     /// Menus and what is dragged are surfaces too, and tell their size here.
-    fn on_window_resize(&mut self, id: window::Id, width: f32, _: f32) {
+    fn on_window_resize(&mut self, id: window::Id, width: f32, height: f32) {
         if self.core.main_window_id() == Some(id) {
-            self.width = width;
+            (self.width, self.height) = (width, height);
         }
     }
 
@@ -759,13 +785,25 @@ impl App {
         blocking(f, Message::Done)
     }
 
+    /// Away from what is read or written, to something else. A draft is easy to
+    /// find again: something was to be looked up for it, perhaps.
+    fn leave(&mut self) -> Task {
+        let left = self.writing.is_some();
+        let saved = self.put_away();
+        if left {
+            self.parked.clone_from(&self.left);
+        }
+        self.open = None;
+        saved
+    }
+
     pub fn open_thread(&mut self, thread: i64) -> Task {
         self.cursor = Some(thread);
         self.menu = None;
         if self.open.as_ref().is_some_and(|c| c.thread == thread) && self.writing.is_none() {
             return Task::none();
         }
-        let saved = self.put_away();
+        let saved = self.leave();
         self.open = Some(Conversation::new(thread));
         self.seek = None;
         self.panel.moved_on();
@@ -998,8 +1036,46 @@ impl App {
                 if text.trim().is_empty() && self.find.is_none() {
                     return Task::none();
                 }
-                self.find = Some(Find { text, busy: 0, asked: false, trouble: None });
-                self.turn_page()
+                // What is found is to be seen
+                let away = if self.narrow() && (self.open.is_some() || self.writing.is_some() || self.panel.open) {
+                    self.panel.open = false;
+                    self.leave()
+                } else {
+                    Task::none()
+                };
+                let begun = kuvert_core::query::begun(&text).map(str::to_string);
+                self.find = Some(Find { text: text.clone(), busy: 0, asked: false, trouble: None, people: vec![] });
+                let t = Task::batch([away, self.turn_page()]);
+                let (Some(name), Some(post)) = (begun, self.post.clone()) else { return t };
+                let find = move || post.store.people(&name, 2).unwrap_or_default();
+                Task::batch([t, blocking(find, move |v| Message::FindPeople(text, v))])
+            }
+            Message::FindWith(text) => {
+                Task::batch([self.handle(Message::Find(text)), text_input::focus(find_id()), text_input::move_cursor_to_end(find_id())])
+            }
+            Message::FindPeople(text, v) => {
+                if let Some(f) = self.find.as_mut().filter(|f| f.text == text) {
+                    f.people = v;
+                }
+                Task::none()
+            }
+            Message::Resume => {
+                let (Some(Left { id, at, .. }), Some(post)) = (self.parked.take(), &self.post) else { return Task::none() };
+                match post.store.drafts().map(|v| v.into_iter().find(|s| s.id == id && !s.elsewhere)) {
+                    Ok(Some(s)) => {
+                        let t = self.edit(s.account, s.draft, Some(id));
+                        if let Some(w) = &mut self.writing {
+                            w.go_to(at);
+                        }
+                        t
+                    }
+                    Ok(None) => self.say(tr("Utkastet finns inte kvar.", "The draft is not there any longer.")),
+                    Err(e) => self.say(e),
+                }
+            }
+            Message::Unpark => {
+                self.parked = None;
+                Task::none()
             }
             Message::Seek(m) => self.seek_update(m),
             Message::KeepSearch => {
@@ -1661,8 +1737,22 @@ impl App {
         if self.writing.is_some() {
             return Task::none();
         }
+        // A little of what was seen is seen still
+        let page = (self.height - 220.0).max(120.0);
+        let turn = |by: f32| {
+            let by = AbsoluteOffset { x: 0.0, y: by };
+            let id = if self.open.is_some() { crate::reader::page_id() } else { list_id() };
+            cosmic::iced::widget::operation::scroll_by(id, by)
+        };
+        if matches!(key, Key::Character(c) if c == " ") && self.open.is_some() && !m.control() {
+            return turn(if m.shift() { -page } else { page });
+        }
         if let Key::Named(n) = key {
             return match n {
+                Named::PageDown => turn(page),
+                Named::PageUp => turn(-page),
+                Named::Home => turn(-1e6),
+                Named::End => turn(1e6),
                 Named::ArrowDown => self.step(1),
                 Named::ArrowUp => self.step(-1),
                 Named::Enter => self.run(Cmd::Open),

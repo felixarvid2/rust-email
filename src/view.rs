@@ -9,7 +9,7 @@ use cosmic::widget::{self, button, column, container, mouse_area, row, text, tex
 use kuvert_core::engine::State;
 use kuvert_core::message::Category;
 use kuvert_core::store::{Outgoing, Role, Row, Saved, View};
-use kuvert_core::{sv, tr, when};
+use kuvert_core::{query, sv, tr, when};
 
 use crate::app::{App, INBOX, Menu, Message, Overlay, Place, find_id, list_id};
 use crate::art;
@@ -405,7 +405,8 @@ impl App {
             _ if self.rows.is_empty() => self.empty(look),
             _ => self.mail_list(look),
         };
-        column::with_capacity(2).push(head).push(body).height(Length::Fill).into()
+        let left = if self.narrow() { self.parked_view(look) } else { gap(0.0, 0.0) };
+        column::with_capacity(3).push(head).push(body).push(left).height(Length::Fill).into()
     }
 
     fn find_note<'a>(&'a self, look: Look, f: &'a crate::app::Find) -> Element<'a, Message> {
@@ -418,14 +419,36 @@ impl App {
         } else {
             tr("I mejlen på datorn. Enter söker på servern också.", "In the mail on this computer. Enter searches the server too.").into()
         };
-        let mut c = column::with_capacity(3).push(quiet(look, words)).spacing(8);
+        let mut note = row::with_capacity(2).push(container(quiet(look, words)).width(Length::Fill)).spacing(6).align_y(Vertical::Center);
         if !f.text.trim().is_empty() {
-            let (label, m) = match self.kept_search() {
-                Some(s) => (tr("Ta bort sökningen", "Remove the search"), Message::DropSearch(s.id)),
-                None => (tr("Spara sökningen", "Keep the search"), Message::KeepSearch),
+            let (icon, tip, m) = match self.kept_search() {
+                Some(s) => {
+                    ("kuvert:starred", tr("Ta bort ur de sparade sökningarna", "Remove from the kept searches"), Message::DropSearch(s.id))
+                }
+                None => ("kuvert:star", tr("Spara sökningen i sidlisten", "Keep the search in the sidebar"), Message::KeepSearch),
             };
-            c = c.push(act(look, Some("kuvert:star"), label, false, Some(m)));
+            note = note.push(icon_button(look, icon, tip.into(), false, Some(m)));
         }
+        // What can be added to the search, for those who do not know the words
+        let since = format!("{}:{}", tr("efter", "after"), when::iso_day(when::now() - 30 * 24 * 3600));
+        let after = tr("efter:", "after:");
+        let mut chips = row::with_capacity(6).spacing(4);
+        for a in &f.people {
+            let from = format!("{}:{}", tr("från", "from"), a.email);
+            if let Some(begun) = query::begun(&f.text) {
+                let text = format!("{}{from} ", &f.text[..f.text.len() - begun.len()]);
+                chips = chips.push(chip(look, format!("{} {}", tr("Från", "From"), a.short()), false, text));
+            }
+        }
+        for (label, start, piece) in [
+            (tr("Har bilaga", "Has a file"), tr("har:bilaga", "has:attachment"), tr("har:bilaga", "has:attachment")),
+            (tr("Olästa", "Unread"), tr("är:oläst", "is:unread"), tr("är:oläst", "is:unread")),
+            (tr("Stjärnmärkta", "Starred"), tr("är:stjärnmärkt", "is:starred"), tr("är:stjärnmärkt", "is:starred")),
+            (tr("Senaste månaden", "The last month"), after, since.as_str()),
+        ] {
+            chips = chips.push(chip(look, label.into(), query::has(&f.text, start), query::toggled(&f.text, start, piece)));
+        }
+        let mut c = column::with_capacity(3).push(note).push(chips.wrap()).spacing(8);
         if self.panel.installed && !f.text.contains(':') && f.text.split_whitespace().count() > 1 {
             c = c.push(act(
                 look,
@@ -662,6 +685,14 @@ impl App {
         let all = self.outbox.iter().map(|o| waiting_row(look, o));
         scroll(column::with_children(all).padding([0, 8, 12, 8]).spacing(8)).width(Length::Fill).height(Length::Fill).into()
     }
+}
+
+/// A search to go over to.
+fn chip<'a>(look: Look, label: String, on: bool, text: String) -> Element<'a, Message> {
+    let edge = if on { look.accent } else { look.line };
+    let b =
+        button::custom(small(label).width(Length::Shrink)).padding([4, 10]).class(look.flat(on, look.l)).on_press(Message::FindWith(text));
+    container(b).class(look.framed(Color::TRANSPARENT, look.l, edge, 1.0)).into()
 }
 
 fn saved_row(look: Look, s: &Saved) -> Element<'_, Message> {

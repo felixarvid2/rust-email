@@ -96,6 +96,28 @@ fn pieces(s: &str) -> Vec<(bool, String)> {
     v
 }
 
+/// Whether a piece with such a beginning is there: "efter:" or "har:bilaga".
+pub fn has(text: &str, start: &str) -> bool {
+    text.split_whitespace().any(|w| w.to_lowercase().starts_with(start))
+}
+
+/// The same search with that piece, or without if it was there. There is room
+/// for more at the end.
+pub fn toggled(text: &str, start: &str, piece: &str) -> String {
+    let there = has(text, start);
+    let mut v: Vec<&str> = text.split_whitespace().filter(|w| !there || !w.to_lowercase().starts_with(start)).collect();
+    if !there {
+        v.push(piece);
+    }
+    if v.is_empty() { String::new() } else { v.join(" ") + " " }
+}
+
+/// The last word, if it can be the beginning of a name.
+pub fn begun(text: &str) -> Option<&str> {
+    let w = text.split_whitespace().last().filter(|_| !text.ends_with(char::is_whitespace))?;
+    (w.chars().count() > 1 && w.chars().all(char::is_alphabetic)).then_some(w)
+}
+
 impl Query {
     pub fn parse(s: &str) -> Self {
         let mut q = Self::default();
@@ -240,6 +262,18 @@ impl Query {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pieces_on_and_off() {
+        assert_eq!(toggled("faktura", "har:bilaga", "har:bilaga"), "faktura har:bilaga ");
+        assert_eq!(toggled("faktura Har:bilaga ", "har:bilaga", "har:bilaga"), "faktura ");
+        assert_eq!(toggled("a efter:2026-01-01 b", "efter:", "efter:2026-02-02"), "a b ");
+        assert_eq!(toggled("är:oläst", "är:oläst", "är:oläst"), "");
+        assert_eq!(begun("faktura från li"), Some("li"));
+        for no in ["", "a", "lina ", "från:li", "5m"] {
+            assert_eq!(begun(no), None);
+        }
+    }
 
     #[test]
     fn what_can_be_written() {

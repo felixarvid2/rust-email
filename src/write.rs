@@ -22,7 +22,7 @@ use kuvert_core::compose::{self, Draft, Kind};
 use kuvert_core::html::{Block, Source};
 use kuvert_core::{files, size, sv, tr, when};
 
-use crate::app::{App, Menu, Message, Overlay, Task, Undo, blocking, future};
+use crate::app::{App, Left, Menu, Message, Overlay, Task, Undo, blocking, future};
 use crate::art;
 use crate::cmd::Cmd;
 use crate::dialogs::Dialog;
@@ -209,8 +209,15 @@ impl Writing {
         let now = state(&self.body);
         let Some((text, (line, column))) = (if back { self.history.undo(now) } else { self.history.redo(now) }) else { return false };
         self.put(&text);
-        self.body.move_to(Cursor { position: Position { line, column }, selection: None });
+        self.go_to((line, column));
         true
+    }
+
+    pub fn go_to(&mut self, (line, column): (usize, usize)) {
+        // It may have been written in elsewhere since, and spaces at the end
+        // are not kept
+        let Some(column) = self.body.line(line).map(|l| l.text.floor_char_boundary(column)) else { return };
+        self.body.move_to(Cursor { position: Position { line, column }, selection: None });
     }
 
     /// Its number among the drafts, and the account.
@@ -364,6 +371,8 @@ impl App {
             again(&post.store, &mut draft);
         }
         let id = self.id();
+        // There is one to go back to, and that is the last
+        self.parked = None;
         self.overlay = None;
         self.menu = None;
         let focus = if draft.to.trim().is_empty() {
@@ -544,6 +553,10 @@ impl App {
         let t = self.save_now();
         if let Some(w) = self.writing.take() {
             self.panel.stop_draft();
+            let d = &w.draft;
+            let about = [d.subject.trim(), d.to.trim(), tr("(inget ämne)", "(no subject)")].into_iter().find(|s| !s.is_empty());
+            self.left =
+                w.saved.filter(|_| !w.sending).map(|id| Left { id, about: about.unwrap_or_default().to_string(), at: state(&w.body).1 });
             if let (Some(id), Some(post)) = (w.saved, &self.post)
                 && post.store.put_down(id).unwrap_or_default()
             {
