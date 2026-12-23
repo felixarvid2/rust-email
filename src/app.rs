@@ -331,6 +331,8 @@ pub struct App {
     pub width: f32,
     height: f32,
     pub sidebar: bool,
+    /// It is shown for a moment, where there is no room for it otherwise.
+    pub peek: bool,
     /// A g was pressed, and a place is to follow.
     after_g: bool,
     focused: bool,
@@ -461,6 +463,7 @@ impl Application for App {
             width: 1280.0,
             height: 800.0,
             sidebar: true,
+            peek: false,
             after_g: false,
             focused: true,
             quitting: None,
@@ -885,6 +888,7 @@ impl App {
     }
 
     pub fn open_thread(&mut self, thread: i64) -> Task {
+        self.peek = false;
         self.menu = None;
         if self.open.as_ref().is_some_and(|c| c.thread == thread) && self.writing.is_none() {
             self.cursor = Some(thread);
@@ -946,6 +950,15 @@ impl App {
 
     pub fn narrow(&self) -> bool {
         self.width < view::NARROW
+    }
+
+    /// The words that are read need the room more than the folders do.
+    pub fn tight(&self) -> bool {
+        self.width < view::TIGHT || (self.panel.open && self.width < view::WIDE)
+    }
+
+    pub fn side_shown(&self) -> bool {
+        if self.tight() { self.peek } else { self.sidebar }
     }
 
     // ── Messages ────────────────────────────────────────────────────────
@@ -1738,6 +1751,7 @@ impl App {
             Err(t) => return t,
         };
         self.place = p;
+        self.peek = false;
         self.find = None;
         self.open = None;
         self.cursor = None;
@@ -2067,7 +2081,8 @@ impl App {
                 if self.parted() { self.handle(Message::Tab(next)) } else { Task::none() }
             }
             Cmd::Sidebar => {
-                self.sidebar = !self.sidebar;
+                let shown = if self.tight() { &mut self.peek } else { &mut self.sidebar };
+                *shown = !*shown;
                 Task::none()
             }
             Cmd::Larger | Cmd::Smaller | Cmd::UsualSize => {

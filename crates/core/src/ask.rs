@@ -44,10 +44,11 @@ pub enum Tone {
     Friendlier,
     Formal,
     Spelling,
+    Translated,
 }
 
 impl Tone {
-    pub const ALL: [Self; 4] = [Self::Shorter, Self::Friendlier, Self::Formal, Self::Spelling];
+    pub const ALL: [Self; 5] = [Self::Shorter, Self::Friendlier, Self::Formal, Self::Spelling, Self::Translated];
 
     pub fn words(self) -> &'static str {
         match self {
@@ -55,6 +56,7 @@ impl Tone {
             Self::Friendlier => tr("Vänligare", "Friendlier"),
             Self::Formal => tr("Mer formellt", "More formal"),
             Self::Spelling => tr("Rätta språket", "Correct the language"),
+            Self::Translated => tr("Översätt", "Translate"),
         }
     }
 }
@@ -130,13 +132,15 @@ impl Task {
                 "Answer with only the text of the message, without a subject and without comments."
             }),
             Self::Rewrite(t, _) => format!(
-                "Rewrite the user's own draft {}. Keep its language, its meaning and all facts, and do not add any. Answer with only the new text, without comments.",
+                "Rewrite the user's own draft {}. Keep {}its meaning and all facts, and do not add any. Answer with only the new text, without comments.",
                 match t {
                     Tone::Shorter => "so that it is shorter and clearer",
                     Tone::Friendlier => "in a warmer and friendlier tone",
                     Tone::Formal => "in a more formal tone",
                     Tone::Spelling => "with spelling and grammar corrected, and nothing else changed",
-                }
+                    Tone::Translated => "in English, or in Swedish if it is in English already, as somebody would write who has it as their own language",
+                },
+                if *t == Tone::Translated { "" } else { "its language, " }
             ),
             Self::Review(..) => format!("The user is about to send the draft below. Look for what the user would regret afterwards: questions or wishes in the letter that the draft does not answer; something that it says is attached when there is no such file; a day that does not fit its date, or a time or a name that is not the same as in the letter; what is left to fill in, such as […]; and words that can be taken in the wrong way. Today is {today}. If there is something, answer with a list of at most five points, the most important first, one sentence each, and quote the words that it is about. If there is nothing, say in one sentence that it is ready to be sent. Do not praise it, do not rewrite it, and leave out matters of taste."),
             Self::Brief => "These are the unread letters in the inbox. Give an overview that can be read in half a minute: first those that need an answer or have a deadline, with who, what and when; then the rest in one or two sentences. Use a short list, and bold for names.".into(),

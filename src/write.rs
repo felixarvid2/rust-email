@@ -396,6 +396,7 @@ impl App {
             to_body()
         };
         let more = !draft.cc.trim().is_empty() || !draft.bcc.trim().is_empty();
+        self.peek = false;
         self.writing = Some(Writing {
             id,
             account,
@@ -1406,7 +1407,7 @@ impl App {
         if self.panel.installed {
             let m = say(WriteMessage::Agent);
             let help = tr("Hjälp mig skriva", "Help me write");
-            r = r.push(if self.panel.open && self.width < 1440.0 {
+            r = r.push(if self.room() < 590.0 {
                 icon_button(look, "kuvert:agent", help.into(), w.agent, Some(m))
             } else {
                 act(look, Some("kuvert:agent"), help, false, Some(m))

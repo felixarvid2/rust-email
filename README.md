@@ -30,6 +30,7 @@ Microsoft. Det är gratis och tar några minuter, se
 | Alla prenumerationer på ett ställe, de du läser minst först | Gmail, Outlook | |
 | Behåll bara det senaste brevet från en avsändare, så slängs de äldre av sig själva | Outlook | |
 | Sök med `från:anna har:bilaga -utkast äldre:6m större:5M i:skickat`, eller tryck på förslagen under fältet | Gmail | Ctrl+L |
+| Sök efter det som står inuti bilagor: PDF, Word, Excel, PowerPoint och LibreOffice | Gmail, Outlook | |
 | Spara en sökning, så ligger den i sidofältet | Thunderbird, Apple Mail, Outlook | |
 | Sök i samtalet som är öppet, och gå från träff till träff | Gmail, Apple Mail | Ctrl+F |
 | Gör någon till favorit: mejlen är alltid viktiga, och du kan få aviseringar bara från favoriter | Apple Mail, Outlook | |
@@ -78,7 +79,7 @@ Finns agenten från LFS-bygget (`/etc/ai/agent.toml`) på datorn kan den:
 - **sammanfatta** ett samtal, med vad du ska göra och när
 - **föreslå tre svar** att välja mellan och ändra i
 - **skriva åt dig** från några ord, eller göra ditt utkast kortare, vänligare,
-  mer formellt eller rättstavat. Ångra tar tillbaka det gamla
+  mer formellt, rättstavat eller på engelska. Ångra tar tillbaka det gamla
 - **låta som du**: kryssa för det, så läser den några mejl du har skickat, helst
   till samma mottagare, och skriver på samma sätt
 - **översätta** ett mejl

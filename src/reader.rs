@@ -779,7 +779,7 @@ impl App {
                     .align_y(Vertical::Center);
                 button::custom(label).padding([7, 12]).class(look.flat(false, look.m)).on_press(Message::Do(c))
             };
-            if self.width > 1050.0 {
+            if self.room() > 590.0 {
                 r = r.push(ai(Cmd::Summary)).push(ai(Cmd::Replies));
             } else {
                 r = r.push(b(Cmd::Summary));

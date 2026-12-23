@@ -17,7 +17,7 @@ use crate::message::{self, Attachment, Category, Head};
 use crate::provider::Provider;
 use crate::query::Query;
 use crate::trust::Known;
-use crate::{files, secrets, tr, when};
+use crate::{files, paper, secrets, tr, when};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
@@ -434,7 +434,8 @@ PRAGMA user_version = 2;
 
 /// `due`: when a draft goes to the server, if it is not there as it is.
 /// `trying`: the id that it was last on its way there with. `there`: it has
-/// been seen among the drafts of the server. `unnamed`: messages that came
+/// been seen among the drafts of the server. `papers`: the words in the files
+/// of messages, empty when there are none that can be read. `unnamed`: messages that came
 /// before the names of their files were written down.
 const THIRD: &str = "
 ALTER TABLE drafts ADD COLUMN due INTEGER;
@@ -451,12 +452,14 @@ CREATE INDEX filed ON messages(date) WHERE files = 1;
 DROP INDEX listed;
 CREATE INDEX by_time ON messages(sort DESC, thread DESC, folder, seen, starred, files, snoozed, from_email, category, account, date);
 CREATE TRIGGER forget AFTER DELETE ON bodies BEGIN DELETE FROM attachments WHERE hash = old.hash; END;
+CREATE TABLE papers(hash TEXT PRIMARY KEY, words TEXT NOT NULL) WITHOUT ROWID;
+CREATE TRIGGER forget_papers AFTER DELETE ON bodies BEGIN DELETE FROM papers WHERE hash = old.hash; END;
 PRAGMA user_version = 3;
 ";
 
 /// For those who have tried what came between 0.2 and 0.3: each is done if it
 /// is not already.
-const FOURTH: [&str; 14] = [
+const FOURTH: [&str; 16] = [
     "ALTER TABLE drafts ADD COLUMN due INTEGER",
     "ALTER TABLE drafts ADD COLUMN trying TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE drafts ADD COLUMN there INTEGER NOT NULL DEFAULT 0",
@@ -471,7 +474,12 @@ const FOURTH: [&str; 14] = [
     "DROP INDEX IF EXISTS listed",
     "CREATE INDEX by_time ON messages(sort DESC, thread DESC, folder, seen, starred, files, snoozed, from_email, category, account, date)",
     "CREATE TRIGGER forget AFTER DELETE ON bodies BEGIN DELETE FROM attachments WHERE hash = old.hash; END",
+    "CREATE TABLE papers(hash TEXT PRIMARY KEY, words TEXT NOT NULL) WITHOUT ROWID",
+    "CREATE TRIGGER forget_papers AFTER DELETE ON bodies BEGIN DELETE FROM papers WHERE hash = old.hash; END",
 ];
+
+/// Bytes of words from the files of one message.
+const MOST_FROM_FILES: usize = 100_000;
 
 /// Seals and invitations, that are not files to the one who reads.
 const NO_FILES: [&str; 5] = [
@@ -604,17 +612,17 @@ impl Store {
             0 => c.execute_batch(&format!("BEGIN; {TABLES} {SECOND} {THIRD} COMMIT;")).map_err(e)?,
             1 => c.execute_batch(&format!("BEGIN; {SECOND} {THIRD} COMMIT;")).map_err(e)?,
             2 => c.execute_batch(&format!("BEGIN; {THIRD} COMMIT;")).map_err(e)?,
-            3 | 4 => {}
+            3..=5 => {}
             _ => return Err(tr("Mejlen är sparad av en nyare Kuvert.", "The mail was saved by a newer Kuvert.").into()),
         }
-        if version < 4 {
+        if version < 5 {
             for s in FOURTH {
                 match c.execute_batch(s) {
                     Err(x) if !x.to_string().contains("duplicate column") && !x.to_string().contains("already exists") => return Err(e(x)),
                     _ => {}
                 }
             }
-            c.execute_batch("PRAGMA user_version = 4").map_err(e)?;
+            c.execute_batch("PRAGMA user_version = 5").map_err(e)?;
         }
         c.execute("UPDATE ops SET begun = 0", []).map_err(e)?;
         // One that was being sent when the program ended may or may not have
@@ -882,7 +890,8 @@ impl Store {
             } else {
                 None
             };
-            index(&t, id, &head, &raw.map_or(String::new(), |r| message::body(&r).page.words(false, true)))?;
+            let words = raw.map_or(Ok(String::new()), |r| words_of(&t, &hash, &message::body(&r)))?;
+            index(&t, id, &head, &words)?;
             if role == Role::Sent {
                 let at: Option<i64> = t
                     .query_row(
@@ -1063,15 +1072,11 @@ impl Store {
     pub fn set_body(&self, message: i64, raw: &[u8]) -> R<()> {
         // Read before the file is locked: it takes some time
         let body = message::body(raw);
-        let (mut preview, mut words) = (message::preview(&body.page), body.page.words(false, true));
+        let mut preview = message::preview(&body.page);
         if preview.is_empty() {
             // Then the files are what it is about
             let names: Vec<&str> = body.attachments.iter().filter(|a| !a.inline).map(|a| a.name.as_str()).take(5).collect();
             preview = names.join(", ");
-        }
-        for a in body.attachments.iter().filter(|a| !a.inline) {
-            words.push('\n');
-            words.push_str(&a.name);
         }
         let files = body.attachments.iter().any(|a| !a.inline);
         let mut c = self.c();
@@ -1084,15 +1089,36 @@ impl Store {
         t.execute("INSERT OR REPLACE INTO bodies(hash, raw) VALUES(?1, ?2)", params![hash, raw]).map_err(e)?;
         t.execute("UPDATE messages SET preview = ?2, files = ?3, worded = 1 WHERE hash = ?1", params![hash, preview, files]).map_err(e)?;
         keep_names(&t, &hash, &body.attachments)?;
-        let same: Vec<(i64, String)> = {
-            let mut q = t.prepare("SELECT id, head FROM messages WHERE hash = ?1").map_err(e)?;
-            let v = q.query_map([&hash], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
-            v.collect::<Result<_, _>>().map_err(e)?
-        };
-        for (id, head) in same {
-            index(&t, id, &serde_json::from_str(&head).unwrap_or_default(), &words)?;
-        }
+        index_all(&t, &hash, &body)?;
         t.commit().map_err(e)
+    }
+
+    /// Reads the files of a message that nobody has read yet, so that what is
+    /// in them can be searched for. False when there are none left.
+    pub fn read_papers(&self, read: impl Fn(&[u8]) -> Result<String, String>) -> R<bool> {
+        let next: Option<String> = self
+            .r()
+            .query_row("SELECT hash FROM attachments WHERE hash NOT IN (SELECT hash FROM papers) LIMIT 1", [], |r| r.get(0))
+            .optional()
+            .map_err(e)?;
+        let Some(hash) = next else { return Ok(false) };
+        let raw = self.body_named(&hash)?.unwrap_or_default();
+        let body = message::body(&raw);
+        let mut words = String::new();
+        for a in body.attachments.iter().filter(|a| !a.inline && a.size <= paper::LARGEST && paper::readable(&a.name, &a.mime)).take(10) {
+            if let Some(Ok(w)) = message::attachment(&raw, a.index).map(|f| read(&f)) {
+                words.push_str(&w[..w.floor_char_boundary(MOST_FROM_FILES.saturating_sub(words.len()))]);
+                words.push('\n');
+            }
+        }
+        let mut c = self.c();
+        let t = c.transaction().map_err(e)?;
+        t.execute("INSERT OR REPLACE INTO papers(hash, words) VALUES(?1, ?2)", params![hash, words.trim()]).map_err(e)?;
+        if !words.trim().is_empty() {
+            index_all(&t, &hash, &body)?;
+        }
+        t.commit().map_err(e)?;
+        Ok(true)
     }
 
     /// Writes down the files of some messages that came before that was done.
@@ -2547,6 +2573,34 @@ fn keep_names(t: &Connection, hash: &str, all: &[Attachment]) -> R<()> {
     Ok(())
 }
 
+/// What a message is found by: its text, what its files are called and what is
+/// in them.
+fn words_of(t: &Connection, hash: &str, body: &message::Body) -> R<String> {
+    let mut s = body.page.words(false, true);
+    for a in body.attachments.iter().filter(|a| !a.inline) {
+        s.push('\n');
+        s.push_str(&a.name);
+    }
+    let read: Option<String> = t.query_row("SELECT words FROM papers WHERE hash = ?1", [hash], |r| r.get(0)).optional().map_err(e)?;
+    s.push('\n');
+    s.push_str(&read.unwrap_or_default());
+    Ok(s)
+}
+
+/// All that are the same message, in different folders.
+fn index_all(t: &Connection, hash: &str, body: &message::Body) -> R<()> {
+    let words = words_of(t, hash, body)?;
+    let same: Vec<(i64, String)> = {
+        let mut q = t.prepare("SELECT id, head FROM messages WHERE hash = ?1").map_err(e)?;
+        let v = q.query_map([hash], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+        v.collect::<Result<_, _>>().map_err(e)?
+    };
+    for (id, head) in same {
+        index(t, id, &serde_json::from_str(&head).unwrap_or_default(), &words)?;
+    }
+    Ok(())
+}
+
 fn index(t: &Connection, id: i64, h: &Head, words: &str) -> R<()> {
     let people = |v: &[Address]| v.iter().map(|a| format!("{} {}", a.name, a.email)).collect::<Vec<_>>().join(" ");
     let to: Vec<Address> = h.to.iter().chain(&h.cc).cloned().collect();
@@ -2806,6 +2860,14 @@ mod tests {
         // As it is after an older version
         s.c().execute_batch("INSERT INTO unnamed SELECT DISTINCT hash FROM attachments; DELETE FROM attachments;").unwrap();
         assert!(s.name_files().unwrap() && !s.name_files().unwrap());
+        // What is in the files is found together with what is in the letter
+        assert_eq!((found("skolskjuts"), found("faktura från:bo")), (0, 1));
+        let mut n = 0;
+        while s.read_papers(|_| Ok("Skolskjuts 412 kr".into())).unwrap() {
+            n += 1;
+        }
+        assert!(n >= 3, "{n}");
+        assert_eq!((found("skolskjuts från:bo faktura"), found("skolskjuts från:karin")), (1, 0));
         assert_eq!(of(Sort::All, "", 9).len(), 6);
         s.remove_account(a).unwrap();
         assert_eq!(s.c().query_row("SELECT count(*) FROM attachments", [], |r| r.get::<_, i64>(0)).unwrap(), 0);

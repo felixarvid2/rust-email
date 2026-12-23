@@ -19,6 +19,10 @@ use crate::style::{Look, act, alpha, choice, color, dot, fill, gap, icon_button,
 
 /// Under this only one thing at a time has room.
 pub const NARROW: f32 = 860.0;
+/// Under this the sidebar is only shown when it is asked for.
+pub const TIGHT: f32 = 1060.0;
+/// From this there is room for everything beside each other.
+pub const WIDE: f32 = 1440.0;
 /// How high a conversation in the list is.
 pub fn row_height(dense: bool) -> f32 {
     if dense { 60.0 } else { 82.0 }
@@ -64,7 +68,7 @@ impl App {
         }
         let look = Look::now();
         let mut v = vec![icon_button(look, "kuvert:sidebar", Cmd::Sidebar.tip(false), false, Some(Message::Do(Cmd::Sidebar)))];
-        if self.narrow() || !self.sidebar {
+        if !self.side_shown() {
             v.push(icon_button(look, "kuvert:write", Cmd::Write.tip(self.config.letter_keys), false, Some(Message::Do(Cmd::Write))));
         }
         v
@@ -125,7 +129,7 @@ impl App {
         // Each has its place, so that a field keeps the focus when a note comes
         let mut layers = vec![main, gap(0.0, 0.0), gap(0.0, 0.0)];
         if let Some(t) = &self.toast {
-            let side = !self.narrow() && self.sidebar && !(self.panel.open && self.width < 1440.0);
+            let side = self.side_shown();
             layers[2] = toast_view(look, if side { 256.0 } else { 20.0 }, t);
         }
         if let Some(o) = &self.overlay {
@@ -162,16 +166,36 @@ impl App {
         container(c).center(Length::Fill).into()
     }
 
+    fn list_width(&self) -> f32 {
+        (self.width * 0.30).clamp(300.0, 430.0)
+    }
+
+    /// The agent takes the place of the list when there is little room, and so
+    /// does the sidebar.
+    fn list_shown(&self) -> bool {
+        let reading = self.open.is_some() || self.writing.is_some();
+        let side = self.side_shown();
+        if self.narrow() {
+            return (!reading || side) && !self.panel.open;
+        }
+        !reading || !(self.panel.open && self.width <= 1180.0 || side && self.tight())
+    }
+
+    /// How much room there is for what is read or written.
+    pub fn room(&self) -> f32 {
+        if self.narrow() {
+            return self.width - 16.0;
+        }
+        let taken = [(self.side_shown(), SIDEBAR + 8.0), (self.list_shown(), self.list_width() + 8.0), (self.panel.open, PANEL + 8.0)];
+        self.width - 16.0 - taken.iter().filter(|(shown, _)| *shown).map(|(_, w)| w).sum::<f32>()
+    }
+
     fn panes<'a>(&'a self, look: Look) -> Element<'a, Message> {
         let narrow = self.narrow();
-        let wide = self.width > 1180.0;
         let reading = self.open.is_some() || self.writing.is_some();
-        // The words that are read need the room more than the folders do
-        let crowded = self.panel.open && self.width < 1440.0;
-        let side = if narrow { !self.sidebar } else { self.sidebar && !crowded };
-        // The agent takes the place of the list when there is little room
-        let list = if narrow { !reading && !self.panel.open } else { !self.panel.open || wide || !reading };
-        let read = !narrow || (reading && !self.panel.open);
+        let side = self.side_shown();
+        let list = self.list_shown();
+        let read = !narrow || (reading && !self.panel.open && !side);
         // Each has its own place, also when it is not shown: then what is
         // written in the others stays as it is when one comes or goes
         let pane = |e: Option<Element<'a, Message>>, first: bool, width: Length| -> Element<'a, Message> {
@@ -179,7 +203,7 @@ impl App {
             let e = container(e).width(Length::Fill).height(Length::Fill).class(look.plate(look.card, look.l));
             container(e).width(width).padding([0, 0, 0, if first { 0 } else { 8 }]).into()
         };
-        let list_width = if narrow { Length::Fill } else { Length::Fixed((self.width * 0.30).clamp(300.0, 430.0)) };
+        let list_width = if narrow { Length::Fill } else { Length::Fixed(self.list_width()) };
         let panel_width = if narrow { Length::Fill } else { Length::Fixed(PANEL) };
         let middle = read.then(|| if self.writing.is_some() { self.write_view(look) } else { self.reader() });
         row::with_capacity(4)

@@ -12,7 +12,7 @@ use kuvert_core::oauth::LoggedIn;
 use kuvert_core::query::Query;
 use kuvert_core::secrets::Secrets;
 use kuvert_core::store::{Account, Store};
-use kuvert_core::{files, tr};
+use kuvert_core::{files, paper, tr};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
@@ -94,11 +94,21 @@ pub fn run() -> impl Stream<Item = Message> {
                 return;
             }
         };
-        // What an older version did not write down
-        let older = store.clone();
+        // What an older version did not write down, and then what is in files
+        // that come. Without haste: it is only needed to search
+        let quiet = store.clone();
+        let (came, coming) = std::sync::mpsc::sync_channel::<()>(1);
         std::thread::spawn(move || {
-            while matches!(older.name_files(), Ok(true)) {
+            while matches!(quiet.name_files(), Ok(true)) {
                 std::thread::sleep(Duration::from_millis(30));
+            }
+            loop {
+                while matches!(quiet.read_papers(paper::apart), Ok(true)) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if coming.recv().is_err() {
+                    return;
+                }
             }
         });
         let (mut engine, mut events) = Engine::new(store.clone(), secrets);
@@ -118,6 +128,9 @@ pub fn run() -> impl Stream<Item = Message> {
                     Some(Job::Remove(a)) => Message::Removed(engine.remove(&a).await),
                 },
                 Some(e) = events.recv() => {
+                    if matches!(e, Event::Changed | Event::Body(_) | Event::New(_)) {
+                        let _ = came.try_send(());
+                    }
                     if matches!(e, Event::Searched(..)) {
                         ended.send_modify(|n| *n += 1);
                     }
