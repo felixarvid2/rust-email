@@ -249,7 +249,8 @@ impl Writing {
     }
 }
 
-/// The keys that every program one writes in has.
+/// The keys that every program one writes in has. Those that make words bold
+/// or slanted are only for the text, and are seen to there.
 pub fn key(k: &Key, m: Modifiers) -> Option<WriteMessage> {
     let Key::Character(c) = k else { return None };
     if !m.control() || m.alt() || m.logo() {
@@ -258,8 +259,6 @@ pub fn key(k: &Key, m: Modifiers) -> Option<WriteMessage> {
     Some(match (c.to_lowercase().as_str(), m.shift()) {
         ("z", false) => WriteMessage::Undo,
         ("z", true) | ("y", _) => WriteMessage::Redo,
-        ("b", false) => WriteMessage::Bold,
-        ("i", false) => WriteMessage::Italic,
         _ => return None,
     })
 }
@@ -367,7 +366,10 @@ impl App {
 
     /// Opens a draft, and puts away the one that is open.
     pub fn edit(&mut self, account: i64, mut draft: Draft, saved: Option<i64>) -> Task {
-        let away = self.put_away();
+        let away = match self.put_away() {
+            Ok(t) => t,
+            Err(t) => return t,
+        };
         self.going_on = None;
         if let Some(post) = &self.post {
             again(&post.store, &mut draft);
@@ -546,7 +548,7 @@ impl App {
 
     /// Writes the draft down if it has changed. At once, and not beside: then
     /// it cannot be kept twice, or after it was sent.
-    fn keep(&mut self) -> Result<bool, String> {
+    pub fn keep(&mut self) -> Result<bool, String> {
         let (Some(w), Some(post)) = (&mut self.writing, &self.post) else { return Ok(false) };
         if w.kept == w.turn || w.sending || (w.saved.is_none() && w.now().is_empty()) {
             return Ok(false);
@@ -564,9 +566,15 @@ impl App {
         }
     }
 
-    /// The draft goes among the drafts, if there is anything in it.
-    pub fn put_away(&mut self) -> Task {
-        let t = self.save_now();
+    /// The draft goes among the drafts, if there is anything in it. If that
+    /// does not go well it stays where it is, and so does all else: it is
+    /// nowhere but in the window.
+    pub fn put_away(&mut self) -> Result<Task, Task> {
+        let t = match self.keep() {
+            Ok(true) => self.refresh(),
+            Ok(false) => Task::none(),
+            Err(e) => return Err(self.say(format!("{} {e}", tr("Utkastet kunde inte sparas.", "The draft could not be saved.")))),
+        };
         if let Some(w) = self.writing.take() {
             self.panel.stop_draft();
             let d = &w.draft;
@@ -579,7 +587,7 @@ impl App {
                 post.work([w.account]);
             }
         }
-        t
+        Ok(t)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -845,7 +853,7 @@ impl App {
                 }
                 self.ask(Dialog::Template(name))
             }
-            WriteMessage::Close => self.put_away(),
+            WriteMessage::Close => self.put_away().unwrap_or_else(|t| t),
             // It is on its way, and is taken back from there
             WriteMessage::Discard if w.sending => Task::none(),
             WriteMessage::Discard => {
@@ -1095,6 +1103,13 @@ impl App {
             .key_binding(|k| {
                 let command = k.modifiers.control() && !k.modifiers.alt();
                 let paste = say(WriteMessage::Paste);
+                if let (true, false, Key::Character(c)) = (command, k.modifiers.shift(), &k.key) {
+                    match c.to_lowercase().as_str() {
+                        "b" => return Some(text_editor::Binding::Custom(say(WriteMessage::Bold))),
+                        "i" => return Some(text_editor::Binding::Custom(say(WriteMessage::Italic))),
+                        _ => {}
+                    }
+                }
                 match text_editor::Binding::from_key_press(k) {
                     Some(text_editor::Binding::Insert(_)) if command => None,
                     Some(text_editor::Binding::Paste) => Some(text_editor::Binding::Custom(paste)),

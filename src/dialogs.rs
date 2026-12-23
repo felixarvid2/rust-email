@@ -106,7 +106,8 @@ pub enum DialogMessage {
     ThrowAll(i64),
     /// Only the last one is kept from now on, or no more.
     OnlyLast(i64),
-    Said(String),
+    /// Whose, whether so, how it is told of, and what was thrown away.
+    OnlyLasts(String, bool, String, Result<Vec<(i64, store::Op)>, String>),
     Thrown(i64, String, Result<Vec<(i64, store::Op)>, String>),
     /// The one that is shown is a favourite from now on, or no more.
     Dear(bool),
@@ -362,7 +363,18 @@ impl App {
                 }
                 self.handle(Message::Moved { words, result })
             }
-            DialogMessage::Said(s) => self.say(s),
+            DialogMessage::OnlyLasts(email, on, words, r) => {
+                let t = self.refresh();
+                let said = match r {
+                    Ok(v) if v.is_empty() => self.say(words),
+                    Ok(v) => self.toast(words, Some(crate::app::Undo::OnlyLast(email, v)), crate::app::PATIENCE as u64),
+                    Err(e) => {
+                        self.only_last_shown(&email, !on);
+                        self.say(e)
+                    }
+                };
+                Task::batch([t, said])
+            }
             DialogMessage::Unblock(s) => {
                 let r = self.post.as_ref().map_or(Ok(()), |p| p.store.block(&s, false));
                 self.look_up();
@@ -378,6 +390,12 @@ impl App {
                 self.look_up();
                 r.map_or_else(|e| self.say(e), |()| Task::none())
             }
+        }
+    }
+
+    pub fn only_last_shown(&mut self, email: &str, on: bool) {
+        if let Some(Dialog::Lists(Some(all))) = self.dialog() {
+            all.iter_mut().filter(|l| l.of.newest.head.from.is(email)).for_each(|l| l.of.only_last = on);
         }
     }
 
@@ -427,6 +445,7 @@ impl App {
             DialogMessage::OnlyLast(_) => {
                 l.of.only_last = !l.of.only_last;
                 let (m, on) = (l.of.newest.clone(), l.of.only_last);
+                let email = m.head.from.email.clone();
                 let Some(post) = self.post.clone() else { return Task::none() };
                 let from = m.head.from.short();
                 let words = match (on, sv()) {
@@ -442,11 +461,7 @@ impl App {
                         post.work([m.account]);
                         r
                     },
-                    move |r| match r {
-                        // There was nothing to throw away
-                        Ok(v) if v.is_empty() => say(DialogMessage::Said(words)),
-                        result => Message::Moved { words, result },
-                    },
+                    move |r| say(DialogMessage::OnlyLasts(email, on, words, r)),
                 )
             }
             _ => {
@@ -510,7 +525,7 @@ impl App {
             .align_y(Vertical::Center);
         let mut c = column::with_capacity(14).push(top).push(gap(1.0, 4.0)).spacing(2).width(Length::Fill);
         if p.blocked {
-            let words = tr("Blockerad: mejl härifrån går till papperskorgen.", "Blocked: mail from here goes to the trash.").to_string();
+            let words = tr("Blockerad: mejl härifrån går till skräpposten.", "Blocked: mail from here goes to the spam.").to_string();
             c = c.push(crate::reader::plate(look, look.warn, "dialog-warning-symbolic", words, None));
         }
         if !p.recent.is_empty() {
